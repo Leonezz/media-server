@@ -35,6 +35,25 @@ use crate::{
     ns_to_ticks_mod33,
 };
 
+/// Codecs with a transport stream mapping in this muxer. Individual
+/// configurations and access units still undergo validation on write.
+pub fn supports_video_codec(codec: VideoCodecCommon) -> bool {
+    matches!(
+        codec,
+        VideoCodecCommon::AVC | VideoCodecCommon::HEVC | VideoCodecCommon::VVC
+    )
+}
+
+pub fn supports_audio_codec(codec: AudioCodecCommon) -> bool {
+    matches!(
+        codec,
+        AudioCodecCommon::AAC
+            | AudioCodecCommon::MP3
+            | AudioCodecCommon::AC3
+            | AudioCodecCommon::OPUS
+    )
+}
+
 pub const DEFAULT_PMT_PID: u16 = 0x1000;
 pub const DEFAULT_VIDEO_PID: u16 = 0x0100;
 pub const DEFAULT_AUDIO_PID: u16 = 0x0101;
@@ -592,7 +611,7 @@ impl MpegTsMuxer {
                 self.audio = Some(AudioTrackState::Opus(opus.clone()));
                 Ok(())
             }
-            other @ (AudioConfig::G711(_) | AudioConfig::G722(_)) => Err(
+            other @ (AudioConfig::Eac3(_) | AudioConfig::G711(_) | AudioConfig::G722(_)) => Err(
                 MpegTsAdapterError::UnsupportedAudioCodec(AudioCodecCommon::from(other)),
             ),
         }

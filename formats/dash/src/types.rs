@@ -468,6 +468,12 @@ pub struct UtcTiming {
     pub value: Option<String>,
 }
 
+impl UtcTiming {
+    /// ISO/IEC 23009-1 §5.8.5.7. The descriptor itself carries the time,
+    /// without dereferencing a network location.
+    pub const DIRECT_2014: &'static str = "urn:mpeg:dash:utc:direct:2014";
+}
+
 /// Audio channel layout descriptor declared by <AudioChannelConfiguration>.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(
@@ -1344,26 +1350,22 @@ impl DashByteRange {
             })
             .map_err(|e| e.at_byte(c.byte_offset_of(s_str)))?;
         let end = c
-            .try_map_uint_str(Self::F.end, e_str, |s| {
-                if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(DashFormatError::InvalidAttribute {
-                        name: "range",
-                        detail: "expected unsigned integer byte range end",
-                        byte_offset: None,
-                    });
-                }
-                let v = s
-                    .parse::<u64>()
-                    .map_err(|e| DashFormatError::number("range.end", e))?;
-                if start > v {
-                    return Err(DashFormatError::InvalidAttribute {
-                        name: "range",
-                        detail: "byte range start must be <= end",
-                        byte_offset: None,
-                    });
-                }
-                Ok((v, v))
-            })
+            .try_map_checked_uint_str(
+                Self::F.end,
+                e_str,
+                |s| {
+                    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(DashFormatError::InvalidAttribute {
+                            name: "range",
+                            detail: "expected unsigned integer byte range end",
+                            byte_offset: None,
+                        });
+                    }
+                    s.parse::<u64>()
+                        .map_err(|e| DashFormatError::number("range.end", e))
+                },
+                |end| Self::try_new(start, end).map(|range| range.end),
+            )
             .map_err(|e| e.at_byte(c.byte_offset_of(e_str)))?;
         Ok(Self { start, end })
     }

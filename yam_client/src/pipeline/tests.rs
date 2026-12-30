@@ -8,6 +8,47 @@ use crate::{
     tap::ClientTap,
 };
 
+#[test]
+fn moq_detail_reports_the_first_late_location_without_inventing_a_subgroup() {
+    use moq_client::{
+        MoqSessionReport,
+        engine::{MoqLateObject, MoqSetupProgress, MoqStandardTrackKind},
+    };
+    use moq_formats::primitives::{GroupId, Location, ObjectId, SubgroupId, TrackAlias};
+
+    let publisher = moq_detail(&MoqSessionReport {
+        setup_progress: MoqSetupProgress::PublishReady,
+        ..Default::default()
+    });
+    assert_eq!(publisher["moq"]["late_objects"], 0);
+    assert!(publisher["moq"]["first_late_object"].is_null());
+    for subgroup in [None, Some(SubgroupId(0)), Some(SubgroupId(3))] {
+        let pull = moq_detail(&MoqSessionReport {
+            setup_progress: MoqSetupProgress::Subscribed,
+            late_objects: 2,
+            first_late_object: Some(MoqLateObject {
+                track: Some(MoqStandardTrackKind::Video),
+                alias: TrackAlias(8),
+                location: Location {
+                    group: GroupId(12),
+                    object: ObjectId(34),
+                },
+                subgroup,
+                newer_group: GroupId(15),
+            }),
+            ..Default::default()
+        });
+        assert_eq!(pull["moq"]["late_objects"], 2);
+        assert_eq!(
+            pull["moq"]["first_late_object"],
+            serde_json::json!({
+                "track": "video", "alias": 8, "group": 12, "object": 34,
+                "subgroup": subgroup.map(|id| id.0), "newer_group": 15,
+            })
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn scheduled_controls_stay_with_the_session_on_error_backpressure_and_drop() {
     let (tx, mut rx) = mpsc::channel(1);
@@ -48,12 +89,17 @@ fn capture_gap(tap: &mut ClientTap) {
     let ClientTap::Jsonl(tap) = tap else {
         panic!("missing capture")
     };
-    use client_utils::tap::{TapEvent, TapQosEvent, WireTap};
+    use client_utils::tap::{TapEvent, TapQosEvent, TapRtpSource, TapUnitId, WireTap};
 
     tap.on_event(
         std::time::Instant::now(),
         TapEvent::Qos(TapQosEvent::SequenceGap {
-            track_key: 8,
+            source: TapRtpSource {
+                unit: TapUnitId(12),
+                track_key: 8,
+                media_ssrc: Some(17),
+                generation: Some(TapUnitId(10)),
+            },
             expected_seq: 1,
             actual_seq: 2,
         }),
@@ -264,6 +310,10 @@ fn queued_recordings_and_capture_require_a_live_commit_owner() {
                 let record: serde_json::Value =
                     serde_json::from_slice(&fs::read(&capture).unwrap()).unwrap();
                 assert!(record["event"].as_str().unwrap().contains("SequenceGap"));
+                assert_eq!(record["unit"], 12);
+                assert_eq!(record["generation"], 10);
+                assert_eq!(record["track_key"], 8);
+                assert_eq!(record["media_ssrc"], 17);
             }
             blocker.await.unwrap();
             assert!(!caller.is_cancelled());
@@ -907,7 +957,7 @@ async fn failed_output_reaps_a_source_stuck_during_shutdown() {
 }
 
 #[tokio::test]
-async fn limit_stop_during_source_setup_completes_cleanly_and_preserves_recordings() {
+async fn setup_stop_distinguishes_a_zero_frame_request_from_an_empty_timed_recording() {
     use crate::{
         cli::FlvOutputMode,
         pipeline::sinks::{flv::spawn_flv_file_sink, mp4::spawn_fmp4_sink},
@@ -954,12 +1004,15 @@ async fn limit_stop_during_source_setup_completes_cleanly_and_preserves_recordin
         } else {
             (None, Some(0))
         };
-        let report = run_fanout_pump(source, sinks, duration, max_frames, cancel.clone())
-            .await
-            .expect("intentional --duration / --max-frames stop during setup must succeed cleanly");
+        let result = run_fanout_pump(source, sinks, duration, max_frames, cancel.clone()).await;
         assert!(!cancel.is_cancelled());
-        assert_eq!(report.frames_forwarded, 0);
-        assert_eq!(report.source.kind, "stopped");
+        if use_duration {
+            assert!(matches!(result, Err(ClientError::EmptyRecording)));
+        } else {
+            let report = result.expect("the user explicitly requested zero frames");
+            assert_eq!(report.frames_forwarded, 0);
+            assert_eq!(report.source.kind, "stopped");
+        }
         assert_eq!(std::fs::read(&existing_mp4).unwrap(), b"keep-mp4");
         assert_eq!(std::fs::read(&existing_m4s).unwrap(), b"keep-m4s");
         assert_eq!(std::fs::read(&existing_flv).unwrap(), b"keep-flv");
@@ -1318,40 +1371,102 @@ fn source_report_bytes_received_distinguishes_unavailable_from_measured_zero() {
 }
 
 #[test]
-fn configure_webrtc_interfaces_keeps_loopback_local_and_binds_lan_hosts() {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-    use webrtc_client::client::WebRtcClientConfig;
+fn webrtc_gap_report_keeps_the_last_sequence_on_each_track() {
+    use webrtc_client::engine::{RtpGapSummary, RtpSequenceGap};
 
-    let localhost = configure_webrtc_interfaces(
-        WebRtcClientConfig::default(),
-        "http://localhost:18080/webrtc/v1/whep/live/cam",
-    );
-    assert_eq!(localhost.bind_address, IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let clean = webrtc_track_detail(&webrtc_client::WebRtcSessionReport::default());
+    assert_eq!(clean["rtp_sequence_gaps"], 0);
+    assert!(clean.get("webrtc_rtp_gaps").is_none());
+    let report = webrtc_client::WebRtcSessionReport {
+        rtp_sequence_gaps: 3,
+        audio_rtp_gaps: RtpGapSummary {
+            events: 1,
+            last: Some(RtpSequenceGap {
+                expected: u16::MAX,
+                received: 1,
+            }),
+        },
+        video_rtp_gaps: RtpGapSummary {
+            events: 2,
+            last: Some(RtpSequenceGap {
+                expected: 512,
+                received: 515,
+            }),
+        },
+        ..Default::default()
+    };
+    let detail = webrtc_track_detail(&report);
+    assert_eq!(detail["rtp_sequence_gaps"], 3);
     assert_eq!(
-        localhost.candidate_ips,
-        vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]
+        detail["webrtc_rtp_gaps"],
+        serde_json::json!({
+            "audio": {"events": 1, "last": {"expected": 65535, "received": 1}},
+            "video": {"events": 2, "last": {"expected": 512, "received": 515}}
+        })
     );
+}
 
-    let v4_loopback = configure_webrtc_interfaces(
-        WebRtcClientConfig::default(),
-        "http://127.0.0.1:18080/webrtc/v1/whip/live/cam",
-    );
-    assert_eq!(v4_loopback.bind_address, IpAddr::V4(Ipv4Addr::LOCALHOST));
-
-    let v6_loopback = configure_webrtc_interfaces(
-        WebRtcClientConfig::default(),
-        "http://[::1]:18080/webrtc/v1/whep/live/cam",
-    );
-    assert_eq!(v6_loopback.bind_address, IpAddr::V6(Ipv6Addr::LOCALHOST));
+#[test]
+fn webrtc_report_does_not_infer_a_pair_from_bytes_or_a_restart() {
+    let mut report = webrtc_client::WebRtcSessionReport {
+        ice_restarts_started: 2,
+        ice_restarts: 1,
+        rtp_sequence_gaps: 3,
+        bytes_received: 128,
+        ..Default::default()
+    };
+    let missing = webrtc_track_detail(&report);
+    assert_eq!(missing["rtp_sequence_gaps"], 3);
+    assert!(missing["webrtc_ice"]["selected_pair"].is_null());
+    assert_eq!(missing["webrtc_ice"]["restarts_renominated"], 0);
+    assert_eq!(missing["webrtc_ice"]["restarts_video_delivered"], 0);
+    assert!(missing["webrtc_sync"].is_null());
+    report.rtp_sync = Some(client_utils::sink::RtpSync::Fallback {
+        reason: client_utils::sink::RtpSyncFallback::Capacity,
+    });
     assert_eq!(
-        v6_loopback.candidate_ips,
-        vec![IpAddr::V6(Ipv6Addr::LOCALHOST)]
+        webrtc_track_detail(&report)["webrtc_sync"],
+        serde_json::json!({"state":"fallback","reason":"capacity"})
     );
-
-    let lan = configure_webrtc_interfaces(
-        WebRtcClientConfig::default(),
-        "http://192.168.5.120:18080/webrtc/v1/whep/live/cam",
+    report.rtp_sync = Some(client_utils::sink::RtpSync::Aligned {
+        audio_minus_video_ns: -6_500_000,
+    });
+    report.fixed_layer.started = 3;
+    report.fixed_layer.confirmed = 2;
+    report.fixed_layer.video_delivered = 1;
+    report.auto_layer.started = 1;
+    report.auto_layer.confirmed = 1;
+    report.ice_restarts_renominated = 1;
+    report.selected_ice_pair = Some(webrtc_client::engine::SelectedIcePair {
+        transport: "turn-udp",
+        family: "ipv6",
+        local_type: "relay",
+        remote_type: "host",
+        nominated: true,
+    });
+    let detail = webrtc_track_detail(&report);
+    assert_eq!(
+        detail["webrtc_sync"],
+        serde_json::json!({"state":"aligned","audio_minus_video_ns":-6_500_000})
     );
-    assert_eq!(lan.bind_address, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-    assert!(!lan.candidate_ips.is_empty());
+    assert_eq!(
+        detail["webrtc_layers"],
+        serde_json::json!({
+            "fixed": { "started": 3, "confirmed": 2, "video_delivered": 1 },
+            "auto": { "started": 1, "confirmed": 1, "video_delivered": 0 },
+        })
+    );
+    assert_eq!(
+        detail["webrtc_ice"],
+        serde_json::json!({
+            "restarts_started": 2,
+            "restarts": 1,
+            "restarts_renominated": 1,
+            "restarts_video_delivered": 0,
+            "selected_pair": {
+                "transport": "turn-udp", "family": "ipv6", "local_type": "relay",
+                "remote_type": "host", "nominated": true,
+            },
+        })
+    );
 }

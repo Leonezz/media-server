@@ -241,8 +241,33 @@ impl<T: WireTap> Session<'_, T> {
         Ok(Some(clock_now()))
     }
 
+    /// WT-17 §6. Keep the socket for CONNECT credit, retransmissions and the
+    /// peer's FIN, without extending any business operation or its outcome.
+    async fn flush_close(&mut self) -> MoqClientResult<()> {
+        let Some(deadline) = self.engine.close_deadline() else {
+            return self.flush_datagrams().await.map(drop);
+        };
+        time::timeout_at(time::Instant::from_std(deadline), async {
+            loop {
+                // A terminal application event is already accounted for. It
+                // must not force an immediate-wakeup loop while waiting on QUIC.
+                self.engine.poll_events();
+                let next = self.flush_datagrams().await?;
+                if self.engine.close_deadline().is_none() {
+                    return Ok(());
+                }
+                tokio::select! {
+                    result = self.receive() => result?,
+                    () = sleep_until_optional(next) => self.engine.handle_timeout(clock_now()),
+                }
+            }
+        })
+        .await
+        .unwrap_or(Ok(()))
+    }
+
     /// Media completion is decided by the protocol before this point. A
-    /// best-effort CONNECTION_CLOSE must never replace that terminal result.
+    /// best-effort transport close must never replace that terminal result.
     pub(in crate::client) async fn finish_io<R>(
         mut self,
         result: MoqClientResult<R>,
@@ -257,7 +282,7 @@ impl<T: WireTap> Session<'_, T> {
         };
         self.engine.close(clock_now(), reason);
         // A setup timeout must still send its CONNECTION_CLOSE.
-        if let Err(error) = self.flush_datagrams().await
+        if let Err(error) = self.flush_close().await
             && !matches!(
                 error,
                 MoqClientError::ClientUtils(client_utils::errors::ClientUtilsError::Cancelled)
@@ -274,18 +299,40 @@ impl<T: WireTap> Session<'_, T> {
         (result, self.bytes_received, self.bytes_sent)
     }
 
+    // Freeze protocol progress before the terminal close. The wire byte
+    // totals still include close traffic, and sink drain can finish later.
+    async fn finish_measured(
+        self,
+        result: MoqClientResult<()>,
+    ) -> (MoqClientResult<()>, MoqSessionReport) {
+        let frames_published = self.engine.frames_published();
+        let setup_progress = self.engine.setup_progress();
+        let late_objects = self.engine.late_objects();
+        let first_late_object = self.engine.first_late_object();
+        let (result, bytes_received, bytes_sent) = self.finish_io(result).await;
+        (
+            result,
+            MoqSessionReport {
+                setup_progress,
+                late_objects,
+                first_late_object,
+                frames_delivered: 0,
+                frames_published,
+                bytes_received,
+                bytes_sent,
+            },
+        )
+    }
+
     pub(in crate::client) async fn finish_report(
         self,
         result: MoqClientResult<()>,
         frames_delivered: u64,
     ) -> MoqClientResult<MoqSessionReport> {
-        let frames_published = self.engine.frames_published();
-        let (result, bytes_received, bytes_sent) = self.finish_io(result).await;
+        let (result, report) = self.finish_measured(result).await;
         result.map(|()| MoqSessionReport {
             frames_delivered,
-            frames_published,
-            bytes_received,
-            bytes_sent,
+            ..report
         })
     }
 }

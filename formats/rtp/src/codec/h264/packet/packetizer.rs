@@ -239,14 +239,6 @@ impl RtpH264PacketPacketizer {
             return Ok(vec![]);
         }
         let mut result = vec![];
-        let has_idr = self
-            .nal_units
-            .iter()
-            .any(|n| matches!(n.header.nal_unit_type, NALUType::IDRSlice));
-        if has_idr {
-            result.extend(self.packetize_sps_pps()?);
-        }
-
         let mut fragments = vec![];
         let (mut start_idx, mut total_size) = (0, 0);
         let nalus = &self.nal_units;
@@ -299,16 +291,13 @@ impl RtpH264PacketPacketizer {
     }
 
     fn make_packets(&self) -> RtpH264Result<Vec<RtpH264NalUnit>> {
-        let mut result = vec![];
+        let mut result = if codec_h264::nalu::is_random_access(&self.nal_units) {
+            self.packetize_sps_pps()?
+        } else {
+            Vec::new()
+        };
         match self.packetization_mode {
             PacketizationMode::SingleNalu => {
-                let has_idr = self
-                    .nal_units
-                    .iter()
-                    .any(|n| matches!(n.header.nal_unit_type, NALUType::IDRSlice));
-                if has_idr {
-                    result.extend(self.packetize_sps_pps()?);
-                }
                 for nalu in self.nal_units.iter().cloned() {
                     result.push(self.packetize_single_nalu(nalu)?);
                 }

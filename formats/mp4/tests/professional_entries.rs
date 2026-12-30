@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use mp4_formats::{
     box_type::BoxType,
-    boxes::{ColourType, SampleDescriptionBox, SampleEntry},
+    boxes::{ColourInformationBox, ColourType, SampleDescriptionBox, SampleEntry},
     errors::Mp4FormatError,
     fourcc::FourCC,
 };
@@ -38,6 +38,120 @@ fn field(tree: &SyntaxTree, path: &str, start: usize, len: usize, value: SyntaxV
         tree.node_at_bit(BitPos::new((start + len - 1) as u32, 7)),
         BitHit::Node(n.id)
     );
+}
+
+#[test]
+fn only_nclx_uses_h273_and_wide_codes_are_never_truncated() {
+    let nclx = b"nclx\0\x09\0\x10\0\x0f\x80";
+    let nclc = b"nclc\0\x09\0\x10\0\x0f";
+    let iso = ColourInformationBox::inspect_slice(nclx);
+    let qt = ColourInformationBox::inspect_slice(nclc);
+    for (report, raw) in [(&iso, nclx.as_slice()), (&qt, nclc.as_slice())] {
+        coverage(&report.tree, raw.len());
+        let plain = ColourInformationBox::decode_exact(raw).unwrap();
+        assert_eq!(report.parsed.as_ref().unwrap(), &plain);
+        assert_eq!(plain.encode_to_bytes().unwrap().as_ref(), raw);
+    }
+    for (i, (name, code, label)) in [
+        ("colour_primaries", 9, "BT.2020"),
+        ("transfer_characteristics", 16, "PQ (SMPTE 2084)"),
+        ("matrix_coefficients", 15, "IPT-C2"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let start = 4 + 2 * i;
+        field(&iso.tree, name, start, 2, SyntaxValue::UInt(code));
+        field(&qt.tree, name, start, 2, SyntaxValue::UInt(code));
+        let n = iso.tree.find_by_path(name).unwrap();
+        let q = qt.tree.find_by_path(name).unwrap();
+        assert_ne!(n.desc.key, q.desc.key);
+        assert_eq!(n.value_info().unwrap().label, label);
+        assert!(
+            n.semantics()
+                .refs()
+                .any(|r| r.spec == &media_standards::H273_V4)
+        );
+        let qt_info = q.value_info().unwrap();
+        if i == 0 {
+            assert_eq!(qt_info.label, "BT.2020");
+        } else {
+            assert_eq!(qt_info.status, wire_codec::ValueStatus::Reserved);
+        }
+        let table = q.desc.semantics.values.unwrap();
+        assert_ne!(table.name, n.desc.semantics.values.unwrap().name);
+        assert_eq!(
+            table.lookup(2).unwrap().status,
+            wire_codec::ValueStatus::Unspecified
+        );
+        assert!(table.lookup(65536).is_none());
+        assert_eq!(
+            q.semantics().refs().next().unwrap().spec,
+            &media_standards::QTFF
+        );
+        assert!(
+            q.semantics()
+                .refs()
+                .all(|r| r.spec == &media_standards::QTFF)
+        );
+        let mut wide = *nclx;
+        wide[start] = 1;
+        let report = ColourInformationBox::inspect_slice(&wide);
+        let node = report.tree.find_by_path(name).unwrap();
+        assert_eq!(node.value, SyntaxValue::UInt(256 + code));
+        assert!(node.value_info().is_none());
+        let mut wide = *nclc;
+        wide[start] = 1;
+        let report = ColourInformationBox::inspect_slice(&wide);
+        let node = report.tree.find_by_path(name).unwrap();
+        assert_eq!(node.value, SyntaxValue::UInt(256 + code));
+        assert_eq!(
+            node.value_info().unwrap().status,
+            wire_codec::ValueStatus::Reserved
+        );
+        assert_eq!(
+            report.parsed.unwrap().encode_to_bytes().unwrap().as_ref(),
+            wide
+        );
+        for cut in [&nclx[..start + 1], &nclc[..start + 1]] {
+            let incomplete = ColourInformationBox::inspect_slice(cut);
+            assert!(incomplete.parsed.is_err());
+            assert!(ColourInformationBox::decode_exact(cut).is_err());
+            let partial = incomplete.tree.find_by_path(name).unwrap();
+            assert_eq!(partial.status, wire_codec::NodeStatus::Truncated);
+            assert!(partial.value_info().is_none());
+        }
+    }
+}
+
+#[test]
+fn quicktime_indices_cover_their_own_full_width_tables() {
+    use wire_codec::ValueStatus;
+    let report = ColourInformationBox::inspect_slice(b"nclc\0\x0c\0\x11\0\x09");
+    for (name, label, assigned) in [
+        ("colour_primaries", "Display P3", &[1, 5, 6, 9, 11, 12][..]),
+        ("transfer_characteristics", "SMPTE ST 428-1", &[1, 7, 17]),
+        ("matrix_coefficients", "BT.2020 NCL", &[1, 6, 7, 9]),
+    ] {
+        let field = report.tree.find_by_path(name).unwrap();
+        assert_eq!(field.value_info().unwrap().label, label);
+        let table = field.desc.semantics.values.unwrap();
+        assert_eq!(table.refs[0].spec, &media_standards::QTFF);
+        for code in 0..=u16::MAX {
+            let expected = if code == 2 {
+                ValueStatus::Unspecified
+            } else if assigned.contains(&code) {
+                ValueStatus::Assigned
+            } else {
+                ValueStatus::Reserved
+            };
+            assert_eq!(
+                table.lookup(u64::from(code)).unwrap().status,
+                expected,
+                "{name} {code}"
+            );
+        }
+    }
 }
 
 // Independent sample descriptions. Preserve the QuickTime vendor, quality,

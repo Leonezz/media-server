@@ -12,13 +12,10 @@ use moq_client::{
     engine::MoqPublishMode,
 };
 use rtmp_client::client::{RtmpClient, RtmpClientConfig};
-use rtp_formats::payload_types::{RtpAudioCodec, RtpVideoCodec};
 use rtsp_client::client::{RtspClient, RtspClientConfig};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use webrtc_client::client::{
-    WebRtcClient, WebRtcClientConfig, WebRtcControl, WhipProbe, WhipPublishSpec,
-};
+use webrtc_client::client::{WebRtcClient, WebRtcClientConfig, WebRtcControl, WhipProbe};
 use webrtc_proto::negotiate::WhipSimulcastLayerSpec;
 
 use crate::{
@@ -159,70 +156,56 @@ fn spawn_push_sink<T: WireTap + Clone + Sync>(
             Endpoint::Whip(ref url) => {
                 let http = build_http_config(&cfg.global)?;
                 let ice_servers = parse_ice_servers(&cfg.ice_servers)?;
-                let client_cfg = crate::pipeline::configure_webrtc_interfaces(
-                    WebRtcClientConfig {
-                        session,
-                        http,
-                        ice_servers,
-                        transport_policy: map_ice_policy(cfg.ice_policy),
-                        ice_timeout: cfg.global.connect_timeout,
-                        write_timeout: cfg.global.idle_timeout,
-                        ..Default::default()
-                    },
-                    url,
-                );
-                let client = WebRtcClient::<DefaultHttpBackend>::new(client_cfg).with_tap(tap);
-                let report = if cfg.simulcast.is_empty() && cfg.ice_restart_after.is_none() {
-                    let (ctrl_tx, ctrl_rx) = mpsc::channel(4);
-                    let _stopper = spawn_cancel_bridge(cancel, hard_cancel, ctrl_tx, ClientControl::Stop);
-                    client.push_with_probe(url, frame_rx, Some(ctrl_rx), WhipProbe {
-                        keyframe_request_tx: cfg.source.keyframe_tx,
-                        ..Default::default()
-                    }).await?
-                } else {
-                    let (ctrl_tx, ctrl_rx) = mpsc::channel(8);
-                    let _stopper = spawn_cancel_bridge(
-                        cancel, hard_cancel, ctrl_tx.clone(),
-                        WebRtcControl::Client(ClientControl::Stop),
-                    );
-                    let controls = cfg.ice_restart_after.into_iter().map(|after| {
-                        let cmd = if cfg.ice_restart_rebind {
-                            WebRtcControl::RebindUdpAndRestart
-                        } else {
-                            WebRtcControl::IceRestart
-                        };
-                        (after, cmd)
-                    }).collect();
-                    let layers = cfg
-                        .simulcast
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, s)| {
-                            let base_ssrc = 0x5150_0000u32.wrapping_add((idx as u32) * 2);
-                            WhipSimulcastLayerSpec::new(
-                                s.rid.clone(),
-                                base_ssrc,
-                                Some(base_ssrc + 1),
-                            )
-                            .with_resolution(
-                                s.width,
-                                s.height,
-                                Some(s.bitrate_bps),
-                            )
-                        })
-                        .collect();
-                    let spec = WhipPublishSpec {
-                        video_codec: Some(RtpVideoCodec::H264),
-                        audio_codec: Some(RtpAudioCodec::Opus),
-                        simulcast_layers: layers,
-                        keyframe_request_tx: cfg.source.keyframe_tx.clone(),
-                        ..Default::default()
-                    };
-                    with_controls(
-                        client.push_with_spec(url, spec, frame_rx, Some(ctrl_rx)),
-                        ctrl_tx, controls,
-                    ).await?
+                let client_cfg = WebRtcClientConfig {
+                    session,
+                    http,
+                    ice_servers,
+                    transport_policy: map_ice_policy(cfg.ice_policy),
+                    ice_timeout: cfg.global.connect_timeout,
+                    write_timeout: cfg.global.idle_timeout,
+                    ..Default::default()
                 };
+                let client = WebRtcClient::<DefaultHttpBackend>::new(client_cfg).with_tap(tap);
+                let (ctrl_tx, ctrl_rx) = mpsc::channel(8);
+                let _stopper = spawn_cancel_bridge(
+                    cancel, hard_cancel, ctrl_tx.clone(),
+                    WebRtcControl::Client(ClientControl::Stop),
+                );
+                let controls = cfg.ice_restart_after.into_iter().map(|after| {
+                    let cmd = if cfg.ice_restart_rebind {
+                        WebRtcControl::RebindUdpAndRestart
+                    } else {
+                        WebRtcControl::IceRestart
+                    };
+                    (after, cmd)
+                }).collect();
+                let layers = cfg
+                    .simulcast
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, s)| {
+                        let base_ssrc = 0x5150_0000u32.wrapping_add((idx as u32) * 2);
+                        WhipSimulcastLayerSpec::new(
+                            s.rid.clone(),
+                            base_ssrc,
+                            Some(base_ssrc + 1),
+                        )
+                        .with_resolution(
+                            s.width,
+                            s.height,
+                            Some(s.bitrate_bps),
+                        )
+                    })
+                    .collect();
+                let probe = WhipProbe {
+                    simulcast_layers: layers,
+                    keyframe_request_tx: cfg.source.keyframe_tx,
+                    ..Default::default()
+                };
+                let report = with_controls(
+                    client.push_with_probe(url, frame_rx, Some(ctrl_rx), probe),
+                    ctrl_tx, controls,
+                ).await?;
                 Ok(SinkReport {
                     kind: "whip-push".into(),
                     target: Some(cfg.target.display),
@@ -230,7 +213,7 @@ fn spawn_push_sink<T: WireTap + Clone + Sync>(
                     bytes_sent: report.bytes_sent,
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     stats: None,
-                    detail: None,
+                    detail: Some(crate::pipeline::webrtc_track_detail(&report)),
                 })
             }
             Endpoint::Moq(target) => {
@@ -275,7 +258,7 @@ fn spawn_push_sink<T: WireTap + Clone + Sync>(
                     bytes_sent: report.bytes_sent,
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     stats: None,
-                    detail: None,
+                    detail: Some(crate::pipeline::moq_detail(&report)),
                 })
             }
             Endpoint::Cmaf(ref url) => {

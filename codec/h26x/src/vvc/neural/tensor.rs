@@ -5,7 +5,7 @@ use super::{
 };
 use wire_codec::{
     BitCursor, FieldSpec, InspectLabel, WireCodecError, WireCodecResult, WireSchema,
-    cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
+    cicp::{CicpColorPrimaries, CicpMatrixCoefficientsV4, CicpTransferCharacteristics},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, InspectLabel)]
@@ -272,14 +272,23 @@ impl VvcNeuralTensor {
 #[wire(name="output_colour",spec=media_standards::H274_V4,syntax="8.28.1.1",semantics="8.28.1.2")]
 pub struct VvcNeuralColour {
     /// Output colour primaries.
-    #[wire(reference(spec=media_standards::H273_V4,clause="Table 2",role=value_table))]
+    #[wire(
+        values = wire_codec::cicp::CicpColorPrimariesV4,
+        reference(spec = media_standards::H273_V4, clause = "Table 2", role = value_table),
+    )]
     pub nnpfc_colour_primaries: CicpColorPrimaries,
     /// Output transfer characteristics.
-    #[wire(reference(spec=media_standards::H273_V4,clause="Table 3",role=value_table))]
+    #[wire(
+        values = wire_codec::cicp::CicpTransferCharacteristicsV4,
+        reference(spec = media_standards::H273_V4, clause = "Table 3", role = value_table),
+    )]
     pub nnpfc_transfer_characteristics: CicpTransferCharacteristics,
     /// Matrix coefficients for integer tensor output.
-    #[wire(reference(spec=media_standards::H273_V4,clause="Table 4",role=value_table))]
-    pub nnpfc_matrix_coeffs: Option<CicpMatrixCoefficients>,
+    #[wire(
+        values = wire_codec::cicp::CicpMatrixCoefficientsV4,
+        reference(spec = media_standards::H273_V4, clause = "Table 4", role = value_table),
+    )]
+    pub nnpfc_matrix_coeffs: Option<CicpMatrixCoefficientsV4>,
     /// Range for integer tensor output.
     pub nnpfc_full_range_flag: Option<bool>,
 }
@@ -307,9 +316,9 @@ impl VvcNeuralColour {
         let (nnpfc_matrix_coeffs, nnpfc_full_range_flag) =
             if format == VvcNeuralTensorFormat::UnsignedInteger {
                 let matrix = b.try_map_bits(f.nnpfc_matrix_coeffs, 8, |v| {
-                    use CicpMatrixCoefficients::{Identity, YCgCo, YCgCoRe, YCgCoRo};
+                    use CicpMatrixCoefficientsV4::{Identity, YCgCo, YCgCoRe, YCgCoRo};
                     let full = order == VvcNeuralTensorOrder::LumaChroma && may_be_444;
-                    let matrix = CicpMatrixCoefficients::from_u8_opt(v as u8).ok_or(
+                    let matrix = CicpMatrixCoefficientsV4::from_u8_opt(v as u8).ok_or(
                         WireCodecError::InvalidData("forbidden NNPFC matrix coefficients"),
                     )?;
                     let valid = match matrix {

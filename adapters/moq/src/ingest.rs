@@ -20,24 +20,26 @@ use codec_common::{
     audio::{AudioCodecCommon, AudioConfig, AudioFrameInfo},
     video::{
         Av1VideoConfig, InbandAvcParameterSets, VideoCodecCommon, VideoConfig, VideoFrameInfo,
-        VideoFrameUnit, Vp8VideoConfig, Vp9VideoConfig,
+        VideoFrameUnit, Vp9VideoConfig,
+        reader::{VpSample, VpTrack},
     },
 };
 use codec_opus::access_unit::OpusAccessUnit;
-use codec_vp8::frame::Vp8Frame;
-use codec_vp9::config::inspect_vp9_sample;
-use flate2::bufread::GzDecoder;
+use codec_vp8::vpcc::VpCodec;
+use flate2::bufread::MultiGzDecoder;
 use media_core::{MediaFrame, StreamMetadata};
 use moq_formats::{
     codec_id::WebCodecsCodec,
     loc::{LocHeaderView, LocProperty},
     msf::{
-        MsfCatalog, MsfCatalogDocument, MsfCompression, MsfInitSource, MsfOperation,
-        MsfStreamMapping, MsfTrack, MsfTrackRole,
+        MsfCatalog, MsfCatalogDocument, MsfCompression, MsfInitSource, MsfStreamMapping, MsfTrack,
+        MsfTrackRole,
     },
-    primitives::{FullTrackName, GroupId, Location, ObjectId, TrackNamespace},
+    primitives::{
+        FullTrackName, GroupId, Location, ObjectId, RequestId, SubgroupId, TrackNamespace,
+    },
+    transport::params::GroupOrder,
 };
-use wire_codec::WireDecode;
 use yams_diagnostics::{
     Diagnostic, DiagnosticReport, DiagnosticSamples, FailureCount, ResultExt, SampleLevel, frame,
     reason,
@@ -58,14 +60,23 @@ pub const DEFAULT_MAX_EXPECTED_TRACKS: usize = 32;
 const MAX_RETIRED_TRACKS: usize = 64;
 const MAX_MEDIA_OBJECT_BYTES: usize = 32 * 1024 * 1024;
 
-#[derive(Default, PartialEq, Eq)]
+/// A received object. A missing subgroup identifies a datagram.
+pub struct MoqIngestObject<'a> {
+    pub location: Location,
+    pub subgroup: Option<SubgroupId>,
+    pub properties: &'a [LocProperty],
+    pub payload: Bytes,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
 struct TrackProperties {
     loc: LocHeaderView,
     compression: Option<MsfCompression>,
 }
 
-/// MSF-02 §12.1 applies to both catalog and media payloads. Keep the normal
-/// path zero-copy. Never trust ISIZE or consume a second member as one object.
+/// MSF-02 §12.1 applies to both catalog and media payloads. RFC 1952 §2.2
+/// permits multiple members in one gzip file. Bound their combined output
+/// without trusting any member's ISIZE and validate the entire file.
 fn msf_payload(
     input: Bytes,
     track: Option<MsfCompression>,
@@ -79,7 +90,7 @@ fn msf_payload(
     if object.or(track) != Some(MsfCompression::Gzip) {
         return Ok(input);
     }
-    let mut decoder = GzDecoder::new(input.as_ref());
+    let mut decoder = MultiGzDecoder::new(input.as_ref());
     let mut output = Vec::new();
     decoder
         .by_ref()
@@ -129,11 +140,26 @@ impl MoqIngestItem {
 #[derive(Debug, Clone)]
 struct PendingPreCatalogObject {
     track_name: FullTrackName,
-    group_id: GroupId,
-    object_id: ObjectId,
+    publish: Option<RequestId>,
+    location: Location,
+    subgroup: Option<SubgroupId>,
+    order: Option<GroupOrder>,
     properties: Vec<LocProperty>,
     payload: Bytes,
     size: usize,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct MediaSequence {
+    last_ascending_group: Option<GroupId>,
+    next_timestamp: Option<(GroupId, ObjectId, u64)>,
+}
+
+#[derive(Debug, Clone)]
+struct PublishedTrack {
+    name: Arc<FullTrackName>,
+    order: GroupOrder,
+    sequence: MediaSequence,
 }
 
 #[derive(Debug, Clone)]
@@ -147,6 +173,7 @@ struct IngestTrackBinding {
     catalog_index: Option<usize>,
     init: Option<MsfInitSource>,
     config: Option<Arc<MediaFrame>>,
+    sequence: MediaSequence,
     progress: TrackProgress,
 }
 
@@ -155,14 +182,14 @@ struct TrackProgress {
     last_init_bytes: Option<Bytes>,
     avc: InbandAvcParameterSets,
     last_inband_config: Option<Bytes>,
-    last_inband_vp8_dims: Option<(u32, u32)>,
+    vp: Option<VpTrack>,
     nalu_width: Option<u8>,
-    next_timestamp: Option<(GroupId, ObjectId, u64)>,
 }
 
 impl TrackProgress {
     fn configure_video(&mut self, config: &VideoConfig) {
         self.nalu_width = config.nalu_length_size();
+        self.vp = VpTrack::from_config(config);
         if let VideoConfig::H264(avc) = config
             && let Some(record) = avc.avc_decoder_configuration_record.as_ref()
         {
@@ -202,6 +229,7 @@ pub struct MoqIngestEngine {
     last_catalog_location: Option<Location>,
     catalog_gap: Option<Location>,
     tracks: HashMap<FullTrackName, IngestTrackBinding>,
+    publishes: HashMap<RequestId, PublishedTrack>,
     pre_catalog_queue: VecDeque<PendingPreCatalogObject>,
     pending_bytes: usize,
     max_pending_objects: usize,
@@ -264,6 +292,7 @@ impl MoqIngestEngine {
             last_catalog_location: None,
             catalog_gap: None,
             tracks: HashMap::new(),
+            publishes: HashMap::new(),
             pre_catalog_queue: VecDeque::new(),
             pending_bytes: 0,
             max_pending_objects,
@@ -314,10 +343,13 @@ impl MoqIngestEngine {
         self.retired_tracks.push_back(track_name);
     }
 
-    fn drop_pending_objects_for_track(&mut self, track_name: &FullTrackName) -> usize {
+    fn drop_pending_objects(
+        &mut self,
+        discard: impl Fn(&PendingPreCatalogObject) -> bool,
+    ) -> usize {
         let mut dropped = 0usize;
         self.pre_catalog_queue.retain(|item| {
-            if &item.track_name == track_name {
+            if discard(item) {
                 self.pending_bytes = self.pending_bytes.saturating_sub(item.size);
                 dropped += 1;
                 false
@@ -330,6 +362,93 @@ impl MoqIngestEngine {
 
     pub fn next_expiry_deadline(&self) -> Option<Instant> {
         self.expected_tracks.values().copied().min()
+    }
+
+    /// Bind the group boundary and inferred clock to a specific PUBLISH.
+    /// They outlive catalog edits, but not cancellation of the request.
+    pub fn begin_publish_at(
+        &mut self,
+        id: RequestId,
+        name: &FullTrackName,
+        order: GroupOrder,
+        now: Instant,
+    ) -> bool {
+        if self.publishes.len() >= self.max_expected_tracks
+            || self.publishes.contains_key(&id)
+            || !self.expect_track_at(name, now)
+        {
+            return false;
+        }
+        self.publishes.insert(
+            id,
+            PublishedTrack {
+                name: Arc::new(name.clone()),
+                order,
+                sequence: MediaSequence::default(),
+            },
+        );
+        true
+    }
+
+    pub fn end_publish(&mut self, id: RequestId) -> Option<usize> {
+        let track = self.publishes.remove(&id)?;
+        let mut dropped = self.drop_pending_objects(|item| item.publish == Some(id));
+        if !self
+            .publishes
+            .values()
+            .any(|other| other.name == track.name)
+        {
+            dropped += self.discard_pending_track(&track.name);
+        }
+        Some(dropped)
+    }
+
+    /// A new subscription cannot reuse a predecessor's group or clock cursor.
+    pub fn reset_media_sequence(&mut self, track_name: &FullTrackName) {
+        if let Some(binding) = self.tracks.get_mut(track_name) {
+            binding.sequence = MediaSequence::default();
+        }
+    }
+
+    /// An independent historical read owns its own decoder and clock. Copy
+    /// only the selected binding, never undelivered media or catalog progress.
+    pub fn fork_for_fetch(&self, name: &FullTrackName) -> Self {
+        let mut history = Self::with_pending_limits(
+            self.max_pending_objects,
+            self.max_pending_bytes,
+            self.pending_track_expiry,
+        )
+        .with_catalog_namespace(self.catalog_namespace.clone())
+        .with_max_expected_tracks(self.max_expected_tracks)
+        .with_media_selection(MediaSelection::Track(name.clone()));
+        if self.is_catalog(name) {
+            history.catalog_compression = self.catalog_compression;
+            return history;
+        }
+        let mut catalog = MsfCatalog::default();
+        if let Some(binding) = self.tracks.get(name)
+            && let Some(index) = binding.catalog_index
+            && let Some(snapshot) = self.catalog.as_ref()
+            && let Some(description) = snapshot.tracks.get(index)
+        {
+            catalog.tracks.push(description.clone());
+            if let Some(id) = &description.init_ref
+                && let Some(entry) = snapshot.init_data_list.iter().find(|entry| entry.id == *id)
+            {
+                catalog.init_data_list.push(entry.clone());
+            }
+            let mut binding = binding.clone();
+            binding.catalog_index = Some(0);
+            binding.sequence = MediaSequence::default();
+            history.tracks.insert(name.clone(), binding);
+        }
+        if let Some(header) = self.track_properties.get(name) {
+            history
+                .track_properties
+                .insert(name.clone(), header.clone());
+        }
+        history.catalog = Some(catalog);
+        history
     }
 
     /// Whether the current catalog (or an inline-configured video track) declares `name`.
@@ -424,7 +543,7 @@ impl MoqIngestEngine {
         if self.catalog.is_none() && !self.tracks.contains_key(track_name) {
             self.retire_pre_catalog_track(track_name.to_owned());
         }
-        self.drop_pending_objects_for_track(track_name)
+        self.drop_pending_objects(|item| &item.track_name == track_name)
     }
 
     /// Drain any remaining buffered objects for tracks never declared before EOS.
@@ -433,6 +552,7 @@ impl MoqIngestEngine {
         self.pre_catalog_queue.clear();
         self.pending_bytes = 0;
         self.expected_tracks.clear();
+        self.publishes.clear();
         self.retired_tracks.clear();
         self.unreported_expired = 0;
         self.diagnostics = DiagnosticSamples::default();
@@ -529,16 +649,80 @@ impl MoqIngestEngine {
         properties: &[LocProperty],
         payload: Bytes,
     ) -> MoqAdapterResult<Vec<MoqIngestItem>> {
+        self.receive_object_at(
+            now,
+            track_name,
+            None,
+            None,
+            MoqIngestObject {
+                location: Location {
+                    group: group_id,
+                    object: object_id,
+                },
+                subgroup: Some(SubgroupId(0)),
+                properties,
+                payload,
+            },
+        )
+    }
+
+    pub fn on_transport_object_at(
+        &mut self,
+        now: Instant,
+        track_name: &FullTrackName,
+        order: GroupOrder,
+        object: MoqIngestObject<'_>,
+    ) -> MoqAdapterResult<Vec<MoqIngestItem>> {
+        self.receive_object_at(now, track_name, None, Some(order), object)
+    }
+
+    pub fn on_publish_object_at(
+        &mut self,
+        now: Instant,
+        id: RequestId,
+        object: MoqIngestObject<'_>,
+    ) -> MoqAdapterResult<Vec<MoqIngestItem>> {
+        let track = self
+            .publishes
+            .get(&id)
+            .ok_or(MoqAdapterError::UnknownTrack {
+                group: object.location.group.0,
+                object: object.location.object.0,
+            })?;
+        let name = track.name.clone();
+        self.receive_object_at(now, &name, Some(id), Some(track.order), object)
+    }
+
+    fn receive_object_at(
+        &mut self,
+        now: Instant,
+        track_name: &FullTrackName,
+        publish: Option<RequestId>,
+        order: Option<GroupOrder>,
+        object: MoqIngestObject<'_>,
+    ) -> MoqAdapterResult<Vec<MoqIngestItem>> {
+        let MoqIngestObject {
+            location,
+            subgroup,
+            properties,
+            payload,
+        } = object;
+        let Location {
+            group: group_id,
+            object: object_id,
+        } = location;
         if self.is_catalog(track_name) {
-            let location = Location {
-                group: group_id,
-                object: object_id,
-            };
             if self
                 .last_catalog_location
                 .is_some_and(|prev| location <= prev)
             {
                 return Ok(Vec::new());
+            }
+            if subgroup != Some(SubgroupId(0)) {
+                return Err(MoqAdapterError::CatalogPosition {
+                    group: group_id.0,
+                    object: object_id.0,
+                });
             }
             let items = self.read_catalog(now, location, properties, payload)?;
             self.last_catalog_location = Some(location);
@@ -567,6 +751,16 @@ impl MoqIngestEngine {
                 && (loc_view.video_config.is_some()
                     || !matches!(codec, WebCodecsCodec::Avc1 { .. } | WebCodecsCodec::Hvc1(_)))
             {
+                let mut progress = TrackProgress::default();
+                match codec {
+                    WebCodecsCodec::Vp8 => progress.vp = Some(VpTrack::in_band(VpCodec::Vp8)),
+                    WebCodecsCodec::Vp09(params) => {
+                        progress.configure_video(&VideoConfig::Vp9(Vp9VideoConfig::from_vpcc(
+                            params.into(),
+                        )));
+                    }
+                    _ => {}
+                }
                 provisional = Some(IngestTrackBinding {
                     role: MsfTrackRole::Video,
                     object_streams_since: None,
@@ -579,7 +773,8 @@ impl MoqIngestEngine {
                         .get(track_name)
                         .and_then(|p| p.loc.timescale),
                     config: None,
-                    progress: TrackProgress::default(),
+                    sequence: MediaSequence::default(),
+                    progress,
                 });
             } else {
                 let mut size = payload.len().saturating_add(track_name.encoded_len());
@@ -606,14 +801,28 @@ impl MoqIngestEngine {
                     self.expected_tracks.insert(track_name.to_owned(), deadline);
                 }
                 self.pending_bytes += size;
-                self.pre_catalog_queue.push_back(PendingPreCatalogObject {
+                let item = PendingPreCatalogObject {
                     track_name: track_name.to_owned(),
-                    group_id,
-                    object_id,
+                    publish,
+                    location,
+                    subgroup,
+                    order,
                     properties: properties.to_vec(),
                     payload,
                     size,
-                });
+                };
+                if order == Some(GroupOrder::Ascending)
+                    && let Some(index) = self.pre_catalog_queue.iter().position(|other| {
+                        other.order == order
+                            && other.publish == publish
+                            && &other.track_name == track_name
+                            && other.location > location
+                    })
+                {
+                    self.pre_catalog_queue.insert(index, item);
+                } else {
+                    self.pre_catalog_queue.push_back(item);
+                }
                 return Ok(Vec::new());
             }
         }
@@ -633,6 +842,30 @@ impl MoqIngestEngine {
                 group: group_id.0,
                 object: object_id.0,
             })?;
+        let sequence = match publish {
+            Some(id) => {
+                &mut self
+                    .publishes
+                    .get_mut(&id)
+                    .ok_or(MoqAdapterError::UnknownTrack {
+                        group: group_id.0,
+                        object: object_id.0,
+                    })?
+                    .sequence
+            }
+            None => &mut binding.sequence,
+        };
+        if order == Some(GroupOrder::Ascending)
+            && let Some(newer) = sequence
+                .last_ascending_group
+                .filter(|&last| last > group_id)
+        {
+            return Err(MoqAdapterError::LateGroup {
+                group: group_id.0,
+                object: object_id.0,
+                newer: newer.0,
+            });
+        }
         let description = binding
             .catalog_index
             .and_then(|index| self.catalog.as_ref()?.tracks.get(index));
@@ -660,17 +893,25 @@ impl MoqIngestEngine {
         }
         if binding.init.is_some()
             && binding.config.is_none()
+            && binding.progress.last_init_bytes.is_none()
             && loc_view.video_config.is_none()
             && loc_view.audio_config.is_none()
         {
             return Err(MoqAdapterError::UnsupportedCodec("missing_initialization"));
         }
         let mut state = binding.progress.clone();
-        let previous = state.next_timestamp.take();
+        let mut next_timestamp = None;
         let pts_nano = if loc_view.timestamp.is_some() {
             loc_view.timestamp_ns(binding.timescale)
         } else {
-            previous
+            sequence
+                .next_timestamp
+                .filter(|_| {
+                    loc_view
+                        .audio_config
+                        .as_ref()
+                        .is_none_or(|init| state.last_init_bytes.as_ref() == Some(init))
+                })
                 .filter(|(group, object, _)| (*group, *object) == (group_id, object_id))
                 .map(|(_, _, pts)| pts)
         }
@@ -697,14 +938,14 @@ impl MoqIngestEngine {
                     )?;
                     state.last_init_bytes = Some(inline_vcfg.clone());
                     state.configure_video(&vcfg);
-                    out.push(MediaFrame::VideoConfig {
-                        timestamp_nano: pts_nano,
-                        config: Box::new(vcfg),
-                        layer_id: None,
-                    });
+                    if state.vp.as_ref().is_none_or(VpTrack::ready) {
+                        out.push(MediaFrame::VideoConfig {
+                            timestamp_nano: pts_nano,
+                            config: Box::new(vcfg),
+                            layer_id: None,
+                        });
+                    }
                 }
-
-                let marked_key = loc_view.video_frame_marking.is_some_and(|m| m.independent);
 
                 let bytes = payload.len();
                 let video_context = |codec: &'static str| {
@@ -750,7 +991,7 @@ impl MoqIngestEngine {
                             layer_id: None,
                         });
                     }
-                    let is_key = unit.is_random_access_with_hint(marked_key);
+                    let is_key = unit.is_random_access();
                     out.push(MediaFrame::Video {
                         frame_info: VideoFrameInfo::new(
                             codec,
@@ -789,7 +1030,7 @@ impl MoqIngestEngine {
                             });
                         }
                     }
-                    let is_key = marked_key || av1_info.is_keyframe;
+                    let is_key = av1_info.is_keyframe;
                     out.push(MediaFrame::Video {
                         frame_info: VideoFrameInfo::new(
                             VideoCodecCommon::AV1,
@@ -802,70 +1043,44 @@ impl MoqIngestEngine {
                         ),
                         payload: VideoFrameUnit::Av1 { frame: payload },
                     });
-                } else if matches!(binding.codec, WebCodecsCodec::Vp8) {
-                    let vp8_hdr = Vp8Frame::decode_exact(payload.clone())
-                        .ctx(MoqAdapterError::DecodeVideoObject, |e| {
-                            video_context("vp8").with_reason(e.diagnostic())
-                        })?
-                        .header;
-                    if let Some(kf) = vp8_hdr.keyframe() {
-                        let dims = kf.display_dimensions();
-                        if state.last_inband_vp8_dims != Some(dims) {
-                            state.last_inband_vp8_dims = Some(dims);
+                } else if let Some(vp) = &mut state.vp {
+                    let codec = vp.codec_id();
+                    let sample =
+                        vp.decode(payload)
+                            .ctx(MoqAdapterError::DecodeVideoObject, |e| {
+                                let label = if codec == VideoCodecCommon::VP8 {
+                                    "vp8"
+                                } else {
+                                    "vp9"
+                                };
+                                video_context(label).with_reason(e.diagnostic())
+                            })?;
+                    if let VpSample::Frame {
+                        config,
+                        keyframe,
+                        payload,
+                    } = sample
+                    {
+                        if let Some(config) = config {
                             out.push(MediaFrame::VideoConfig {
                                 timestamp_nano: pts_nano,
-                                config: Box::new(VideoConfig::Vp8(
-                                    Vp8VideoConfig::from_keyframe_header(kf),
-                                )),
+                                config: Box::new(config),
                                 layer_id: None,
                             });
                         }
+                        out.push(MediaFrame::Video {
+                            frame_info: VideoFrameInfo::new(
+                                codec,
+                                if keyframe {
+                                    FrameType::KeyFrame
+                                } else {
+                                    FrameType::CodedFrames
+                                },
+                                MediaFrameTimestamp::with_timestamp_nano(pts_nano),
+                            ),
+                            payload,
+                        });
                     }
-                    let is_key = marked_key || vp8_hdr.is_keyframe();
-                    out.push(MediaFrame::Video {
-                        frame_info: VideoFrameInfo::new(
-                            VideoCodecCommon::VP8,
-                            if is_key {
-                                FrameType::KeyFrame
-                            } else {
-                                FrameType::CodedFrames
-                            },
-                            MediaFrameTimestamp::with_timestamp_nano(pts_nano),
-                        ),
-                        payload: VideoFrameUnit::Vp8 { frame: payload },
-                    });
-                } else if matches!(binding.codec, WebCodecsCodec::Vp09(_)) {
-                    let vp9_hdr = inspect_vp9_sample(&payload)
-                        .ctx(MoqAdapterError::DecodeVideoObject, |e| {
-                            video_context("vp9").with_reason(e.diagnostic())
-                        })?;
-                    if let Some(info) = vp9_hdr.intra_info() {
-                        let dims = (info.render_width.get(), info.render_height.get());
-                        if state.last_inband_vp8_dims != Some(dims)
-                            && state.last_init_bytes.is_none()
-                        {
-                            let cfg = Vp9VideoConfig::from_intra_info(vp9_hdr.profile, info)?;
-                            state.last_inband_vp8_dims = Some(dims);
-                            out.push(MediaFrame::VideoConfig {
-                                timestamp_nano: pts_nano,
-                                config: Box::new(VideoConfig::Vp9(cfg)),
-                                layer_id: None,
-                            });
-                        }
-                    }
-                    let is_key = marked_key || vp9_hdr.is_keyframe();
-                    out.push(MediaFrame::Video {
-                        frame_info: VideoFrameInfo::new(
-                            VideoCodecCommon::VP9,
-                            if is_key {
-                                FrameType::KeyFrame
-                            } else {
-                                FrameType::CodedFrames
-                            },
-                            MediaFrameTimestamp::with_timestamp_nano(pts_nano),
-                        ),
-                        payload: VideoFrameUnit::Vp9 { frame: payload },
-                    });
                 } else {
                     return Err(MoqAdapterError::UnsupportedCodec("video_codec"));
                 }
@@ -916,7 +1131,7 @@ impl MoqIngestEngine {
                     if let Some(next) = object_id.0.checked_add(1)
                         && let Some(pts) = pts_nano.checked_add(delta)
                     {
-                        state.next_timestamp = Some((group_id, ObjectId(next), pts));
+                        next_timestamp = Some((group_id, ObjectId(next), pts));
                     }
                 }
                 out.push(MediaFrame::Audio {
@@ -935,6 +1150,17 @@ impl MoqIngestEngine {
             _ => {}
         }
 
+        if state.vp.as_ref().is_some_and(|track| !track.ready()) {
+            binding.config = None;
+        }
+        if order == Some(GroupOrder::Ascending)
+            && out
+                .iter()
+                .any(|frame| matches!(frame, MediaFrame::Video { .. } | MediaFrame::Audio { .. }))
+        {
+            sequence.last_ascending_group = Some(group_id);
+        }
+        sequence.next_timestamp = next_timestamp;
         binding.progress = state;
         let frames = out
             .into_iter()
@@ -957,7 +1183,7 @@ impl MoqIngestEngine {
             self.expected_tracks.remove(track_name);
             self.remove_retired_track(track_name);
             // Earlier objects lacked a decoder configuration and cannot precede it.
-            let dropped = self.drop_pending_objects_for_track(track_name);
+            let dropped = self.drop_pending_objects(|item| &item.track_name == track_name);
             if dropped > 0 {
                 self.diagnostics.record(
                     SampleLevel::Detail,

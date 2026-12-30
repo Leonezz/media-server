@@ -25,6 +25,7 @@ impl Picture {
         for f in self.config.iter().chain([&self.video]) {
             n = n
                 .saturating_add(f.frame.retained_bytes())
+                .saturating_add(f.origins.retained_bytes())
                 .saturating_add(f.packet_sequences.as_deref().map_or(0, size_of_val))
                 .saturating_add(f.vvc_aps_sources.as_deref().map_or(0, size_of_val));
         }
@@ -110,18 +111,6 @@ pub(super) struct Clock {
 impl Clock {
     pub fn pending(&self) -> bool {
         matches!(&self.phase, Phase::Priming { queued, .. } if !queued.is_empty())
-    }
-
-    pub fn packet_group(&self, timestamp: u32, sequence: u16) -> Option<&std::sync::Arc<[u16]>> {
-        let Phase::Priming { queued, .. } = &self.phase else {
-            return None;
-        };
-        queued.iter().find_map(|(_, picture)| {
-            let video = &picture.video;
-            video.packet_sequences.as_ref().filter(|group| {
-                video.packet_timestamp == Some(timestamp) && group.contains(&sequence)
-            })
-        })
     }
 
     pub fn visit(&self, visit: &mut dyn FnMut(u32)) {
@@ -378,7 +367,7 @@ impl RtpIngestTrackEngine {
             )
         } else {
             let mut origin = self.timestamp_offset_ns;
-            let replacing = self.retired_source.is_some() || self.video_schedule.is_some();
+            let replacing = self.source_config.replacement || self.video_schedule.is_some();
             if self.video_schedule.is_some() {
                 origin = origin.max(
                     self.latest_pts_ns

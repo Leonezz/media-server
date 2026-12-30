@@ -36,7 +36,7 @@ use rtp_formats::{
     packet::RtpTrivialPacket,
 };
 use rtp_session::{
-    fec::{AudioRedSender, FecReceiver, VideoFecMode, VideoFecSender},
+    fec::{AudioRedSender, FecReceiver, VideoFecFrame, VideoFecMode, VideoFecSender},
     loss_detector::LossDetector,
 };
 use server_utils::auth::{
@@ -131,6 +131,7 @@ async fn fec_high_loss_high_rtt_recovery_and_nack_holdoff_plus_live_loopback() {
     let mut seq = 100u16;
     for group in 0..10u32 {
         let ts = 90_000 + group * 3_000;
+        let mut frame = VideoFecFrame::new(rtp_formats::payload_types::RtpVideoCodec::Vp8);
         let group_start = seq;
         let mut repair = None;
         let mut group_pkts = Vec::new();
@@ -142,7 +143,10 @@ async fn fec_high_loss_high_rtt_recovery_and_nack_holdoff_plus_live_loopback() {
                 .marker(i == 2)
                 .build();
             let pkt = RtpTrivialPacket::new(hdr, Bytes::from(format!("video-{seq}")));
-            if let Some(f) = v_tx.on_media_packet(&pkt, || unreachable!()).unwrap() {
+            if let Some(f) = v_tx
+                .on_media_packet(&mut frame, &pkt, || unreachable!())
+                .unwrap()
+            {
                 repair = Some(f);
             }
             group_pkts.push(pkt);

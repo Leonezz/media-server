@@ -1,8 +1,10 @@
-//! Shared WebRTC ICE mode, ICE server configuration, and RFC 8288 / RFC 9725 `Link` header codecs.
+//! Shared WebRTC ICE mode, ICE server configuration and WHIP/WHEP HTTP fields.
 
+mod conditions;
 mod endpoint;
 mod links;
 
+pub use conditions::{IceEntityTag, IceIfMatch};
 pub use links::{IceLinkHeader, Link, LinkParameter};
 use std::str::FromStr;
 use wire_codec::{InspectLabel, StructSchema, TextCursor, TextInspect, WireCodecError, WireSchema};
@@ -325,6 +327,20 @@ mod tests {
         let node = report.tree.find_by_path("ice_server.url.port").unwrap();
         assert_eq!(node.status, wire_codec::NodeStatus::Invalid);
         assert_eq!(&bad[node.span.byte_range()], "65536");
+        assert_eq!(node.value, wire_codec::SyntaxValue::Text("65536".into()));
+        let zero = "turn:用户:PRIVATE@host:00";
+        let report = IceServerConfig::inspect_text(zero);
+        assert!(matches!(
+            IceServerConfig::parse_entry(zero),
+            Err(IceServerError::ZeroPort)
+        ));
+        assert!(matches!(report.parsed, Err(IceServerError::ZeroPort)));
+        let node = report.tree.find_by_path("ice_server.url.port").unwrap();
+        assert_eq!(node.status, wire_codec::NodeStatus::Invalid);
+        assert_eq!(node.value, wire_codec::SyntaxValue::UInt(0));
+        assert_eq!(&zero[node.span.byte_range()], "00");
+        assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+        assert!(!format!("{:?}", report.tree).contains("PRIVATE"));
     }
 
     #[test]

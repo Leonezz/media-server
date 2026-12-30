@@ -410,7 +410,7 @@ fn multichannel_declaration_and_crc_are_checked_before_exposing_ac3() {
 }
 
 #[test]
-fn opaque_wrappers_filters_and_eac3_do_not_create_decodable_units() {
+fn opaque_wrappers_filters_and_ac3_mislabeled_as_eac3_do_not_create_decodable_units() {
     // Selective encryption, encrypted_au=1 and a complete 16-byte IV.
     let filter = b"\x01\x02\0\x02SE\0\0\x11\x80";
     let mut encrypted = tag(32, &[filter, &[0; 16], b"\x91ac-3", SURROUND]).to_vec();
@@ -435,11 +435,41 @@ fn opaque_wrappers_filters_and_eac3_do_not_create_decodable_units() {
         SURROUND
     );
     assert_ne!(session.frames[2].track_id, session.frames[0].track_id);
-    for frame in session.frames.range(1..) {
+    for frame in session.frames.range(1..3) {
         assert!(matches!(frame.codec, CodecKind::Unknown(_)));
         assert!(frame.sub_units.is_empty() && !frame.is_corrupted);
         assert!(session.audio_duration_us(frame.id).is_none());
     }
+    let bad = &session.frames[3];
+    assert_eq!(bad.codec, crate::codecs::EAC3);
+    assert!(bad.is_corrupted && bad.sub_units.is_empty());
+}
+
+#[test]
+fn enhanced_eac3_preserves_coded_packet_ranges_and_the_primary_clock() {
+    let sample = include_bytes!("../../../../../../codec/ac3/tests/mono.eac3");
+    let tags = [
+        tag(0, &[b"\x90ec-3"]),
+        tag(12, &[b"\x91ec-3", sample, sample]),
+    ];
+    let s = Inputs::from_bytes("enhanced.flv", file(&tags), None).unwrap();
+    assert_eq!(s.tracks[0].codec, crate::codecs::EAC3);
+    assert_eq!(
+        (s.tracks[0].sample_rate, s.tracks[0].channels),
+        (Some(48_000), Some(1))
+    );
+    assert_eq!(s.frames[0].kind, FrameKind::Signaling);
+    for (i, frame) in s.frames.range(1..).enumerate() {
+        assert!(!frame.is_corrupted);
+        assert_eq!(frame.codec, crate::codecs::EAC3);
+        assert_eq!(s.audio_duration_us(frame.id), Some(32_000));
+        assert_eq!(frame.pts_ms, 12 + i as i64 * 32);
+        let unit = s.sub_unit(frame.sub_units[0]).unwrap();
+        assert_eq!(unit.byte_range, frame.payload_range);
+        assert_eq!(unit.inspect_target, crate::targets::EAC3_PACKET);
+        assert_eq!(s.sample_bytes(frame, 4096).unwrap().as_ref(), sample);
+    }
+    assert_eq!(s.frames.len(), 3);
 }
 
 #[test]

@@ -11,7 +11,7 @@ use codec_h264::avc_decoder_configuration_record::AvcDecoderConfigurationRecord;
 use media_core::{MediaFrame, SubtitleFormat, TimedSubtitleSample};
 use mp4_adapter::{
     cenc::{CencKey, CencKeyRing, CencProtectionConfig, format_kid_uuid},
-    cmaf::{CmafEvent, CmafSegmenter, CmafSegmenterConfig},
+    cmaf::{CmafEvent, CmafMediaTrack, CmafSegmenter, CmafSegmenterConfig},
     demux::Mp4DemuxConfig,
     errors::Mp4AdapterError,
     live::{Fmp4StreamDemuxConfig, Fmp4StreamDemuxEngine},
@@ -119,6 +119,7 @@ fn cenc_and_cbcs_roundtrip_saio_missing_key_error_and_emsg() {
         CencProtectionConfig::cenc(key.clone()),
         CencProtectionConfig::cbcs(key.clone(), [0x5Au8; 16]),
     ] {
+        let audio_has_aux = protection.per_sample_iv_size != 0;
         let mut seg = CmafSegmenter::new(CmafSegmenterConfig {
             min_segment_duration_ns: 0,
             part_target_duration_ns: 1_000_000_000,
@@ -165,6 +166,56 @@ fn cenc_and_cbcs_roundtrip_saio_missing_key_error_and_emsg() {
         assert!(!segments.is_empty());
         verify_saio_points_to_senc_payload(&segments[0].bytes);
         assert_eq!(segments[0].events.len(), 1);
+
+        for kind in [CmafMediaTrack::Video, CmafMediaTrack::Audio] {
+            let (view, header) = init.single_track(kind).unwrap();
+            let mut single = Fmp4StreamDemuxEngine::new_cmaf(Fmp4StreamDemuxConfig {
+                demux: Mp4DemuxConfig {
+                    cenc_keys: CencKeyRing::new().with_key(key.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            let mut output = Vec::new();
+            single.push_bytes(&header, &mut output).unwrap();
+            for segment in &segments {
+                let chunks = view
+                    .media(segment.bytes.clone())
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                if kind == CmafMediaTrack::Video || audio_has_aux {
+                    verify_saio_points_to_senc_payload(&chunks.concat());
+                }
+                for chunk in chunks {
+                    single.push_bytes(&chunk, &mut output).unwrap();
+                }
+            }
+            single.finish_eof().unwrap();
+            let payloads: Vec<_> = output
+                .iter()
+                .filter_map(|frame| match frame {
+                    MediaFrame::Audio { payload, .. } => {
+                        assert_eq!(kind, CmafMediaTrack::Audio);
+                        Some(payload[0])
+                    }
+                    MediaFrame::Video {
+                        payload: VideoFrameUnit::H264 { nal_units },
+                        ..
+                    } => {
+                        assert_eq!(kind, CmafMediaTrack::Video);
+                        Some(*nal_units[0].body.last().unwrap())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                payloads,
+                match kind {
+                    CmafMediaTrack::Video => [0x11, 0x33],
+                    CmafMediaTrack::Audio => [0x22, 0x44],
+                }
+            );
+        }
 
         // Missing key fails with EncryptedTrack and never leaks raw key bytes.
         let mut no_key_demux = Fmp4StreamDemuxEngine::new_cmaf(Fmp4StreamDemuxConfig::default());

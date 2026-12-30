@@ -18,7 +18,9 @@ use codec_h264::{
     pps::Pps,
     sps::{Sps, chroma_format_idc::ChromaFormatIdc},
 };
+use httpfmp4_client::errors::HttpFmp4ClientError;
 use media_core::MediaFrame;
+use mp4_adapter::errors::Mp4AdapterError;
 use mp4_adapter::live::{Fmp4StreamMuxConfig, Fmp4StreamMuxEngine};
 use tokio_util::bytes::Bytes;
 use wire_codec::WireDecode;
@@ -193,6 +195,193 @@ fn dash_engine_selects_representation_and_prunes_consumed_window() {
 #[test]
 fn dash_engine_demuxes_separate_video_and_audio_adaptation_sets_without_moov_clobber() {
     check_paired_tracks(Default::default());
+}
+
+fn mpeg_audio_track() -> (Bytes, Vec<u8>, Vec<u8>) {
+    // MPEG-1 Layer III, 128 kb/s, 48 kHz, joint stereo.
+    let mut packet = vec![0; 384];
+    packet[..4].copy_from_slice(&[0xff, 0xfb, 0x94, 0x64]);
+    let payload = Bytes::from(packet);
+    let codec = AudioCodecCommon::MP3;
+    let config = AudioConfig::from_inband_frame(codec, payload.clone()).unwrap();
+    let format = config.audio_format().unwrap();
+    let mut mux = Fmp4StreamMuxEngine::new(Fmp4StreamMuxConfig {
+        expect_video: false,
+        expect_audio: true,
+        ..Default::default()
+    })
+    .unwrap();
+    mux.push_frame(&MediaFrame::audio_config(0, config).unwrap())
+        .unwrap();
+    mux.push_frame(&MediaFrame::Audio {
+        frame_info: AudioFrameInfo::new(
+            codec,
+            FrameType::KeyFrame,
+            format.sample_rate,
+            format.sample_format,
+            format.channels,
+            0,
+        ),
+        payload: payload.clone(),
+    })
+    .unwrap();
+    let (init, media) = split_track(mux.flush_traced().unwrap(), 0, 0);
+    (payload, init, media)
+}
+
+fn mpeg_audio_manifest(codec: &str) -> String {
+    format!(
+        r#"<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" profiles="urn:mpeg:dash:profile:isoff-live:2011" minBufferTime="PT1S" mediaPresentationDuration="PT0.024S">
+          <Period id="0">
+            <AdaptationSet contentType="audio" mimeType="audio/mp4">
+              <SegmentTemplate timescale="48000" initialization="init.mp4" media="seg-$Number$.m4s">
+                <SegmentTimeline><S t="0" d="1152"/></SegmentTimeline>
+              </SegmentTemplate>
+              <Representation id="a" bandwidth="128000" codecs="{codec}" audioSamplingRate="48000"/>
+            </AdaptationSet>
+          </Period>
+        </MPD>"#
+    )
+}
+
+fn open_mpeg_audio(url: &Url, mpd: &str, init: &[u8]) -> (DashPullEngine, CollectTap) {
+    let mut engine = DashPullEngine::new(DashPullMode::AutoLowLatency, None, Default::default());
+    engine.schedule_manifest_at(url, mpd, 0).unwrap();
+    let DashAction::FetchInit { role, url } = engine.next_action().unwrap() else {
+        panic!("missing initialization for {mpd}")
+    };
+    let mut tap = CollectTap::default();
+    let mut out = Vec::new();
+    engine
+        .track_input(role, false)
+        .push(init, Instant::now(), &mut tap, &mut out)
+        .unwrap();
+    engine.note_init_fetched(role, &url);
+
+    // The moov declares a sample rate. Only the first packet confirms the
+    // MPEG layer and channel count and can supply a decoder configuration.
+    let [item] = out.as_slice() else {
+        panic!("expected only track metadata for {mpd}")
+    };
+    let MediaFrame::Metadata { metadata, .. } = &item.frame else {
+        panic!("premature MPEG audio delivery for {mpd}")
+    };
+    assert_eq!(metadata.audio_sample_rate, Some(48_000));
+    assert_eq!(metadata.audio_codec, None);
+    assert_eq!(metadata.audio_channels, None);
+    let info = engine.file_info().unwrap();
+    assert!(info.audio_track_id.is_some());
+    assert_eq!((info.audio_codec, info.channels), (None, None));
+    (engine, tap)
+}
+
+#[test]
+fn isoff_live_mpeg_audio_accepts_the_oti_and_ffmpeg_layer_iii_signalling() {
+    let (payload, init, media) = mpeg_audio_track();
+    let url = Url::parse("https://example.org/manifest.mpd").unwrap();
+    for codec in ["mp4a.6b", "mp4a.6B", "mp4a.40.34"] {
+        let (mut engine, mut tap) = open_mpeg_audio(&url, &mpeg_audio_manifest(codec), &init);
+        let mut out = Vec::new();
+        let DashAction::FetchSegment { role, number, .. } = engine.next_action().unwrap() else {
+            panic!("missing media for {codec}")
+        };
+        let mut input = engine.track_input(role, false);
+        let (prefix, last) = media.split_at(media.len() - 1);
+        input
+            .push(prefix, Instant::now(), &mut tap, &mut out)
+            .unwrap();
+        assert!(out.is_empty());
+        input
+            .push(last, Instant::now(), &mut tap, &mut out)
+            .unwrap();
+        engine.note_segment_fetched(role, number).unwrap();
+        assert_eq!(engine.next_action().unwrap(), DashAction::Finished);
+        engine.finish_eof().unwrap();
+        let info = engine.combined_file_info().unwrap();
+        assert_eq!(info.audio_codec, Some(AudioCodecCommon::MP3));
+        assert_eq!((info.sample_rate, info.channels), (Some(48_000), Some(2)));
+        let [cfg, packet] = out.as_slice() else {
+            panic!("expected one configuration followed by one packet for {codec}")
+        };
+        assert!(
+            matches!(&cfg.frame, MediaFrame::AudioConfig { config, .. } if matches!(config.as_ref(), AudioConfig::Mp3(_)))
+        );
+        assert!(matches!(&packet.frame, MediaFrame::Audio { payload: p, .. } if p == &payload));
+        assert_eq!(
+            cfg.frame.get_decode_timestamp_ns(),
+            packet.frame.get_decode_timestamp_ns()
+        );
+    }
+}
+
+#[test]
+fn isoff_live_mpeg_audio_rejects_a_bad_first_packet_without_publishing_config() {
+    let (payload, init, mut media) = mpeg_audio_track();
+    let url = Url::parse("https://example.org/manifest-isoff.mpd").unwrap();
+    let (mut engine, mut tap) = open_mpeg_audio(&url, &mpeg_audio_manifest("mp4a.40.34"), &init);
+    let DashAction::FetchSegment { role, .. } = engine.next_action().unwrap() else {
+        panic!("missing media")
+    };
+    assert!(media.ends_with(&payload));
+    let start = media.len() - payload.len();
+    media[start] = 0; // Break the first MPEG audio sync word.
+    let mut out = Vec::new();
+    let err = engine
+        .track_input(role, false)
+        .push(&media, Instant::now(), &mut tap, &mut out)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        HttpFmp4ClientError::Mp4Adapter(Mp4AdapterError::DecodeAudioSample(_))
+    ));
+    assert!(out.is_empty());
+    let info = engine.file_info().unwrap();
+    assert_eq!((info.audio_codec, info.channels), (None, None));
+}
+
+#[test]
+fn isoff_live_mpeg_audio_readmission_checks_a_changed_manifest_at_the_same_url() {
+    let (_, init, _) = mpeg_audio_track();
+    let url = Url::parse("https://example.org/manifest-isoff.mpd").unwrap();
+    let original = mpeg_audio_manifest("mp4a.6b");
+    for changed in [
+        mpeg_audio_manifest("mp4a.69"),
+        mpeg_audio_manifest("mp4a.6b.extra"),
+        mpeg_audio_manifest("mp4a.40.2"),
+        original.replace("audio/mp4", "audio/webm"),
+        original.replace(
+            "isoff-live:2011",
+            "isoff-live:2011,urn:mpeg:dash:profile:cmaf:2019",
+        ),
+        original.replace("isoff-live:2011", "isoff-on-demand:2011"),
+        original.replace(
+            "<SegmentTemplate ",
+            r#"<SegmentTemplate availabilityTimeComplete="false" "#,
+        ),
+    ] {
+        let (mut engine, mut tap) = open_mpeg_audio(&url, &original, &init);
+        engine.schedule_manifest_at(&url, &changed, 0).unwrap();
+        let DashAction::FetchInit { role, .. } = engine.next_action().unwrap() else {
+            panic!("initialization was not revalidated for {changed}")
+        };
+        let mut out = Vec::new();
+        let err = engine
+            .track_input(role, false)
+            .push(&init, Instant::now(), &mut tap, &mut out)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                HttpFmp4ClientError::Mp4Adapter(
+                    Mp4AdapterError::DashAudioDescription { .. }
+                        | Mp4AdapterError::UnsupportedCodec(_)
+                )
+            ),
+            "{changed}: {err:?}"
+        );
+        assert!(out.is_empty());
+        assert!(engine.primary.schedule.committed_init_url.is_none());
+    }
 }
 
 #[test]
@@ -420,7 +609,13 @@ fn check_paired_tracks(clocks: TrackClocks) {
                     .track_input(role, false)
                     .push(payload, now, &mut tap, &mut out)
                     .unwrap();
-                assert!(engine.track_input(role, false).demux.is_at_box_boundary());
+                assert!(
+                    engine
+                        .track_input(role, false)
+                        .track
+                        .demux
+                        .is_at_box_boundary()
+                );
                 engine.note_init_fetched(role, &u);
             }
             DashAction::FetchSegment { role, number, .. } => {
@@ -432,7 +627,13 @@ fn check_paired_tracks(clocks: TrackClocks) {
                     .track_input(role, false)
                     .push(payload, now, &mut tap, &mut out)
                     .unwrap();
-                assert!(engine.track_input(role, false).demux.is_at_box_boundary());
+                assert!(
+                    engine
+                        .track_input(role, false)
+                        .track
+                        .demux
+                        .is_at_box_boundary()
+                );
                 engine.note_segment_fetched(role, number).unwrap();
             }
             other => panic!("unexpected action: {other:?}"),

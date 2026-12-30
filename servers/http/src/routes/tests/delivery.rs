@@ -83,7 +83,7 @@ async fn rejected_requests_are_not_deliveries_and_are_listener_local() {
         serde_json::from_slice(&to_bytes(info.into_body(), 65536).await.unwrap()).unwrap();
     assert_eq!(
         info["http_media"]["playback"],
-        serde_json::json!(["httpflv", "httpfmp4", "hls", "dash"])
+        serde_json::json!(["httpflv", "httpfmp4", "hls", "dash", "hls-ts", "dash-isoff"])
     );
     assert_eq!(info["http_media"]["publish"], serde_json::json!(["cmaf"]));
     for method in [Method::OPTIONS, Method::GET] {

@@ -31,6 +31,16 @@ pub enum ManifestKind {
     DashMpd,
 }
 
+/// Independent HTTP response parsers in one pull session. A concurrent pair
+/// uses Primary and Companion until both responses finish or are dropped.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum HttpResponseLane {
+    #[default]
+    Serial,
+    Primary,
+    Companion,
+}
+
 /// Raw HTTP/1 response body fragments, in consumption order, before dechunking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpBodyKind {
@@ -80,6 +90,11 @@ impl TapSequencer {
         let seq = self.next_frame;
         self.next_frame += 1;
         seq
+    }
+
+    /// Lower bound on the sequence of any frame assembled after this snapshot.
+    pub const fn frame_cursor(&self) -> u64 {
+        self.next_frame
     }
 }
 
@@ -336,11 +351,72 @@ pub struct TapSampleSource {
     pub discontinuity_sequence: Option<u64>,
 }
 
+/// One observed RTP input. A generation starts at the first accepted unit
+/// of a track's reorder window. Retired sources and unbound RTX probes need
+/// not have an identifiable generation. No payload bytes are retained here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TapRtpSource {
+    pub unit: TapUnitId,
+    pub track_key: u64,
+    pub media_ssrc: Option<u32>,
+    pub generation: Option<TapUnitId>,
+}
+
+/// A decision at the shared receive window, before payload processing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TapRtpAdmission {
+    Accepted,
+    Resynchronized,
+    AlreadyBuffered,
+    BehindWindow,
+    RetiredSource,
+    UnexpectedPayloadType,
+    /// The auxiliary packet was not bound to the active source.
+    AuxiliaryRejected,
+    IngestFailed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TapRtxSkip {
+    PaddingProbe,
+    Malformed,
+}
+
+/// Local delivery observations. A successful flush is a receipt from the
+/// selected sink only. A driver can replay a retained configuration frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TapDeliveryStep {
+    /// The offer returned success. A live policy may have discarded the
+    /// frame or may trim it later. This does not establish queue residency.
+    Offered,
+    /// The delivery policy or a closed driver refused the offer.
+    OfferRejected,
+    /// The sink rejected start_send for this frame.
+    SubmitFailed,
+    /// The sink accepted start_send. The flush is still outstanding.
+    Submitted,
+    /// The sink completed poll_flush successfully.
+    Flushed,
+    /// The sink returned an error from poll_flush.
+    FlushFailed,
+    /// The driver's flush or drain deadline expired with a submission outstanding.
+    FlushTimedOut,
+    /// The driver was released before a flush result was observed.
+    FlushCancelled,
+}
+
 /// Source facts only the demuxer can supply at the point it commits a frame.
 #[cfg(feature = "media-lineage")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TapFrameSource {
     IsoBmff(TapSampleSource),
+    /// Parameter bindings in a delivered AVC/HEVC record. Packet identity
+    /// is independent of the RTP timestamp and the media sequence number.
+    #[cfg(feature = "rtp-lineage")]
+    RtpVideo(Box<TapRtpVideoSource>),
+    /// AVC/HEVC parameter decisions from the demuxer's actual table.
+    #[cfg(feature = "mpegts-lineage")]
+    MpegTsVideo(Box<TapVideoSource>),
     #[cfg(feature = "mpegts-lineage")]
     MpegTsVvc(Box<TapVvcSource>),
     /// The adapter synthesized a configuration immediately before the AU.
@@ -354,6 +430,190 @@ pub enum TapFrameSource {
         discontinuity_sequence: Option<u64>,
         after_discontinuity: bool,
     },
+}
+
+#[cfg(feature = "rtp-lineage")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TapRtpVideoSource {
+    /// The receive operation that started this reader. It need not have
+    /// supplied any of the declarations below (e.g. an early FEC repair).
+    pub table: TapUnitId,
+    /// Count of gaps confirmed by the ordered cursor within this reader.
+    pub epoch: u64,
+    /// Number of configurations published before or at this record.
+    pub revision: u64,
+    /// Last installation selected for this picture, before any tail changes.
+    pub binding: u64,
+    /// Half-open interval of producer decisions, including omitted entries.
+    pub commits: std::ops::Range<u64>,
+    /// Number of decisions preceding the last newly selected decoder snapshot.
+    /// Zero promotes the previous tail, while None keeps the current binding.
+    pub selected_after: Option<u64>,
+    pub record: TapRtpVideoRecord,
+    pub changes: Vec<codec_h26x::ParameterCommit<TapRtpParameter>>,
+    /// Flattened decoder record ordinals, or original sample NAL ordinals.
+    pub parameters: Vec<(usize, TapRtpParameter)>,
+    pub omitted: bool,
+}
+
+#[cfg(feature = "rtp-lineage")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TapRtpVideoRecord {
+    Negotiated,
+    Configuration,
+    /// Number of leading NALs copied from a published decoder configuration.
+    Picture {
+        inserted_prefix: usize,
+        /// A recovered picture may be intact while some packet identities are unknown.
+        incomplete: bool,
+    },
+}
+
+#[cfg(feature = "rtp-lineage")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TapRtpParameter {
+    Negotiated,
+    NotCaptured,
+    BeforeGap,
+    /// Recovery did not have a single observed datagram.
+    NoUniquePacket,
+    Packets {
+        packet_nal: usize,
+        units: SmallVec<[TapUnitId; 1]>,
+        incomplete: bool,
+    },
+}
+
+#[cfg(feature = "rtp-lineage")]
+impl TapRtpVideoSource {
+    fn sources(&self) -> impl Iterator<Item = &TapRtpParameter> {
+        self.parameters
+            .iter()
+            .map(|(_, p)| p)
+            .chain(self.changes.iter().map(|change| &change.source))
+    }
+
+    pub fn retained_records(&self) -> usize {
+        self.parameters.len()
+            + self.changes.len()
+            + self
+                .sources()
+                .map(|source| match source {
+                    TapRtpParameter::Packets { units, .. } => units.len(),
+                    _ => 0,
+                })
+                .sum::<usize>()
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.parameters.capacity() * size_of::<(usize, TapRtpParameter)>()
+            + self.changes.capacity() * size_of::<codec_h26x::ParameterCommit<TapRtpParameter>>()
+            + self
+                .sources()
+                .map(|source| match source {
+                    TapRtpParameter::Packets { units, .. } if units.spilled() => {
+                        units.capacity() * size_of::<TapUnitId>()
+                    }
+                    _ => 0,
+                })
+                .sum::<usize>()
+    }
+}
+
+/// Configurations identify their PES but leave its decisions for the next
+/// picture. A segmented client can replace or suppress a synthesized config.
+#[cfg(feature = "mpegts-lineage")]
+#[derive(Clone, PartialEq, Eq)]
+pub struct TapVideoSource {
+    pub pid: u16,
+    pub discontinuity_sequence: Option<u64>,
+    /// First PES of this parameter table, in the demuxer's packet domain.
+    pub first_packet: u64,
+    /// Session-wide identity of that packet, even after local counters restart.
+    pub table_unit: Option<TapUnitId>,
+    /// First packet of the PES that produced this configuration or picture.
+    pub packet_seq: u64,
+    /// Previous demuxed picture's frame_seq on this table. The sink may have
+    /// skipped it even though its parameter decisions took effect.
+    pub previous_picture: Option<u64>,
+    /// Unmapped TS packets of this frame, excluded from FrameLineage::units.
+    pub missing_packets: usize,
+    /// Standalone parameter PES since the preceding picture, in source order.
+    pub pending: Vec<TapVideoPes>,
+    /// Present only on the picture, including pictures with no parameter NALs.
+    pub sample: Option<TapVideoPes>,
+    /// Standalone decisions lost to missing packet mappings or retention limits.
+    pub omitted: usize,
+}
+
+#[cfg(feature = "mpegts-lineage")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TapVideoPes {
+    pub packet_seq: u64,
+    pub previous_update: Option<u64>,
+    /// Clock epoch of this PES, independent of the picture carrying it.
+    pub discontinuity_sequence: Option<u64>,
+    pub after_discontinuity: bool,
+    /// The demuxer emitted a synthesized configuration for this PES.
+    pub configuration: bool,
+    pub changes: Vec<codec_h26x::ParameterNal>,
+    /// Additional decisions beyond the per-PES tracing limit.
+    pub omitted: codec_h26x::ParameterOmissions,
+    /// Standalone PES, or the parameter-bearing prefix of a picture that
+    /// could be suppressed before delivery. No media payload is retained.
+    pub packets: Vec<(u64, TapUnitId)>,
+    pub payload_slices: Vec<mpegts_formats::PacketSliceRef>,
+}
+
+#[cfg(feature = "mpegts-lineage")]
+impl TapVideoPes {
+    pub fn retained_records(&self) -> usize {
+        1 + self.changes.len() + self.packets.len() + self.payload_slices.len()
+    }
+
+    pub fn decision_count(&self) -> usize {
+        self.changes.len().saturating_add(self.omitted.count())
+    }
+}
+
+#[cfg(feature = "mpegts-lineage")]
+impl std::fmt::Debug for TapVideoSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TapVideoSource")
+            .field("pid", &self.pid)
+            .field("packet_seq", &self.packet_seq)
+            .field("pending", &self.pending.len())
+            .field("omitted", &self.omitted)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "mpegts-lineage")]
+impl TapVideoSource {
+    pub fn retained_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.pending.capacity() * size_of::<TapVideoPes>()
+            + self
+                .pending
+                .iter()
+                .chain(&self.sample)
+                .map(|pes| {
+                    pes.changes.capacity() * size_of::<codec_h26x::ParameterNal>()
+                        + pes.packets.capacity() * size_of::<(u64, TapUnitId)>()
+                        + pes.payload_slices.capacity()
+                            * size_of::<mpegts_formats::PacketSliceRef>()
+                })
+                .sum::<usize>()
+    }
+
+    pub fn retained_records(&self) -> usize {
+        self.pending
+            .iter()
+            .chain(&self.sample)
+            .map(TapVideoPes::retained_records)
+            .sum()
+    }
 }
 
 /// Original demux packet numbers correspond one-to-one with FrameLineage::units.
@@ -416,21 +676,51 @@ impl TapVvcSource {
 /// Tier 4: Transport-level QoS & assembled `MediaFrame` lineage correlation events.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TapQosEvent {
+    /// A forward jump between admitted inputs, not a claim of permanent loss.
     SequenceGap {
-        track_key: u64,
-        expected_seq: u64,
-        actual_seq: u64,
+        source: TapRtpSource,
+        expected_seq: u16,
+        actual_seq: u16,
+    },
+    RtpAdmission {
+        source: TapRtpSource,
+        seq: u16,
+        decision: TapRtpAdmission,
     },
     Feedback {
         kind: &'static str,
         direction: TapDir,
         detail: String,
     },
+    /// RFC 4588 decapsulation succeeded. The loss detector and the reorder
+    /// window can disagree, and neither is a receipt from a media sink.
     RtxRecovered {
-        media_ssrc: u32,
+        source: TapRtpSource,
+        rtx_ssrc: u32,
         rtx_seq: u16,
         recovered_seq: u16,
+        repaired_gap: bool,
     },
+    RtxSkipped {
+        source: TapRtpSource,
+        rtx_ssrc: u32,
+        rtx_seq: u16,
+        reason: TapRtxSkip,
+    },
+    /// Session-local identity carried by the delivered frame. Some frames
+    /// (for example telephone events) have no corresponding lineage event.
+    FrameDelivery {
+        frame_seq: u64,
+        /// One-based start_send success count in this driver. A replay
+        /// retains its frame_seq but acquires a new submission number.
+        /// Offers and failed submissions have no number.
+        submission: Option<u64>,
+        step: TapDeliveryStep,
+    },
+    /// A local queue decision, including the actual input or timer that
+    /// caused it. This never stands in for a submission or flush receipt.
+    #[cfg(feature = "media-lineage")]
+    LiveQueue(media_core::delivery::LiveQueueDecision),
     FrameLineage {
         frame_seq: u64,
         #[cfg(feature = "media-lineage")]
@@ -472,6 +762,18 @@ pub trait WireTap: Send + 'static {
     #[inline(always)]
     fn on_event(&mut self, _now: Instant, _event: TapEvent) {}
 
+    /// Best-effort terminal observation from a driver's destructor. Never wait
+    /// for a lock or capacity, do I/O, or call an untrusted callback here.
+    /// Opt in explicitly: ordinary `on_event` implementations may block.
+    /// A missing receipt leaves the outcome of the submission unknown.
+    #[inline(always)]
+    fn try_on_flush_cancelled(&mut self, _now: Instant, _frame_seq: u64, _submission: u64) {}
+
+    /// Select the response for subsequent HTTP and demux callbacks. Transport
+    /// unit IDs and frame sequences remain global to the session.
+    #[inline(always)]
+    fn on_http_lane(&mut self, _lane: HttpResponseLane) {}
+
     #[inline(always)]
     fn on_http_body(&mut self, _now: Instant, _kind: HttpBodyKind, _raw: Bytes) {}
 
@@ -496,6 +798,15 @@ impl<T: WireTap> WireTap for Arc<Mutex<T>> {
     const HTTP_BODY: bool = T::HTTP_BODY;
 
     #[inline]
+    fn on_http_lane(&mut self, lane: HttpResponseLane) {
+        if T::ENABLED
+            && let Ok(mut guard) = self.lock()
+        {
+            guard.on_http_lane(lane);
+        }
+    }
+
+    #[inline]
     fn wants_keylog(&self) -> bool {
         if !T::ENABLED {
             return false;
@@ -509,6 +820,19 @@ impl<T: WireTap> WireTap for Arc<Mutex<T>> {
             && let Ok(mut guard) = self.lock()
         {
             guard.on_event(now, event);
+        }
+    }
+
+    #[inline]
+    fn try_on_flush_cancelled(&mut self, now: Instant, frame_seq: u64, submission: u64) {
+        if T::ENABLED
+            && let Ok(mut guard) = self.try_lock()
+        {
+            // Catch inside each guard so a failing observer cannot poison
+            // even the innermost shared tap during teardown.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                guard.try_on_flush_cancelled(now, frame_seq, submission);
+            }));
         }
     }
 
@@ -592,6 +916,12 @@ impl WireTap for MemoryTap {
             .expect("MemoryTap mutex poisoned")
             .push((now, event));
     }
+
+    fn try_on_flush_cancelled(&mut self, now: Instant, frame_seq: u64, submission: u64) {
+        if let Ok(mut events) = self.events.try_lock() {
+            events.push((now, TapEvent::flush_cancelled(frame_seq, submission)));
+        }
+    }
 }
 
 /// A single producer is deliberate. Extra senders would each reserve an extra
@@ -640,6 +970,14 @@ impl BoundedTap {
 }
 
 impl TapEvent {
+    pub fn flush_cancelled(frame_seq: u64, submission: u64) -> Self {
+        Self::Qos(TapQosEvent::FrameDelivery {
+            frame_seq,
+            submission: Some(submission),
+            step: TapDeliveryStep::FlushCancelled,
+        })
+    }
+
     fn retained_size(&self) -> usize {
         use TapHandshakeEvent as H;
         use TapSignalingEvent as S;
@@ -706,7 +1044,7 @@ impl TapEvent {
             Self::Qos(q) => match q {
                 TapQosEvent::FrameLineage {
                     units,
-                    #[cfg(feature = "mpegts-lineage")]
+                    #[cfg(feature = "media-lineage")]
                     source,
                     ..
                 } => {
@@ -718,11 +1056,21 @@ impl TapEvent {
                         units.len()
                     };
                     let bytes = slots * size_of::<TapUnitId>();
-                    #[cfg(feature = "mpegts-lineage")]
-                    let bytes = if let Some(TapFrameSource::MpegTsVvc(vvc)) = source {
-                        bytes.saturating_add(vvc.retained_bytes())
-                    } else {
-                        bytes
+                    #[cfg(feature = "media-lineage")]
+                    let bytes = match source {
+                        #[cfg(feature = "rtp-lineage")]
+                        Some(TapFrameSource::RtpVideo(video)) => {
+                            bytes.saturating_add(video.retained_bytes())
+                        }
+                        #[cfg(feature = "mpegts-lineage")]
+                        Some(TapFrameSource::MpegTsVideo(video)) => {
+                            bytes.saturating_add(video.retained_bytes())
+                        }
+                        #[cfg(feature = "mpegts-lineage")]
+                        Some(TapFrameSource::MpegTsVvc(vvc)) => {
+                            bytes.saturating_add(vvc.retained_bytes())
+                        }
+                        _ => bytes,
                     };
                     bytes
                 }
@@ -739,6 +1087,10 @@ impl WireTap for BoundedTap {
     fn wants_keylog(&self) -> bool {
         self.keylog
     }
+    fn try_on_flush_cancelled(&mut self, now: Instant, frame_seq: u64, submission: u64) {
+        self.on_event(now, TapEvent::flush_cancelled(frame_seq, submission));
+    }
+
     fn on_event(&mut self, now: Instant, mut event: TapEvent) {
         if self.truncated.load(std::sync::atomic::Ordering::Acquire) {
             return;
@@ -760,6 +1112,21 @@ impl WireTap for BoundedTap {
             self.remaining -= cost;
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn cancelled_flush_obeys_the_bounded_tap_prefix() {
+    let now = Instant::now();
+    let (mut tap, mut rx) = BoundedTap::capture(std::num::NonZeroUsize::MIN, usize::MAX);
+    tap.try_on_flush_cancelled(now, 12, 1);
+    tap.try_on_flush_cancelled(now, 12, 2);
+    assert!(rx.truncated());
+    assert_eq!(
+        futures::executor::block_on(rx.recv()),
+        Some((now, TapEvent::flush_cancelled(12, 1)))
+    );
+    assert!(futures::executor::block_on(rx.recv()).is_none());
 }
 
 #[cfg(test)]
@@ -834,6 +1201,134 @@ fn bounded_capture_charges_spilled_lineage_even_for_synthesized_configs() {
             assert_eq!(futures::executor::block_on(rx.recv()).is_some(), accepted);
         }
     }
+}
+
+#[cfg(all(test, feature = "rtp-lineage"))]
+#[test]
+fn bounded_capture_charges_rtp_parameter_fragments_and_record_capacity() {
+    use codec_h26x::{
+        ParameterCommit, ParameterEffect, ParameterKey, ParameterKind, ParameterPhase,
+    };
+    for accepted in [false, true] {
+        let mut units = SmallVec::with_capacity(5);
+        units.extend([TapUnitId(5), TapUnitId(8), TapUnitId(7)]);
+        let mut parameters = Vec::with_capacity(6);
+        let mut changes = Vec::with_capacity(3);
+        let mut prior = SmallVec::with_capacity(4);
+        prior.extend([TapUnitId(1), TapUnitId(2)]);
+        let cost = size_of::<(Instant, TapEvent)>()
+            + size_of::<TapRtpVideoSource>()
+            + parameters.capacity() * size_of::<(usize, TapRtpParameter)>()
+            + changes.capacity() * size_of::<ParameterCommit<TapRtpParameter>>()
+            + (units.capacity() + prior.capacity()) * size_of::<TapUnitId>();
+        changes.push(ParameterCommit {
+            effect: ParameterEffect::Installed(ParameterKey::new(ParameterKind::Sps, 0)),
+            phase: ParameterPhase::Prefix,
+            version: 1,
+            source: TapRtpParameter::Packets {
+                packet_nal: 0,
+                units: prior,
+                incomplete: false,
+            },
+            sample_ordinal: None,
+            config_ordinal: None,
+        });
+        parameters.push((
+            0,
+            TapRtpParameter::Packets {
+                packet_nal: 0,
+                units,
+                incomplete: false,
+            },
+        ));
+        let source = TapRtpVideoSource {
+            table: TapUnitId(5),
+            epoch: 0,
+            revision: 1,
+            binding: 0,
+            commits: 0..1,
+            selected_after: None,
+            changes,
+            record: TapRtpVideoRecord::Configuration,
+            parameters,
+            omitted: false,
+        };
+        assert_eq!(source.retained_records(), 7);
+        let event = TapEvent::Qos(TapQosEvent::FrameLineage {
+            frame_seq: 1,
+            source: Some(TapFrameSource::RtpVideo(Box::new(source))),
+            units: SmallVec::new(),
+            missing_fragments: 0,
+            is_keyframe: false,
+        });
+        assert_eq!(event.retained_size(), cost);
+        let (mut tap, mut rx) =
+            BoundedTap::capture(std::num::NonZeroUsize::MIN, cost - usize::from(!accepted));
+        tap.on_event(Instant::now(), event);
+        drop(tap);
+        assert_eq!(rx.truncated(), !accepted);
+        assert_eq!(futures::executor::block_on(rx.recv()).is_some(), accepted);
+    }
+}
+
+#[cfg(all(test, feature = "mpegts-lineage"))]
+#[test]
+fn bounded_capture_charges_video_decisions_and_standalone_packet_maps() {
+    use codec_h26x::{ParameterEffect, ParameterKind, ParameterNal};
+    use mpegts_formats::PacketSliceRef;
+
+    let entry = |packet_seq| TapVideoPes {
+        packet_seq,
+        previous_update: None,
+        discontinuity_sequence: None,
+        after_discontinuity: false,
+        configuration: false,
+        changes: vec![ParameterNal {
+            ordinal: 0,
+            range: 4..12,
+            effect: ParameterEffect::Ignored(ParameterKind::Sps),
+        }],
+        omitted: Default::default(),
+        packets: Vec::new(),
+        payload_slices: Vec::new(),
+    };
+    let mut pending = entry(1);
+    pending.packets = vec![(1, TapUnitId(3))];
+    pending.payload_slices = vec![PacketSliceRef {
+        packet_seq: 1,
+        byte_range: 176..188,
+    }];
+    let source = TapVideoSource {
+        pid: 0x100,
+        discontinuity_sequence: None,
+        first_packet: 1,
+        table_unit: Some(TapUnitId(3)),
+        packet_seq: 2,
+        previous_picture: None,
+        missing_packets: 0,
+        pending: vec![pending],
+        sample: Some(entry(2)),
+        omitted: 0,
+    };
+    assert_eq!(source.retained_records(), 6);
+    let event = TapEvent::Qos(TapQosEvent::FrameLineage {
+        frame_seq: 1,
+        units: SmallVec::from_slice(&[TapUnitId(4)]),
+        source: Some(TapFrameSource::MpegTsVideo(Box::new(source))),
+        missing_fragments: 0,
+        is_keyframe: true,
+    });
+    let cost = size_of::<(Instant, TapEvent)>()
+        + size_of::<TapUnitId>()
+        + size_of::<TapVideoSource>()
+        + size_of::<TapVideoPes>()
+        + 2 * size_of::<ParameterNal>()
+        + size_of::<(u64, TapUnitId)>()
+        + size_of::<PacketSliceRef>();
+    assert_eq!(event.retained_size(), cost);
+    let (mut tap, rx) = BoundedTap::capture(std::num::NonZeroUsize::MIN, cost - 1);
+    tap.on_event(Instant::now(), event);
+    assert!(rx.truncated());
 }
 
 pub const MAX_HTTP_HEAD_BYTES: usize = 64 * 1024;

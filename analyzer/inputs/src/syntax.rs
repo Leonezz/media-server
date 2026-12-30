@@ -10,6 +10,10 @@ pub mod targets {
     pub const HTTP_REQUEST: InspectTarget = InspectTarget::named("HttpRequest");
     pub const HTTP_RESPONSE: InspectTarget = InspectTarget::named("HttpResponse");
     pub const HTTP_CHUNK: InspectTarget = InspectTarget::named("HttpChunk");
+    pub const HTTP_CHUNK_SIZE: InspectTarget = InspectTarget::named("HttpChunkSize");
+    pub const HTTP_CHUNK_DATA: InspectTarget = InspectTarget::named("HttpChunkData");
+    pub const HTTP_CHUNK_DELIMITER: InspectTarget = InspectTarget::named("HttpChunkDelimiter");
+    pub const HTTP_TRAILERS: InspectTarget = InspectTarget::named("HttpTrailers");
     pub const HTTP_BODY: InspectTarget = InspectTarget::named("HttpBody");
     pub const ID3V2: InspectTarget = InspectTarget::named("Id3v2");
     pub const ID3V1: InspectTarget = InspectTarget::named("Id3v1");
@@ -158,6 +162,10 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         targets::HTTP_REQUEST
         | targets::HTTP_RESPONSE
         | targets::HTTP_CHUNK
+        | targets::HTTP_CHUNK_SIZE
+        | targets::HTTP_CHUNK_DATA
+        | targets::HTTP_CHUNK_DELIMITER
+        | targets::HTTP_TRAILERS
         | targets::HTTP_BODY
         | crate::targets::RTP_PACKET
         | crate::targets::RTP_H264_PACKET
@@ -280,7 +288,10 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         | crate::targets::DASH_MPD
         | crate::targets::MSF_CATALOG
         | crate::targets::WEBVTT_DOCUMENT => PayloadKind::TextUtf8,
-        targets::HTTP_REQUEST | targets::HTTP_RESPONSE => PayloadKind::TextUtf8,
+        targets::HTTP_REQUEST
+        | targets::HTTP_RESPONSE
+        | targets::HTTP_CHUNK_SIZE
+        | targets::HTTP_TRAILERS => PayloadKind::TextUtf8,
         _ => PayloadKind::Binary,
     };
     let embeds_units = matches!(
@@ -346,6 +357,10 @@ pub(crate) fn profile(video: crate::video::Bindings, target: InspectTarget) -> S
         targets::HTTP_REQUEST
         | targets::HTTP_RESPONSE
         | targets::HTTP_CHUNK
+        | targets::HTTP_CHUNK_SIZE
+        | targets::HTTP_CHUNK_DATA
+        | targets::HTTP_CHUNK_DELIMITER
+        | targets::HTTP_TRAILERS
         | targets::HTTP_BODY => "HTTP",
         InspectTarget::RawBytes => "RAW",
         _ => "FIELD",
@@ -418,6 +433,10 @@ pub enum HttpPartKind {
     Request,
     Response,
     Chunk,
+    ChunkSize,
+    ChunkData,
+    ChunkDelimiter,
+    Trailers,
     Body,
 }
 
@@ -448,6 +467,34 @@ impl HttpPartKind {
                     header_suffix: "\r\n",
                 },
             },
+            Self::ChunkSize => &WirePart {
+                protocol: "HTTP",
+                label: "Chunk size",
+                target: targets::HTTP_CHUNK_SIZE,
+                direction: WireDirection::Rx,
+                layout: WireLayout::Text,
+            },
+            Self::ChunkData => &WirePart {
+                protocol: "HTTP",
+                label: "Chunk data",
+                target: targets::HTTP_CHUNK_DATA,
+                direction: WireDirection::Rx,
+                layout: WireLayout::Payload,
+            },
+            Self::ChunkDelimiter => &WirePart {
+                protocol: "HTTP",
+                label: "Chunk delimiter",
+                target: targets::HTTP_CHUNK_DELIMITER,
+                direction: WireDirection::Rx,
+                layout: WireLayout::Text,
+            },
+            Self::Trailers => &WirePart {
+                protocol: "HTTP",
+                label: "Trailers",
+                target: targets::HTTP_TRAILERS,
+                direction: WireDirection::Rx,
+                layout: WireLayout::Text,
+            },
             Self::Body => &WirePart {
                 protocol: "HTTP",
                 label: "Body",
@@ -462,6 +509,10 @@ impl HttpPartKind {
             targets::HTTP_REQUEST => Some(Self::Request),
             targets::HTTP_RESPONSE => Some(Self::Response),
             targets::HTTP_CHUNK => Some(Self::Chunk),
+            targets::HTTP_CHUNK_SIZE => Some(Self::ChunkSize),
+            targets::HTTP_CHUNK_DATA => Some(Self::ChunkData),
+            targets::HTTP_CHUNK_DELIMITER => Some(Self::ChunkDelimiter),
+            targets::HTTP_TRAILERS => Some(Self::Trailers),
             targets::HTTP_BODY => Some(Self::Body),
             _ => None,
         }

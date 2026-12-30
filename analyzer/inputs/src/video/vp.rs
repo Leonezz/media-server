@@ -12,13 +12,13 @@ use crate::{
 use analyzer_core::{Key, model::PreviewLimit};
 use codec_vp8::{
     frame::Vp8Frame,
-    vpcc::{VpCodec, VpCodecConfigurationRecord},
+    vpcc::{VpCodec, VpCodecConfigurationRecord, VpLevelPolicy, VpcCFullBox},
 };
 use codec_vp9::{
     header::Vp9Frame,
     superframe::{Vp9Superframe, Vp9SuperframeIndex},
 };
-use wire_codec::WireInspect;
+use wire_codec::{WireInspect, WireInspectWith};
 
 pub(super) const VP8: Binding = Binding {
     codec: codecs::VP8,
@@ -110,10 +110,13 @@ const VP_CONFIG: UnitProfile = UnitProfile {
 const fn config_syntax(inspect: fn(Bytes, &VideoParameters) -> Trace) -> Syntax {
     Syntax {
         standalone: Some(|bytes| {
-            if bytes.len() == 8 {
-                trace(VpCodecConfigurationRecord::inspect_bytes(bytes))
+            let policy = VpLevelPolicy::AllowV1_0Undefined;
+            if bytes.len() == VpCodecConfigurationRecord::LEN {
+                trace(VpCodecConfigurationRecord::inspect_bytes_with(
+                    bytes, policy,
+                ))
             } else {
-                trace(codec_vp8::vpcc::VpcCFullBox::inspect_bytes(bytes))
+                trace(VpcCFullBox::inspect_bytes_with(bytes, policy))
             }
         }),
         ..Syntax::new(

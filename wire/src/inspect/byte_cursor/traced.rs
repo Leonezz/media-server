@@ -13,12 +13,13 @@ use crate::{
         options::{InspectOptions, TableSelection, TableWindow},
         tree::{
             BitCoding, BitOrder, BitPos, BitSpan, FieldDescriptor, FieldSpec, InspectLabel,
-            InspectReport, NodeStatus, ScopeSpec, SyntaxTreeBuilder, SyntaxValue,
+            InspectReport, LengthBound, NodeStatus, PayloadProgress, ScopeSpec, SyntaxTreeBuilder,
+            SyntaxValue,
         },
     },
 };
 
-use super::ByteCursor;
+use super::{ByteCursor, LengthPrefix};
 
 enum BitExtent {
     Fixed(usize),
@@ -172,6 +173,33 @@ impl InspectByteReader {
             return mapped;
         }
         self.builder.push_mapped(field, span, coding, raw, mapped)
+    }
+
+    /// Both a raw field and a child scope commit their declared slice atomically.
+    /// Report actual consumption even if the child failed, or None on a short read.
+    fn read_length_prefixed<T, E: From<WireCodecError> + fmt::Display>(
+        &mut self,
+        field: FieldSpec,
+        prefix: LengthPrefix,
+        validate: impl FnOnce(usize) -> Result<(), E>,
+        read: impl FnOnce(&mut Self, usize) -> (Result<T, E>, Option<usize>),
+    ) -> Result<T, E> {
+        let prefix_id = self.builder.next_node_id();
+        let len = prefix.read(self, field, validate)?;
+        let payload = self.builder.next_node_id();
+        let available = self.remaining();
+        let (result, consumed) = read(self, len);
+        if !self.silent {
+            self.builder.record_length_bound(LengthBound {
+                prefix: prefix_id,
+                payload,
+                progress: match consumed {
+                    Some(n) => PayloadProgress::Consumed(n as u32),
+                    None => PayloadProgress::ShortBy((len - available) as u32),
+                },
+            });
+        }
+        result
     }
 
     fn read_blob(

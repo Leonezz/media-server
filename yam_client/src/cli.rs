@@ -1,7 +1,7 @@
 use std::{
     ffi::OsStr,
     net::SocketAddr,
-    num::{NonZeroU64, ParseFloatError, ParseIntError},
+    num::{NonZeroU32, NonZeroU64, ParseFloatError, ParseIntError},
     path::PathBuf,
     time::{Duration, TryFromFloatSecsError},
 };
@@ -134,6 +134,10 @@ pub struct GlobalOpts {
     #[arg(long, global = true)]
     pub no_low_latency: bool,
 
+    /// Add RFC 3640 AAC-LC to WHEP client offers using the source AudioSpecificConfig (e.g. 1190)
+    #[arg(long, global = true, value_name = "ASC_HEX", value_parser = RedactedValue(parse_whep_aac_config))]
+    pub whep_aac_config: Option<Box<webrtc_proto::negotiate::AacHbrParameters>>,
+
     /// CENC decryption key pair (`<KID_UUID_OR_HEX>:<32_HEX_KEY>`, repeatable)
     #[arg(long = "cenc-key", global = true, value_name = "KID:KEY_HEX", value_parser = RedactedValue(parse_cenc_key_pair))]
     pub cenc_keys: Vec<mp4_adapter::cenc::CencKey>,
@@ -159,10 +163,35 @@ impl Default for GlobalOpts {
             connect_timeout: Duration::from_secs(10),
             idle_timeout: Duration::from_secs(15),
             no_low_latency: false,
+            whep_aac_config: None,
             cenc_keys: Vec::new(),
             pull_subtitles: false,
         }
     }
+}
+
+fn parse_whep_aac_config(
+    raw: &str,
+) -> Result<Box<webrtc_proto::negotiate::AacHbrParameters>, String> {
+    const MAX_ASC_BYTES: usize = 256;
+    if raw.is_empty()
+        || raw.len() > MAX_ASC_BYTES * 2
+        || !raw.len().is_multiple_of(2)
+        || !raw.bytes().all(|ch| ch.is_ascii_hexdigit())
+    {
+        return Err("expected hexadecimal AAC AudioSpecificConfig bytes".into());
+    }
+    let bytes = (0..raw.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&raw[i..i + 2], 16))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "invalid AAC AudioSpecificConfig")?;
+    webrtc_proto::negotiate::AacHbrParameters::from_asc(&bytes)
+        .map(Box::new)
+        .map_err(|_| {
+            "expected a complete AAC-LC AudioSpecificConfig for one or two channels up to 48 kHz"
+                .into()
+        })
 }
 
 fn parse_cenc_key_pair(raw: &str) -> Result<mp4_adapter::cenc::CencKey, String> {
@@ -340,6 +369,9 @@ pub enum VideoCodecExpect {
 pub enum AudioCodecExpect {
     Aac,
     Opus,
+    Mp3,
+    Ac3,
+    Eac3,
     Any,
     None,
 }
@@ -427,6 +459,26 @@ debug_options!(
     PushArgs, protocol, source, loop_input, pace, duration, ice_policy
 );
 
+/// The absence of a CLI option requests automatic selection. An explicit
+/// choice must never fall back to a different track.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mp4TrackChoice {
+    Disabled,
+    Id(NonZeroU32),
+}
+
+impl std::str::FromStr for Mp4TrackChoice {
+    type Err = ParseIntError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if text == "none" {
+            Ok(Self::Disabled)
+        } else {
+            text.parse().map(Self::Id)
+        }
+    }
+}
+
 #[derive(Clone, Args)]
 pub struct PushArgs {
     /// Target ingest URL (`rtmp(s)://`, `rtsp(s)://`, `srt://`, `rist://`, `moqt://`, `moq://`, `quic://`, `wt://`, or `http(s)://` with `--protocol`)
@@ -441,7 +493,7 @@ pub struct PushArgs {
     #[arg(long, value_enum, default_value_t = PushSourceKind::Synthetic)]
     pub source: PushSourceKind,
 
-    /// File path (FLV, MP4, fMP4, MPEG-TS, or AV02 IVF), or `-` for stdin (FLV, streaming fMP4, or MPEG-TS).
+    /// File path (FLV, MP4, fMP4, MPEG-TS, or AV02 IVF), or `-` for stdin (FLV, sequential fast-start MP4, streaming fMP4, or MPEG-TS).
     /// For VVC in MPEG-TS use `--source ts --input sample.ts` with RTSP, SRT, or RIST.
     /// For experimental AV2 with one texture stream use `--protocol cmaf` with `--source mp4` or `--source ivf --ivf-pts-as-dts N`.
     /// IVF requires a regular file and is checked in full before publishing.
@@ -459,13 +511,13 @@ pub struct PushArgs {
     #[arg(long, value_enum, default_value_t = PaceMode::Realtime)]
     pub pace: PaceMode,
 
-    /// Explicit MP4 video track ID (default: first enabled supported video track)
-    #[arg(long, value_name = "TRACK_ID")]
-    pub video_track: Option<u32>,
+    /// Required MP4 video track ID, or 'none' for audio only. Auto-select by default.
+    #[arg(long, value_name = "ID_OR_NONE")]
+    pub video_track: Option<Mp4TrackChoice>,
 
-    /// Explicit MP4 audio track ID (default: first enabled supported audio track)
-    #[arg(long, value_name = "TRACK_ID")]
-    pub audio_track: Option<u32>,
+    /// Required MP4 audio track ID, or 'none' for video only. Auto-select by default.
+    #[arg(long, value_name = "ID_OR_NONE")]
+    pub audio_track: Option<Mp4TrackChoice>,
 
     /// Stop pushing after this duration (e.g. `10s`)
     #[arg(long, value_parser = RedactedValue(parse_duration))]
@@ -539,6 +591,9 @@ debug_options!(
 pub struct PullArgs {
     /// Source playback URL (`rtmp(s)://`, `rtsp(s)://`, `moqt://`, `moq://`, `quic://`, `wt://`, or `http(s)://` with `--protocol`)
     /// For MPEG-TS, use `udp://`, `rtp://` (MP2T), or `http(s)://` with `--protocol httpts`.
+    ///
+    /// For HTTP-FLV, `flv=standard` rejects incompatible audio even with implicit or explicit `tracks=auto`.
+    /// Request `?flv=standard&tracks=video` for AVC only, or `?flv=enhanced` to keep Opus, AC-3 or E-AC-3.
     pub source: String,
 
     /// Media protocol (required for `http://` and `https://` URLs; otherwise derived from scheme)
@@ -554,7 +609,7 @@ pub struct PullArgs {
     #[arg(long, value_enum)]
     pub out_format: Option<FileOutputFormat>,
 
-    /// FLV muxing mode when writing FLV `-o/--output`
+    /// FLV output mode. Standard rejects Opus, AC-3 and E-AC-3. Set the input mode in the URL.
     #[arg(long, value_enum, default_value_t = FlvOutputMode::Enhanced)]
     pub flv_mode: FlvOutputMode,
 
@@ -641,7 +696,8 @@ pub struct PipeArgs {
     pub outputs: Vec<String>,
 
     /// Override the local input container (`.ts` selects MPEG-TS, stdin defaults to FLV).
-    /// Use `--in-format ts -i -` for MPEG-TS on stdin.
+    /// Use `--in-format ts -i -` for MPEG-TS on stdin,
+    /// or `--in-format mp4 -i -` for sequential fast-start MP4 or streaming fMP4.
     /// AV02 IVF requires `--in-format ivf --ivf-pts-as-dts N` and a regular
     /// file. The full file is checked before any output is opened.
     /// Valid IVF outputs are MP4, fMP4, CMAF, stats and discard.
@@ -671,15 +727,16 @@ pub struct PipeArgs {
     #[arg(long, value_enum, default_value_t = PaceMode::Realtime)]
     pub pace: PaceMode,
 
-    /// Explicit MP4 video track ID (default: first enabled supported video track)
-    #[arg(long, value_name = "TRACK_ID")]
-    pub video_track: Option<u32>,
+    /// Required MP4 video track ID, or 'none' for audio only. Auto-select by default.
+    #[arg(long, value_name = "ID_OR_NONE")]
+    pub video_track: Option<Mp4TrackChoice>,
 
-    /// Explicit MP4 audio track ID (default: first enabled supported audio track)
-    #[arg(long, value_name = "TRACK_ID")]
-    pub audio_track: Option<u32>,
+    /// Required MP4 audio track ID, or 'none' for video only. Auto-select by default.
+    #[arg(long, value_name = "ID_OR_NONE")]
+    pub audio_track: Option<Mp4TrackChoice>,
 
-    /// FLV muxing mode when writing `.flv` file outputs
+    /// FLV output mode. Standard rejects Opus, AC-3 and E-AC-3.
+    /// Use enhanced to keep audio or `--audio-track none` for video-only MP4 input.
     #[arg(long, value_enum, default_value_t = FlvOutputMode::Enhanced)]
     pub flv_mode: FlvOutputMode,
 
@@ -732,10 +789,16 @@ pub enum MatrixIngest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum MatrixEgress {
     Httpflv,
+    /// Request the synthetic stream's AVC track only in standard FLV.
     HttpflvStd,
+    /// Verify that standard FLV rejects the synthetic Opus track with HTTP 406.
+    HttpflvStdRejectAudio,
     Httpfmp4,
     Hls,
+    HlsTs,
     Dash,
+    /// ISO BMFF live DASH with complete segments, including Layer III audio.
+    DashIsoff,
     Rtmp,
     Rtsp,
     Whep,
@@ -788,9 +851,12 @@ pub struct MatrixArgs {
         default_values_t = [
             MatrixEgress::Httpflv,
             MatrixEgress::HttpflvStd,
+            MatrixEgress::HttpflvStdRejectAudio,
             MatrixEgress::Httpfmp4,
             MatrixEgress::Hls,
+            MatrixEgress::HlsTs,
             MatrixEgress::Dash,
+            MatrixEgress::DashIsoff,
             MatrixEgress::Rtmp,
             MatrixEgress::Rtsp,
             MatrixEgress::Whep,
@@ -1124,6 +1190,26 @@ mod tests {
     }
 
     #[test]
+    fn whep_aac_requires_a_complete_explicit_asc() {
+        let parse = |value: &str| {
+            ClientCli::try_parse_from([
+                "yam_client",
+                "pull",
+                "http://127.0.0.1/webrtc/v1/whep/live/demo",
+                "--whep-aac-config",
+                value,
+            ])
+        };
+        for (asc, hz, channels) in [("1190", 48_000, 2), ("1208", 44_100, 1)] {
+            let plan = parse(asc).unwrap().global.whep_aac_config.unwrap();
+            assert_eq!((plan.clock_rate(), plan.channels()), (hz, channels));
+        }
+        for bad in ["", "119", "1190ff", "zz", "11", "2B9208", "1111;other"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn parses_push_pull_pipe_matrix_turn() {
         let push = ClientCli::try_parse_from([
             "yam_client",
@@ -1201,7 +1287,7 @@ mod tests {
             "--ingest",
             "rtmp,whip",
             "--egress",
-            "httpflv,whep",
+            "httpflv,hls-ts,dash-isoff,whep",
             "--include-advanced",
         ])
         .unwrap();
@@ -1209,7 +1295,15 @@ mod tests {
             panic!();
         };
         assert_eq!(m.ingest, vec![MatrixIngest::Rtmp, MatrixIngest::Whip]);
-        assert_eq!(m.egress, vec![MatrixEgress::Httpflv, MatrixEgress::Whep]);
+        assert_eq!(
+            m.egress,
+            vec![
+                MatrixEgress::Httpflv,
+                MatrixEgress::HlsTs,
+                MatrixEgress::DashIsoff,
+                MatrixEgress::Whep
+            ]
+        );
         assert!(m.include_advanced);
 
         let turn = ClientCli::try_parse_from([
@@ -1250,8 +1344,15 @@ mod tests {
         };
         assert_eq!(mp.source, PushSourceKind::Mp4);
         assert_eq!(mp.input.as_deref(), Some("demo.mp4"));
-        assert_eq!(mp.video_track, Some(1));
-        assert_eq!(mp.audio_track, Some(2));
+        assert_eq!(
+            mp.video_track,
+            Some(Mp4TrackChoice::Id(1.try_into().unwrap()))
+        );
+        assert_eq!(
+            mp.audio_track,
+            Some(Mp4TrackChoice::Id(2.try_into().unwrap()))
+        );
+        assert!("0".parse::<Mp4TrackChoice>().is_err());
         assert_eq!(mp.pace, PaceMode::Asap);
 
         let mp4_pipe =
@@ -1271,6 +1372,8 @@ mod tests {
             "-",
             "--in-format",
             "mp4",
+            "--audio-track",
+            "none",
             "-o",
             "stats",
         ])
@@ -1279,6 +1382,7 @@ mod tests {
             panic!();
         };
         assert_eq!(fpi.input, "-");
+        assert_eq!(fpi.audio_track, Some(Mp4TrackChoice::Disabled));
         assert_eq!(fpi.in_format, Some(FileInputFormat::Mp4));
 
         let hls_std = ClientCli::try_parse_from([

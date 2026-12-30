@@ -42,16 +42,20 @@ pub fn index_sample(
     }
     let mut offset = start;
     let mut count = 0;
-    let result = visit_vp9_sample(&bytes, |index, range| {
-        offset = start + range.end;
-        count += 1;
-        append(
-            crate::units::VP9_FRAME,
-            crate::targets::VP9_FRAME_HEADER,
-            start + range.start..offset,
-            format!("VP9 Frame #{index} ({}B)", range.len()),
-        );
-    });
+    let result = visit_vp9_sample(
+        &bytes,
+        |index, range| {
+            offset = start + range.end;
+            count += 1;
+            append(
+                crate::units::VP9_FRAME,
+                crate::targets::VP9_FRAME_HEADER,
+                start + range.start..offset,
+                format!("VP9 Frame #{index} ({}B)", range.len()),
+            );
+        },
+        |_, _| Ok(()),
+    );
     if count == 0 {
         append(
             crate::units::VP9_FRAME,

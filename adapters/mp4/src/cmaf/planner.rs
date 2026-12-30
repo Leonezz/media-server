@@ -82,7 +82,13 @@ impl CmafSegmenter {
                     && mux.video.samples.is_empty()
                     && (!segment.parts.is_empty()
                         || mux.audio.samples.first().is_some_and(|s| s.dts_ns < dts));
-                let recovery = segment.parts.first().is_some_and(|p| !p.independent) && elapsed > 0;
+                // A video keyframe recovers a non-sync video start only.
+                // It cannot replenish a Layer III bit reservoir.
+                let recovery = segment.parts.first().is_some_and(|part| {
+                    part.tracks
+                        .video
+                        .is_none_or(|span| !span.starts_with_sync_sample)
+                }) && elapsed > 0;
                 if sample.is_sync
                     && (resume || recovery || (has_video && elapsed >= cfg.min_segment_duration_ns))
                 {
@@ -119,7 +125,7 @@ impl CmafSegmenter {
 
     /// Audio can cross a video cut only while the incoming picture advances
     /// the published frontier. A forced cut during catch-up must release it.
-    pub(super) fn cut_boundary(&self, next: &PendingSample) -> Boundary {
+    pub(super) fn cut_boundary<'a>(&self, next: &'a PendingSample) -> Boundary<'a> {
         if matches!(next.track, Track::Video { .. }) && !self.catching_up(next) {
             self.mux.video_cut(next)
         } else {

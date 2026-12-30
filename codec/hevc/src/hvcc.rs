@@ -1,4 +1,4 @@
-//! ISO/IEC 14496-15 §8.3.3.1.2 `HEVCDecoderConfigurationRecord` (`hvcC`).
+//! ISO/IEC 14496-15:2024 §8.3.2.1.2 `HEVCDecoderConfigurationRecord` (`hvcC`).
 
 use std::borrow::Cow;
 
@@ -26,22 +26,26 @@ pub const HVCC_CONFIGURATION_VERSION: u8 = 1;
 /// Validated length-prefixed NALU size byte width (`1`, `2`, or `4` bytes; `lengthSizeMinusOne == 2` is invalid in `hvcC`).
 #[repr(u8)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+#[inspect(table = "hevc.length_size_minus_one", spec = media_standards::ISO_14496_15_2024, clause = "8.3.2.1.3")]
 pub enum HevcNaluLengthSize {
-    #[inspect(label = "1 byte")]
+    /// Each sample NAL unit has a one-byte length prefix.
+    #[inspect(value = 0, label = "1 byte")]
     OneByte = 1,
-    #[inspect(label = "2 bytes")]
+    /// Each sample NAL unit has a two-byte length prefix.
+    #[inspect(value = 1, label = "2 bytes")]
     TwoBytes = 2,
+    /// Each sample NAL unit has a four-byte length prefix.
     #[default]
-    #[inspect(label = "4 bytes")]
+    #[inspect(value = 3, label = "4 bytes")]
     FourBytes = 4,
 }
 
 impl HevcNaluLengthSize {
     pub fn try_from_minus_one(val: u8) -> HevcCodecResult<Self> {
-        match val & 0x03 {
-            0 => Ok(Self::OneByte),
-            1 => Ok(Self::TwoBytes),
-            3 => Ok(Self::FourBytes),
+        match val {
+            v if v == Self::OneByte.minus_one() => Ok(Self::OneByte),
+            v if v == Self::TwoBytes.minus_one() => Ok(Self::TwoBytes),
+            v if v == Self::FourBytes.minus_one() => Ok(Self::FourBytes),
             other => Err(HevcCodecError::InvalidNaluLengthSizeMinusOne(other)),
         }
     }
@@ -124,18 +128,19 @@ impl WireInspectWith<(u8, &HevcParameterSets)> for HvccNaluStream {
     }
 }
 
-/// Closed 2-bit ISO/IEC 14496-15 §8.3.3.1.2 `parallelismType` (`0..=3`).
+/// Closed 2-bit ISO/IEC 14496-15:2024 §8.3.2.1.2 `parallelismType` (`0..=3`).
 #[repr(u8)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+#[inspect(table = "hevc.parallelism_type", spec = media_standards::ISO_14496_15_2024, clause = "8.3.2.1.3")]
 pub enum HevcParallelismType {
-    /// `0`: Mixed-type parallel decoding or parallelism type unknown.
+    /// The stream supports mixed parallel decoding modes or the mode is unknown.
     #[default]
     MixedOrUnknown = 0,
-    /// `1`: Slice-based parallel decoding.
+    /// Slices enable parallel decoding.
     SliceBased = 1,
-    /// `2`: Tile-based parallel decoding.
+    /// Tiles enable parallel decoding.
     TileBased = 2,
-    /// `3`: Entropy-coding-sync / Wavefront-based parallel decoding (`WPP`).
+    /// Entropy coding synchronization enables wavefront parallel processing (WPP).
     WavefrontBased = 3,
 }
 
@@ -143,9 +148,9 @@ impl HevcParallelismType {
     #[inline]
     pub const fn from_2bits(val: u8) -> Self {
         match val & 0x03 {
-            0 => Self::MixedOrUnknown,
-            1 => Self::SliceBased,
-            2 => Self::TileBased,
+            v if v == Self::MixedOrUnknown.as_u8() => Self::MixedOrUnknown,
+            v if v == Self::SliceBased.as_u8() => Self::SliceBased,
+            v if v == Self::TileBased.as_u8() => Self::TileBased,
             _ => Self::WavefrontBased,
         }
     }
@@ -182,29 +187,32 @@ impl From<HevcParallelismType> for u8 {
     }
 }
 
-/// Closed 2-bit ISO/IEC 14496-15 §8.3.3.1.2 `constantFrameRate` (`0..=3`).
+/// Closed 2-bit ISO/IEC 14496-15:2024 §8.3.2.1.2 `constantFrameRate` (`0..=3`).
 #[repr(u8)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+#[inspect(table = "hevc.constant_frame_rate", spec = media_standards::ISO_14496_15_2024, clause = "8.3.2.1.3")]
 pub enum HevcConstantFrameRate {
-    /// `0`: Unknown whether stream is of constant frame rate.
+    /// The stream may have a constant or variable frame rate.
     #[default]
+    #[inspect(status = unspecified)]
     Unknown = 0,
-    /// `1`: Stream is of constant frame rate.
+    /// The entire stream has a constant frame rate.
     Constant = 1,
-    /// `2`: Representation of each temporal layer in the stream is of constant frame rate.
+    /// The representation of each temporal layer has a constant frame rate.
     PerTemporalLayer = 2,
-    /// `3`: Reserved by ISO/IEC 14496-15.
-    Reserved3 = 3,
+    /// No frame rate meaning is assigned to this code.
+    #[inspect(status = unassigned)]
+    Unassigned3 = 3,
 }
 
 impl HevcConstantFrameRate {
     #[inline]
     pub const fn from_2bits(val: u8) -> Self {
         match val & 0x03 {
-            0 => Self::Unknown,
-            1 => Self::Constant,
-            2 => Self::PerTemporalLayer,
-            _ => Self::Reserved3,
+            v if v == Self::Unknown.as_u8() => Self::Unknown,
+            v if v == Self::Constant.as_u8() => Self::Constant,
+            v if v == Self::PerTemporalLayer.as_u8() => Self::PerTemporalLayer,
+            _ => Self::Unassigned3,
         }
     }
 
@@ -341,7 +349,7 @@ impl InspectLabel for HevcTemporalLayerCount {}
 
 /// NALU array inside `HEVCDecoderConfigurationRecord` (e.g. `VPS`, `SPS`, `PPS`, or `SEI`).
 #[derive(Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "hevc_parameter_set_array", spec = media_standards::ISO_14496_15_2022, syntax = "8.3.3.1.2")]
+#[wire(name = "hevc_parameter_set_array", spec = media_standards::ISO_14496_15_2024, syntax = "8.3.2.1.2", semantics = "8.3.2.1.3")]
 #[wire_scope(
     array_header,
     doc = "Packed 1-byte array header containing array_completeness, 1 reserved bit, and 6-bit NAL_unit_type."
@@ -367,8 +375,13 @@ impl InspectLabel for HevcTemporalLayerCount {}
 pub struct HevcParameterSetArray {
     /// 1-bit flag indicating whether all NAL units of this type are in the array (1) or additional ones may appear in-band (0).
     pub array_completeness: bool,
-    /// 6-bit HEVC NAL unit type shared by all NAL units in this array (e.g., VPS, SPS, PPS, or SEI).
-    #[wire(rename = "NAL_unit_type", values = HevcNaluType)]
+    /// HEVC NAL unit type shared by all NAL units in this array.
+    #[wire(
+        rename = "NAL_unit_type",
+        values = HevcNaluType,
+        constraint = "8.3.2.1.1",
+        note = "Arrays are limited to VPS, SPS, PPS, prefix SEI and suffix SEI. Readers should ignore arrays of other types."
+    )]
     pub nal_unit_type: HevcNaluType,
     /// Indexed NAL unit entries in this array (0..num_nalus), each carrying a 16-bit length prefix and raw NAL unit bytes.
     pub nalus: Vec<Bytes>,
@@ -386,7 +399,7 @@ impl std::fmt::Debug for HevcParameterSetArray {
 
 /// `HEVCDecoderConfigurationRecord` (`hvcC`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(spec = media_standards::ISO_14496_15_2022, syntax = "8.3.3.1.2", semantics = "8.3.3.1.3")]
+#[wire(spec = media_standards::ISO_14496_15_2024, syntax = "8.3.2.1.2", semantics = "8.3.2.1.3")]
 #[wire(name = "hevc_decoder_configuration_record")]
 #[wire_scope(
     general_profile_flags,
@@ -419,7 +432,7 @@ impl std::fmt::Debug for HevcParameterSetArray {
 #[wire_transient(
     configuration_version,
     doc = "HEVC configuration record version.",
-    constraint = "8.3.3.1.2",
+    constraint = "8.3.2.1.2",
     note = "Must be one."
 )]
 #[wire_transient(
@@ -444,9 +457,11 @@ pub struct HevcDecoderConfigurationRecord {
     pub profile_tier_level: HevcProfileTierLevel,
     /// 12-bit minimum spatial segmentation indicator (0..=4095). 0 means unspecified, higher values bound picture segmentation.
     pub min_spatial_segmentation_idc: HevcSpatialSegmentationIdc,
-    /// 2-bit parallel decoding mode (0 = mixed or unknown, 1 = slice-based, 2 = tile-based, 3 = wavefront).
+    /// Parallel decoding mode used to meet the segmentation restrictions when min_spatial_segmentation_idc is nonzero.
+    #[wire(values = HevcParallelismType)]
     pub parallelism_type: HevcParallelismType,
-    /// 2-bit chroma subsampling format code (0 = 4:0:0 monochrome, 1 = 4:2:0, 2 = 4:2:2, 3 = 4:4:4).
+    /// Two-bit chroma format code using the SPS chroma_format_idc values.
+    #[wire(values = HevcChromaFormatIdc)]
     pub chroma_format: HevcChromaFormatIdc,
     /// 3-bit luma sample bit depth minus 8 on the wire (0..=7), decoded as 8..=15 bits per luma sample.
     pub bit_depth_luma: HevcBitDepth,
@@ -454,14 +469,20 @@ pub struct HevcDecoderConfigurationRecord {
     pub bit_depth_chroma: HevcBitDepth,
     /// 16-bit average frame rate in units of frames per 256 seconds. 0 indicates an unspecified frame rate.
     pub avg_frame_rate: u16,
-    /// 2-bit constant frame rate indicator (0 = unknown, 1 = constant, 2 = constant per temporal layer, 3 = reserved).
+    /// Indicates whether frame rate is constant across the stream or within each temporal layer.
+    #[wire(values = HevcConstantFrameRate)]
     pub constant_frame_rate: HevcConstantFrameRate,
     /// 3-bit temporal layer count (0 = unknown, 1 = single non-scalable layer, 2..=7 = number of temporal sub-layers).
     pub num_temporal_layers: HevcTemporalLayerCount,
     /// 1-bit flag indicating whether all active SPSs guarantee temporal sub-layer upswitching nesting (1) or not (0).
     pub temporal_id_nested: bool,
-    /// NAL unit length prefix width in bytes minus one. Codes 0, 1 and 3 select one, two and four bytes respectively.
-    #[wire(rename = "lengthSizeMinusOne")]
+    /// Sample NAL unit length prefix width in bytes minus one.
+    #[wire(
+        rename = "lengthSizeMinusOne",
+        values = HevcNaluLengthSize,
+        constraint = "8.3.2.1.3",
+        note = "Code 2 is forbidden. Only one-, two- and four-byte prefixes are permitted."
+    )]
     pub length_size: HevcNaluLengthSize,
     /// Indexed NAL unit arrays (0..num_of_arrays) carrying configuration parameter sets and optional SEI units.
     pub arrays: Vec<HevcParameterSetArray>,
@@ -643,13 +664,14 @@ impl WireInspect for HevcParameterSetArray {
         let mut nalus = Vec::with_capacity(num_nalus);
         for idx in 0..num_nalus {
             nalus.push(c.scope_indexed(f.nalus, idx as u32, |nc| {
-                let nalu_len = nc.u16_be(f.nal_unit_length)? as usize;
-                let start = nc.current_byte_offset();
-                let bytes = nc.bytes(f.nal_unit, nalu_len)?;
+                let bytes =
+                    nc.length_prefixed_bytes(f.nal_unit_length, LengthPrefix::U16Be, f.nal_unit)?;
                 if C::TRACING {
                     // An invalid inner NAL must not hide the following array entries.
-                    let report = HevcNalUnit::inspect_bytes(bytes.clone());
-                    nc.mount_subtree_here(start as u32, report.tree);
+                    let start = nc.current_byte_offset() - bytes.len();
+                    nc.mount_subtree_with(start as u32, || {
+                        HevcNalUnit::inspect_bytes(bytes.clone()).tree
+                    });
                 }
                 Ok::<_, WireCodecError>(bytes)
             })?);
@@ -848,5 +870,362 @@ impl WireEncode for HevcDecoderConfigurationRecord {
 
     fn encoded_size_hint(&self) -> usize {
         self.encoded_len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+
+    use wire_codec::{
+        BitHit, BitPos, InspectValues, NodeStatus, RefOrigin, RefRole, SyntaxTree, ValueKey,
+        ValueStatus,
+    };
+
+    use super::*;
+
+    // Main, level 4, one nested layer and no arrays. The sample prefix width is four bytes.
+    const HEADER: [u8; 23] = [
+        1, 1, 0x60, 0, 0, 0, 0xb0, 0, 0, 0, 0, 0, 120, 0xf0, 1, 0xfc, 0xfd, 0xf8, 0xf8, 0, 0, 0x0f,
+        0,
+    ];
+    const LENGTH: &str = "frame_rate_and_length_byte.lengthSizeMinusOne";
+
+    fn check_code<T: InspectLabel + InspectValues>(
+        tree: &SyntaxTree,
+        path: &str,
+        start: BitPos,
+        code: u8,
+        value: T,
+    ) {
+        let node = tree.find_by_path(path).unwrap();
+        let code = u64::from(code);
+        let entry = T::TABLE.lookup(code).unwrap();
+        assert_eq!(entry.key, ValueKey::Exact(code));
+        assert!(entry.summary.is_some());
+        assert_eq!(node.value, SyntaxValue::UInt(code));
+        assert_eq!(node.meaning.as_deref(), Some(entry.label));
+        assert!(std::ptr::eq(node.value_info().unwrap(), entry));
+        assert!(std::ptr::eq(value.value_info().unwrap(), entry));
+        assert_eq!(node.span.start, start);
+        assert_eq!(node.span.effective_bits, 2);
+        assert_eq!(node.span.end.to_wire_bits(), start.to_wire_bits() + 2);
+        for bit in start.bit..start.bit + 2 {
+            assert_eq!(
+                tree.node_at_bit(BitPos::new(start.byte, bit)),
+                BitHit::Node(node.id)
+            );
+        }
+        assert!(node.semantics().sources().any(|(origin, source)| {
+            origin == RefOrigin::Schema
+                && *source
+                    == media_standards::ISO_14496_15_2024
+                        .reference(RefRole::Syntax, Some("8.3.2.1.2"))
+        }));
+    }
+
+    #[test]
+    fn packed_configuration_codes_keep_their_wire_values_and_sources() {
+        use HevcChromaFormatIdc::*;
+        use HevcConstantFrameRate::*;
+        use HevcNaluLengthSize::*;
+        use HevcParallelismType::*;
+
+        for (modes, parallelism, chroma, rate, width) in [
+            (
+                [0xfc, 0xff, 0x4c],
+                MixedOrUnknown,
+                Chroma444,
+                Constant,
+                OneByte,
+            ),
+            (
+                [0xfd, 0xfe, 0x8d],
+                SliceBased,
+                Chroma422,
+                PerTemporalLayer,
+                TwoBytes,
+            ),
+            (
+                [0xfe, 0xfd, 0xcf],
+                TileBased,
+                Chroma420,
+                Unassigned3,
+                FourBytes,
+            ),
+            (
+                [0xff, 0xfc, 0x0c],
+                WavefrontBased,
+                Monochrome,
+                Unknown,
+                OneByte,
+            ),
+        ] {
+            let mut data = HEADER;
+            [data[15], data[16], data[21]] = modes;
+            let plain = HevcDecoderConfigurationRecord::decode_exact(&data[..]).unwrap();
+            let report = HevcDecoderConfigurationRecord::inspect_slice(&data);
+            assert_eq!(report.parsed.unwrap(), plain);
+            assert_eq!(plain.parallelism_type, parallelism);
+            assert_eq!(plain.chroma_format, chroma);
+            assert_eq!(plain.constant_frame_rate, rate);
+            assert_eq!(plain.length_size, width);
+            assert_eq!(width.byte_len(), (data[21] & 3) + 1);
+            assert_eq!(plain.encode_to_bytes().unwrap().as_ref(), &data);
+
+            let tree = &report.tree;
+            check_code(
+                tree,
+                "parallelism_byte.parallelism_type",
+                BitPos::new(15, 6),
+                data[15] & 3,
+                parallelism,
+            );
+            check_code(
+                tree,
+                "chroma_format_byte.chroma_format",
+                BitPos::new(16, 6),
+                data[16] & 3,
+                chroma,
+            );
+            check_code(
+                tree,
+                "frame_rate_and_length_byte.constant_frame_rate",
+                BitPos::new(21, 0),
+                data[21] >> 6,
+                rate,
+            );
+            check_code(tree, LENGTH, BitPos::new(21, 6), data[21] & 3, width);
+        }
+        assert_eq!(
+            Unknown.value_info().unwrap().status,
+            ValueStatus::Unspecified
+        );
+        assert_eq!(
+            Unassigned3.value_info().unwrap().status,
+            ValueStatus::Unassigned
+        );
+        for (table, name) in [
+            (HevcParallelismType::TABLE, "hevc.parallelism_type"),
+            (HevcConstantFrameRate::TABLE, "hevc.constant_frame_rate"),
+            (HevcNaluLengthSize::TABLE, "hevc.length_size_minus_one"),
+        ] {
+            assert_eq!(table.name, name);
+            assert_eq!(
+                table.refs,
+                &[media_standards::ISO_14496_15_2024
+                    .reference(RefRole::ValueTable, Some("8.3.2.1.3"))]
+            );
+            assert!(table.lookup(4).is_none());
+        }
+    }
+
+    #[test]
+    fn unknown_or_forbidden_codes_do_not_alias_valid_values() {
+        for code in 0..=u8::MAX {
+            assert_eq!(HevcParallelismType::try_from(code).is_ok(), code <= 3);
+            assert_eq!(HevcConstantFrameRate::try_from(code).is_ok(), code <= 3);
+            assert_eq!(HevcChromaFormatIdc::try_from(code).is_ok(), code <= 3);
+            if !matches!(code, 0 | 1 | 3) {
+                assert!(matches!(
+                    HevcNaluLengthSize::try_from_minus_one(code),
+                    Err(HevcCodecError::InvalidNaluLengthSizeMinusOne(raw)) if raw == code
+                ));
+                assert!(HevcNaluLengthSize::TABLE.lookup(u64::from(code)).is_none());
+            }
+        }
+        assert!(HevcChromaFormatIdc::try_from(u64::MAX).is_err());
+
+        let mut data = HEADER;
+        data[21] = 0x0e;
+        let mut reader = ByteReader::from_slice(&data);
+        let plain = HevcDecoderConfigurationRecord::decode(&mut reader);
+        let (report, rest) =
+            HevcDecoderConfigurationRecord::inspect_prefix(Bytes::copy_from_slice(&data));
+        for result in [plain, report.parsed] {
+            assert!(matches!(
+                result,
+                Err(HevcCodecError::InvalidNaluLengthSizeMinusOne(2))
+            ));
+        }
+        assert_eq!(reader.into_inner(), &data[22..]);
+        assert_eq!(rest.as_ref(), &data[22..]);
+        let node = report.tree.find_by_path(LENGTH).unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(node.value, SyntaxValue::UInt(2));
+        assert_eq!(node.span.start, BitPos::new(21, 6));
+        assert_eq!(node.span.end, BitPos::new(22, 0));
+        assert!(node.value_info().is_none());
+        assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+        assert!(node.semantics().refs().any(|source| {
+            *source
+                == media_standards::ISO_14496_15_2024
+                    .reference(RefRole::Constraint, Some("8.3.2.1.3"))
+        }));
+    }
+
+    #[test]
+    fn truncated_configuration_never_looks_up_a_partial_code() {
+        for end in 0..HEADER.len() {
+            let mut reader = ByteReader::from_slice(&HEADER[..end]);
+            let plain = HevcDecoderConfigurationRecord::decode(&mut reader);
+            let (report, rest) = HevcDecoderConfigurationRecord::inspect_prefix(
+                Bytes::copy_from_slice(&HEADER[..end]),
+            );
+            for result in [plain, report.parsed] {
+                assert!(matches!(
+                    result,
+                    Err(HevcCodecError::Wire(WireCodecError::UnexpectedEof { .. }))
+                ));
+            }
+            assert_eq!(reader.into_inner(), rest.as_ref());
+            assert!(
+                report
+                    .tree
+                    .nodes
+                    .iter()
+                    .filter(|n| n.status == NodeStatus::Truncated)
+                    .all(|n| n.value_info().is_none())
+            );
+            assert_eq!(report.tree.find_by_path(LENGTH).is_some(), end == 22);
+        }
+    }
+
+    #[test]
+    fn sps_and_configuration_share_chroma_codes_across_bit_encodings() {
+        let table = HevcChromaFormatIdc::TABLE;
+        assert_eq!(table.name, "hevc.chroma_format_idc");
+        assert_eq!(
+            table.refs,
+            &[media_standards::H265_V10.reference(RefRole::ValueTable, Some("Table 6-1"))]
+        );
+        let mut sps = HevcSps::minimal_main(
+            NonZeroU32::new(640).unwrap(),
+            NonZeroU32::new(360).unwrap(),
+            HevcProfileTierLevel::default(),
+        );
+        for (code, bits) in [(0u8, 1), (1, 3), (2, 3), (3, 5)] {
+            sps.chroma_format_idc = HevcChromaFormatIdc::try_from(code).unwrap();
+            let raw = sps.to_nalu().encode_to_bytes().unwrap();
+            let plain = HevcSps::decode_wire(&mut ByteReader::new(raw.clone())).unwrap();
+            let report = HevcSps::inspect_bytes(raw);
+            assert_eq!(plain, sps);
+            assert_eq!(report.parsed.unwrap(), plain);
+            let node = report
+                .tree
+                .find_by_path("sps_rbsp.chroma_format_idc")
+                .unwrap();
+            assert_eq!(node.span.effective_bits, bits);
+            assert_eq!(node.value, SyntaxValue::UInt(u64::from(code)));
+            assert!(std::ptr::eq(
+                node.value_info().unwrap(),
+                table.lookup(u64::from(code)).unwrap()
+            ));
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+        }
+    }
+
+    #[test]
+    fn configuration_bounds_preserve_raw_nals_across_optional_inner_failures() {
+        use wire_codec::PayloadProgress;
+
+        let mut data = HEADER.to_vec();
+        data[22] = 1;
+        // Three NALs, with an invalid temporal_id_plus1 in the first and an
+        // empty final NAL. Their framing remains readable independently.
+        data.extend_from_slice(&[0xa1, 0, 3, 0, 2, 0x42, 0, 0, 2, 0x42, 1, 0, 0]);
+        let data = Bytes::from(data);
+        for end in 26..=data.len() {
+            let input = data.slice(..end);
+            let mut plain = ByteReader::new(input.clone());
+            let decoded = HevcDecoderConfigurationRecord::decode(&mut plain);
+            let (report, tail) = HevcDecoderConfigurationRecord::inspect_prefix(input.clone());
+            assert_eq!(tail, plain.into_inner());
+            let tree = report.tree;
+            let ranges = [28..30, 32..34, 36..36];
+            assert_eq!(
+                tree.length_bounds.len(),
+                ranges.iter().filter(|r| r.start <= end).count()
+            );
+            for (bound, range) in tree.length_bounds.iter().zip(ranges) {
+                let prefix = tree.get(bound.prefix).unwrap();
+                let payload = tree.get(bound.payload).unwrap();
+                assert_eq!(prefix.span.byte_range(), range.start - 2..range.start);
+                assert_eq!(prefix.value, SyntaxValue::UInt(range.len() as u64));
+                assert_eq!(payload.span.byte_range(), range.start..range.end.min(end));
+                assert_eq!(tree.length_bound(payload.id), Some(bound));
+                if end < range.end {
+                    assert_eq!(
+                        bound.progress,
+                        PayloadProgress::ShortBy((range.end - end) as u32)
+                    );
+                    assert_eq!(payload.status, NodeStatus::Truncated);
+                    assert_eq!(tail, input.slice(range.start..));
+                } else {
+                    assert_eq!(
+                        bound.progress,
+                        PayloadProgress::Consumed(range.len() as u32)
+                    );
+                    assert_eq!(
+                        payload.value,
+                        SyntaxValue::BytesRange {
+                            start: range.start as u32,
+                            len: range.len() as u32
+                        }
+                    );
+                    assert_eq!(payload.status, NodeStatus::Ok);
+                }
+            }
+            if end == data.len() {
+                let record = decoded.unwrap();
+                assert_eq!(report.parsed.unwrap(), record);
+                assert_eq!(record.arrays[0].nalus[1], data.slice(32..34));
+                assert!(record.arrays[0].nalus[2].is_empty());
+                assert!(
+                    tree.diagnostics
+                        .iter()
+                        .any(|d| d.span.byte_range() == (29..30))
+                );
+                assert!(tail.is_empty());
+            } else {
+                let error = decoded.unwrap_err();
+                assert!(matches!(
+                    error,
+                    HevcCodecError::Wire(WireCodecError::UnexpectedEof { .. })
+                ));
+                assert_eq!(report.parsed.unwrap_err().to_string(), error.to_string());
+            }
+        }
+    }
+
+    #[test]
+    fn raw_array_types_resolve_the_nal_table_even_for_unpermitted_arrays() {
+        for code in 0..64u8 {
+            let mut data = HEADER.to_vec();
+            data[22] = 1;
+            data.extend_from_slice(&[0x80 | code, 0, 0]);
+            let plain = HevcDecoderConfigurationRecord::decode_exact(&data[..]).unwrap();
+            let report = HevcDecoderConfigurationRecord::inspect_slice(&data);
+            assert_eq!(report.parsed.unwrap(), plain);
+            assert_eq!(plain.arrays[0].nal_unit_type.as_u8(), code);
+            let node = report
+                .tree
+                .find_by_path("arrays[0].array_header.NAL_unit_type")
+                .unwrap();
+            assert_eq!(node.span.start, BitPos::new(23, 2));
+            assert_eq!(node.span.end, BitPos::new(24, 0));
+            assert!(std::ptr::eq(
+                node.value_info().unwrap(),
+                HevcNaluType::TABLE.lookup(u64::from(code)).unwrap()
+            ));
+            assert!(node.semantics().refs().any(|source| {
+                *source
+                    == media_standards::ISO_14496_15_2024
+                        .reference(RefRole::Constraint, Some("8.3.2.1.1"))
+            }));
+        }
     }
 }

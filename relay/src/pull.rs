@@ -123,7 +123,7 @@ impl Pull {
                 Box::pin(client.pull_target(endpoint.target.clone(), sink, Some(controls))).await?;
             }
             Source::Whep(url, mode) => {
-                let client = crate::endpoint::webrtc_client(url, *mode);
+                let client = crate::endpoint::webrtc_client(*mode);
                 Box::pin(client.pull_into_sink(url.as_str(), &mut sink, Some(controls))).await?;
             }
             Source::HttpFlv(url) => {

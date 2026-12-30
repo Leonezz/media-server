@@ -1,6 +1,6 @@
 use std::num::{NonZeroU32, NonZeroU64, NonZeroU128};
 
-use codec_common::audio::{AudioConfig, AudioPresentation};
+use codec_common::audio::{AudioCodecCommon, AudioConfig, AudioPresentation};
 use media_core::sample::SampleClock;
 use mp4_formats::{
     boxes::{EditBox, EditListBox, EditListEntry},
@@ -230,10 +230,16 @@ pub struct RemuxAudioStart {
 }
 
 pub(super) fn audio_sample_ticks(
+    codec: AudioCodecCommon,
     scale: NonZeroU32,
     duration: Option<NonZeroU64>,
     packet: u32,
 ) -> u32 {
+    // ETSI TS 102 366 F.2 requires a complete sample_delta. Presentation
+    // trimming is independent of the coded audio duration.
+    if codec == AudioCodecCommon::EAC3 {
+        return packet;
+    }
     let packet = packet.max(1);
     duration.map_or(packet, |duration| {
         rescale_ns_to_ticks(duration.get(), scale.get()).clamp(1, u64::from(packet)) as u32
@@ -260,6 +266,7 @@ impl RemuxAudioStart {
         let duration =
             crate::timeline::u_ticks_to_ns(last_clock.duration.into(), last_clock.timescale);
         let ticks = audio_sample_ticks(
+            last_config.into(),
             self.timescale,
             NonZeroU64::new(duration),
             crate::track::audio_default_sample_ticks(last_config),
@@ -487,29 +494,35 @@ pub(super) const DEFAULT_VIDEO_STEP_NS: u64 = 33_333_333;
 const MAX_SAMPLE_STEP_NS: u64 = 10_000_000_000;
 
 /// The only estimate we need is the duration of a video sample without lookahead.
-/// A repeated slow interval establishes a new frame rate. A single missed frame
-/// or longer pause keeps the old cadence for both sides of the gap.
+/// A repeated outlier establishes a new frame rate. A single short VFR
+/// interval must not turn the next ordinary interval into a missing frame.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct Cadence {
     pub(crate) last_ns: Option<u64>,
     pub(super) duration: Option<VideoDuration>,
     step_ns: Option<u64>,
-    slow_interval_ns: Option<u64>,
+    candidate_ns: Option<u64>,
 }
 
 impl Cadence {
     pub(crate) fn step_ns(self) -> u64 {
-        self.duration.map_or_else(
-            || self.step_ns.unwrap_or(DEFAULT_VIDEO_STEP_NS),
-            |d| d.0.get(),
-        )
+        self.duration
+            .map_or_else(|| self.estimated_step_ns(), |d| d.0.get())
+    }
+
+    fn estimated_step_ns(self) -> u64 {
+        // For an unbounded tail use the latest continuous interval, even
+        // when a shorter interval is still provisional for gap detection.
+        // A suspected pause must never extend the preceding picture.
+        let step = self.step_ns.unwrap_or(DEFAULT_VIDEO_STEP_NS);
+        self.candidate_ns.map_or(step, |delta| step.min(delta))
     }
 
     /// A forced discontinuity cannot establish a new frame rate. Keep
     /// the incoming sample's own duration and reset just the estimate.
     pub(crate) fn keep_rate_from(&mut self, previous: Self) {
         self.step_ns = previous.step_ns;
-        self.slow_interval_ns = previous.slow_interval_ns;
+        self.candidate_ns = previous.candidate_ns;
     }
 
     /// A long VFR sample need not imply missing media. Conversion
@@ -531,19 +544,24 @@ impl Cadence {
         let Some(delta) = dts_ns.checked_sub(previous).filter(|d| *d > 0) else {
             return (Self { duration, ..self }, false);
         };
-        next.slow_interval_ns = None;
+        next.candidate_ns = None;
         let covered = self.covers(delta);
         if delta > MAX_SAMPLE_STEP_NS {
             return (next, !covered);
         }
-        if !covered
-            && self.step_ns.is_some_and(|step| delta >= step * 2)
-            && !self
-                .slow_interval_ns
-                .is_some_and(|prev| prev.abs_diff(delta) <= prev.min(delta) / 4)
-        {
-            next.slow_interval_ns = Some(delta);
-            return (next, true);
+        if let Some(step) = self.step_ns {
+            let gap = !covered && delta >= step * 2;
+            // Keep the actual DTS delta as lookahead. Only the prediction
+            // for a future sample needs confirmation of a faster cadence.
+            let shorter = delta < step - step / 4;
+            if (gap || shorter)
+                && !self.candidate_ns.is_some_and(|prev| {
+                    (prev < step) == shorter && prev.abs_diff(delta) <= prev.min(delta) / 4
+                })
+            {
+                next.candidate_ns = Some(delta);
+                return (next, gap);
+            }
         }
         next.step_ns = Some(delta);
         (next, false)
@@ -552,7 +570,7 @@ impl Cadence {
     pub(super) fn step_ticks(self, timescale: u32) -> u32 {
         // A flushed prefix can end before the most recently observed
         // sample. Its own explicit duration is attached to the sample.
-        rescale_ns_to_ticks(self.step_ns.unwrap_or(DEFAULT_VIDEO_STEP_NS), timescale).max(1) as u32
+        rescale_ns_to_ticks(self.estimated_step_ns(), timescale).max(1) as u32
     }
 }
 

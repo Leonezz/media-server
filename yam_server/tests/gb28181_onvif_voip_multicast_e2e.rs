@@ -9,7 +9,7 @@
 //!    same-origin SSRF rejection, PTZ control, and RTSP media pull.
 
 use std::{
-    net::Ipv4Addr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -32,7 +32,9 @@ use onvif_client::{
     DiscoveryOptions, OnvifClient, OnvifClientConfig, OnvifClientError, discover_onvif_devices,
 };
 use onvif_formats::{ProbeMatch, ProbeMatchesDocument};
-use rtp_formats::codec::telephone_event::{DtmfDigit, RtpDtmfPacketizer, RtpDtmfSequencer};
+use rtp_formats::codec::telephone_event::{
+    DtmfDigit, DtmfToneEvent, RtpDtmfPacketizer, RtpDtmfSequencer,
+};
 use rtsp_client::{
     client::{RtspClient, RtspClientConfig},
     engine::RtspTransportPreference,
@@ -153,7 +155,8 @@ fn spawn_h264_g711_sender(
     })
 }
 
-async fn run_gb28181_scenario(transport: GbMediaTransport, use_tcp_sip: bool) {
+async fn run_gb28181_scenario(sip_ip: IpAddr, transport: GbMediaTransport, use_tcp_sip: bool) {
+    assert!(sip_ip.is_loopback());
     let center = StreamCenter::new();
     let tx = center.handle();
     let mut tasks = ServiceTasks::new(center);
@@ -190,7 +193,7 @@ async fn run_gb28181_scenario(transport: GbMediaTransport, use_tcp_sip: bool) {
     let device_id = GbDeviceId::try_new("34020000001180000001").unwrap();
     let channel_id = GbDeviceId::try_new("34020000001320000001").unwrap();
     let gb_cfg = Gb28181ServerConfig {
-        address: Ipv4Addr::LOCALHOST.into(),
+        address: sip_ip,
         sip_port: 0,
         server_id: server_id.clone(),
         domain: "3402000000".to_owned(),
@@ -206,15 +209,16 @@ async fn run_gb28181_scenario(transport: GbMediaTransport, use_tcp_sip: bool) {
         .prepare()
         .await
         .unwrap();
-    let sip_port = gb.bound_sip_port();
+    let sip_addr = SocketAddr::new(sip_ip, gb.bound_sip_port());
     let ctrl = gb.control_handle();
     tasks.start(|stop| gb.run_until(stop));
 
     let sip_proto_str = if use_tcp_sip { "tcp" } else { "udp" };
     let target = Gb28181TargetUrl::parse(&format!(
-        "sip://{device_id}:gb-secret@127.0.0.1:{sip_port}/{server_id}?transport={sip_proto_str}&channel={channel_id}"
+        "sip://{device_id}:gb-secret@{sip_addr}/{server_id}?transport={sip_proto_str}&channel={channel_id}"
     ))
     .unwrap();
+    assert_eq!(target.server_addr, sip_addr);
     let (ptz_tx, mut ptz_rx) = mpsc::channel(4);
     let mut client_cfg = Gb28181ClientConfig::from_target(&target, "gb-secret".to_owned());
     client_cfg.ptz_tx = Some(ptz_tx);
@@ -413,9 +417,18 @@ async fn run_gb28181_scenario(transport: GbMediaTransport, use_tcp_sip: bool) {
 
 #[tokio::test]
 async fn gb28181_udp_and_tcp_ps_rtp_ingest_ptz_reconnect_and_multi_protocol_playback() {
-    run_gb28181_scenario(GbMediaTransport::Udp, false).await;
-    run_gb28181_scenario(GbMediaTransport::TcpPassive, true).await;
-    run_gb28181_scenario(GbMediaTransport::TcpActive, true).await;
+    let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    run_gb28181_scenario(ip, GbMediaTransport::Udp, false).await;
+    run_gb28181_scenario(ip, GbMediaTransport::TcpPassive, true).await;
+    run_gb28181_scenario(ip, GbMediaTransport::TcpActive, true).await;
+}
+
+#[tokio::test]
+async fn gb28181_ipv6_signaling_and_media_reach_ipv4_playback_clients() {
+    let ip = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    run_gb28181_scenario(ip, GbMediaTransport::Udp, false).await;
+    run_gb28181_scenario(ip, GbMediaTransport::TcpPassive, true).await;
+    run_gb28181_scenario(ip, GbMediaTransport::TcpActive, true).await;
 }
 
 #[tokio::test]
@@ -449,6 +462,38 @@ async fn voip_g711_g722_and_rfc4733_dtmf_rtsp_and_webrtc_e2e() {
     let http_port = http_listener.local_addr().unwrap().port();
     let http = HttpServer::try_new(http_listener, tx.clone(), Some(signaling), auth).unwrap();
     tasks.start(|stop| http.run_until(stop));
+
+    // Publication and the first usable audio frame are separate facts. Do
+    // not race DESCRIBE against ANNOUNCE on a loaded machine.
+    let audio_subscription = |name: &str, protocol| {
+        let center = tx.clone();
+        let stream = StreamIdentifier::new("voip".to_owned(), name.to_owned()).unwrap();
+        async move {
+            tokio::time::timeout(Duration::from_secs(4), async {
+                let mut sub = center
+                    .subscribe_when_published(
+                        stream_center::events::SubscribeRequest::current(
+                            protocol,
+                            stream,
+                            stream_types::PlaybackOptions::default(),
+                        ),
+                        &CancellationToken::new(),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                loop {
+                    match sub.recv().await {
+                        Ok(Some(MediaFrame::Audio { .. })) => return sub,
+                        Ok(Some(_)) => {}
+                        other => panic!("unexpected VoIP audio wait result: {other:?}"),
+                    }
+                }
+            })
+            .await
+            .expect("VoIP publisher must deliver its first audio sample")
+        }
+    };
 
     for (name, cfg, codec_id, sample_rate, payload_bytes) in [
         (
@@ -512,25 +557,15 @@ async fn voip_g711_g722_and_rfc4733_dtmf_rtsp_and_webrtc_e2e() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         });
-        // ANNOUNCE can register a publisher before its audio configuration
-        // reaches the source. DESCRIBE needs the same confirmed track as PLAY.
-        let stream = StreamIdentifier::new("voip".to_owned(), name.to_owned()).unwrap();
-        tokio::time::timeout(Duration::from_secs(4), async {
-            loop {
-                match tx.describe(&stream).await {
-                    Ok(desc) if desc.has_audio && desc.audio_config.is_some() => break,
-                    Ok(_) | Err(stream_center::errors::StreamCenterError::StreamNotFound(_)) => {}
-                    Err(error) => panic!("describing {name} failed: {error}"),
-                }
-                assert!(
-                    !push_task.is_finished(),
-                    "RTSP push ended before {name} was ready"
-                );
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("RTSP audio configuration not ready for {name}"));
+        audio_subscription(name, stream_center::stream_source::PlayProtocol::RTSP)
+            .await
+            .close()
+            .await
+            .unwrap();
+        assert!(
+            !push_task.is_finished(),
+            "RTSP push ended before {name} was ready"
+        );
 
         let (mut rsink, mut rrx) = frame_channel(16);
         let rurl = rtsp_url.clone();
@@ -613,7 +648,7 @@ async fn voip_g711_g722_and_rfc4733_dtmf_rtsp_and_webrtc_e2e() {
     }
 
     // Verify RFC 4733 telephone-event DTMF flows end-to-end across WebRTC WHIP -> StreamCenter ->
-    // both direct subscriber and RTSP Play -> rtsp-client.
+    // a direct subscriber, RTSP Play and WHEP.
     let (whip_tx, whip_rx) = mpsc::channel(32);
     let whip_url = format!("http://127.0.0.1:{http_port}/webrtc/v1/whip/voip/dtmf");
     let whip_task = tokio::spawn(async move {
@@ -641,23 +676,6 @@ async fn voip_g711_g722_and_rfc4733_dtmf_rtsp_and_webrtc_e2e() {
             .await
             .unwrap();
     }
-    let mut sub_dtmf = tokio::time::timeout(Duration::from_secs(4), async {
-        loop {
-            if let Ok(sub) = tx
-                .subscribe(stream_center::events::SubscribeRequest::current(
-                    stream_center::stream_source::PlayProtocol::WebRTC,
-                    StreamIdentifier::new("voip".to_owned(), "dtmf".to_owned()).unwrap(),
-                    stream_types::PlaybackOptions::default(),
-                ))
-                .await
-            {
-                break sub;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("DTMF WHIP stream should publish");
     // Keep sending live audio until the server receives the first SRTP audio frame (DTLS ready),
     // then emit RFC 4733 DTMF digit 5 metadata and assert it arrives via StreamCenter and RTSP Play.
     let dtmf_feed_stop = CancellationToken::new();
@@ -686,18 +704,10 @@ async fn voip_g711_g722_and_rfc4733_dtmf_rtsp_and_webrtc_e2e() {
             i += 1;
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        i
     });
-    tokio::time::timeout(Duration::from_secs(4), async {
-        loop {
-            match sub_dtmf.recv().await {
-                Ok(Some(MediaFrame::Audio { .. })) => break,
-                Ok(Some(_)) => {}
-                other => panic!("unexpected DTMF audio wait result: {other:?}"),
-            }
-        }
-    })
-    .await
-    .expect("first WHIP audio frame must arrive before sending DTMF");
+    let mut sub_dtmf =
+        audio_subscription("dtmf", stream_center::stream_source::PlayProtocol::WebRTC).await;
 
     let (mut rtsp_dtmf_sink, mut rtsp_dtmf_rx) = frame_channel(32);
     let rtsp_dtmf_url = format!("rtsp://127.0.0.1:{rtsp_port}/voip/dtmf");
@@ -722,17 +732,41 @@ async fn voip_g711_g722_and_rfc4733_dtmf_rtsp_and_webrtc_e2e() {
     .await
     .expect("RTSP Play must receive audio before sending DTMF");
 
+    let (whep_sink, mut whep_rx) = mpsc::channel(32);
+    let whep_url = format!("http://127.0.0.1:{http_port}/webrtc/v1/whep/voip/dtmf");
+    let whep_pull = tokio::spawn(async move {
+        WebRtcClient::default()
+            .pull(&whep_url, whep_sink, None)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while let Some(frame) = whep_rx.recv().await {
+            if matches!(frame, MediaFrame::Audio { .. }) {
+                return;
+            }
+        }
+        panic!("WHEP closed before audio");
+    })
+    .await
+    .expect("WHEP must receive audio before sending DTMF");
+
+    // Report a completed long tone as one metadata frame, spanning a full
+    // RFC 4733 segment plus one more 20 ms report. Start on the current
+    // audio timeline, independently of how long the three handshakes took.
+    dtmf_feed_stop.cancel();
+    let next_audio = dtmf_feed.await.unwrap();
+    let expected = stream_center::metadata::DtmfEventInfo {
+        event: DtmfDigit::D5.code(),
+        volume_dbm0: 10,
+        duration_ticks: u32::from(u16::MAX) + 160,
+        clock_rate: 8_000,
+        end: true,
+    };
     whip_tx
         .send(MediaFrame::Metadata {
-            timestamp_nano: 300_000_000,
+            timestamp_nano: next_audio * 20_000_000,
             metadata: Box::new(stream_center::metadata::StreamMetadata {
-                dtmf: Some(stream_center::metadata::DtmfEventInfo {
-                    event: DtmfDigit::D5.code(),
-                    volume_dbm0: 10,
-                    duration_ticks: 1600,
-                    clock_rate: 8_000,
-                    end: true,
-                }),
+                dtmf: Some(expected),
                 ..Default::default()
             }),
         })
@@ -742,9 +776,7 @@ async fn voip_g711_g722_and_rfc4733_dtmf_rtsp_and_webrtc_e2e() {
         loop {
             match sub_dtmf.recv().await {
                 Ok(Some(MediaFrame::Metadata { metadata, .. }))
-                    if metadata
-                        .dtmf
-                        .is_some_and(|d| d.event == DtmfDigit::D5.code() && d.end) =>
+                    if metadata.dtmf == Some(expected) =>
                 {
                     return true;
                 }
@@ -764,9 +796,7 @@ async fn voip_g711_g722_and_rfc4733_dtmf_rtsp_and_webrtc_e2e() {
             match rtsp_dtmf_rx.recv().await {
                 Ok(seq) => {
                     if let MediaFrame::Metadata { metadata, .. } = seq.frame
-                        && metadata
-                            .dtmf
-                            .is_some_and(|d| d.event == DtmfDigit::D5.code() && d.end)
+                        && metadata.dtmf == Some(expected)
                     {
                         return true;
                     }
@@ -781,9 +811,21 @@ async fn voip_g711_g722_and_rfc4733_dtmf_rtsp_and_webrtc_e2e() {
         got_rtsp_dtmf,
         "expected end-to-end DTMF digit 5 metadata over RTSP Play -> rtsp-client"
     );
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while let Some(frame) = whep_rx.recv().await {
+            if let MediaFrame::Metadata { metadata, .. } = frame
+                && let Some(tone) = metadata.dtmf
+            {
+                assert_eq!(tone, expected);
+                return;
+            }
+        }
+        panic!("WHEP closed before the tone");
+    })
+    .await
+    .expect("WHEP did not deliver the complete segmented tone");
+    whep_pull.abort();
     rtsp_dtmf_pull.abort();
-    dtmf_feed_stop.cancel();
-    let _ = dtmf_feed.await;
     sub_dtmf.close().await.unwrap();
     drop(whip_tx);
     let _ = tokio::time::timeout(Duration::from_secs(2), whip_task).await;
@@ -791,7 +833,18 @@ async fn voip_g711_g722_and_rfc4733_dtmf_rtsp_and_webrtc_e2e() {
     // Verify RFC 4733 telephone-event packetization & edge-triggered DTMF metadata emission.
     let mut pktzr = RtpDtmfPacketizer::new(0x1234_5678, 101.try_into().unwrap(), 1);
     let pkts = pktzr
-        .packetize_tone(1000, DtmfDigit::D5.code(), 10, 1600, 160)
+        .packetize_tone(
+            DtmfToneEvent {
+                rtp_timestamp: 1000,
+                clock_rate: 8_000,
+                event: DtmfDigit::D5.code(),
+                volume_dbm0: 10,
+                duration_ticks: 1600,
+                end: true,
+            },
+            160,
+            12,
+        )
         .unwrap();
     assert!(pkts.len() >= 2);
     let mut seq = RtpDtmfSequencer::new(8_000);

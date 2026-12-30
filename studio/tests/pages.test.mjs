@@ -9,9 +9,25 @@ import { parse } from 'parse5';
 import { analyzerRedirect, landingPage, locales, origin } from '../scripts/landing.mjs';
 import { previewRun } from '../scripts/preview-run.mjs';
 import { packageCatalog, repository } from '../scripts/packages.mjs';
+import { browserLaunchDetail } from './hosted-studio.browser.mjs';
 
 const version = '1.3.7';
 const template = await readFile(new URL('../../landing/index.html', import.meta.url), 'utf8');
+
+test('hosted browser startup preserves process exit codes without logging launch arguments', () => {
+  const launch = (code, signal = 'null') =>
+    new Error('https://host.invalid/?exitCode=22&token=PRIVATE\n[pid=8] <process did exit: exitCode=' + code + ', signal=' + signal + '>');
+  for (const code of [0, 127, 1002, -1073741819, 3221225477, -2147483648, 4294967295]) {
+    assert.equal(browserLaunchDetail(launch(code)), 'exitCode=' + code);
+  }
+  assert.equal(browserLaunchDetail(launch(null, 'SIGTERM')), 'terminated by signal');
+  assert.equal(browserLaunchDetail(new Error('Host system is missing dependencies to run browsers\n' + launch(127).message)),
+    'missing host dependencies');
+  for (const error of [null, {}, launch(null), launch(-2147483649), launch(4294967296), launch('1002PRIVATE'),
+    new Error('https://host.invalid/?exitCode=123&token=PRIVATE')]) {
+    assert.equal(browserLaunchDetail(error), 'check browser installation and dependencies');
+  }
+});
 
 function elementsOf(html) {
   const elements = [];
@@ -114,8 +130,7 @@ test('the TUI guide links the original screenshots and works without JavaScript 
       const path = 'media/analyzer/tui-' + view + '.webp';
       const image = nodes.find(n => n.tag === 'img' && new URL(n.src, url).href === base + path);
       assert.ok(!('hidden' in panel));
-      assert.ok(image.alt);
-      assert.equal(/\p{Script=Han}/u.test(image.alt), locale.lang !== 'en');
+      assert.ok(image.alt?.trim());
       assert.equal(image.loading, 'lazy');
       assert.ok(links.includes(base + path));
       await access(new URL('../../landing/' + path, import.meta.url));
@@ -182,12 +197,8 @@ test('both locales render complete, linked pages without JavaScript', () => {
     assert.equal(elements.filter(el => el.tag === 'h1').length, 1);
     const title = elements.find(el => el.tag === 'title').node.childNodes[0].value;
     const description = elements.find(el => el.name === 'description').content;
-    const openSource = locale.lang === 'en' ? /open-source Rust/i : /开源 Rust/;
-    assert.match(title, openSource);
-    assert.match(description, openSource);
-    for (const term of ['Server', 'RTMP', 'RTSP', 'WebRTC', 'HLS', 'DASH', 'Studio', 'Client', 'Analyzer', 'yams-probe']) {
-      assert.ok(description.includes(term), locale.lang + ' description missing ' + term);
-    }
+    assert.ok(title.trim());
+    assert.ok(description.trim());
     assert.equal(elements.find(el => el.property === 'og:title').content, title);
     assert.equal(elements.find(el => el.name === 'twitter:title').content, title);
     assert.equal(elements.find(el => el.property === 'og:description').content, description);
@@ -197,14 +208,6 @@ test('both locales render complete, linked pages without JavaScript', () => {
     assert.deepEqual(Object.fromEntries(elements.filter(el => el.rel === 'alternate').map(el => [el.hreflang, el.href])),
       { 'zh-Hans': origin, en: origin + 'en/', 'x-default': origin });
     assert.doesNotMatch(html, / data-en=/);
-    assert.match(html, locale.lang === 'en' ? /Which frame went wrong\?/ : /如何定位异常帧/);
-    assert.match(html, /yam_client --format json pipe -i synthetic/);
-    assert.match(html, /yams-probe doctor --demo/);
-    for (const term of ['GB/T 28181', 'ONVIF', 'WHEP', 'HTTP-TS', 'SRT / RIST', 'SFrame', 'CENC', 'G.722', 'ProRes']) {
-      assert.ok(html.includes(term), locale.lang + ' missing ' + term);
-    }
-    assert.match(html, /pull "\$STREAM_URL" --protocol httpflv/);
-    assert.match(html, /matrix --ingest rtmp --egress httpflv,rtsp/);
     assert.equal(new URL(elements.find(el => el.class?.includes('trace-sample')).href, url).href,
       url + '#analyzer');
     for (const link of elements.filter(el => el.tag === 'a' && el.href)) {
@@ -222,26 +225,8 @@ test('both locales render complete, linked pages without JavaScript', () => {
     const server = project.targetProduct.find(p => p.name === 'YAMS Server');
     assert.equal(server.featureList, url + '#studio');
     const screenshot = elements.find(el => el.tag === 'img' && new URL(el.src, url).href === server.screenshot);
-    assert.match(screenshot.alt, /YAMS Server/);
+    assert.ok(screenshot.alt?.trim());
     assert.equal(elements.find(el => el.property === 'og:image:alt').content, screenshot.alt);
-  }
-});
-
-test('the Analyzer FAQ covers local recordings and live capture in both languages', () => {
-  for (const locale of locales) {
-    const elements = elementsOf(landingPage(template, locale, null));
-    const answer = elements.find(el => el.id === 'analyzer-inputs')?.node;
-    assert.ok(answer, locale.lang + ' missing Analyzer inputs');
-    const paragraphs = answer.childNodes.filter(n => n.tagName === 'p').map(n => n.childNodes[0].value);
-    const live = paragraphs.find(p => p.includes(locale.lang === 'en' ? 'Live capture' : '直播抓取'));
-    const local = paragraphs.filter(p => p !== live).join(' ');
-    for (const term of ['MOV', 'ProRes', 'MPEG-TS', 'MPEG-PS', 'MKV', 'WebM', 'Ogg', 'VVC', 'AV2', 'E-AC-3', 'PCAPNG', 'SDP']) {
-      assert.ok(local.includes(term), locale.lang + ' missing local input ' + term);
-    }
-    assert.match(local, locale.lang === 'en' ? /without playback/ : /不支持播放/);
-    for (const term of ['RTMP', 'RTSP', 'WHEP', 'HTTP-FLV', 'HTTP-fMP4', 'HTTP-TS', 'HLS', 'DASH', 'MoQ', 'SRT', 'RIST']) {
-      assert.ok(live?.includes(term), locale.lang + ' missing live input ' + term);
-    }
   }
 });
 

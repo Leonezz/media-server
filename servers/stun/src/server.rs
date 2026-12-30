@@ -657,6 +657,10 @@ async fn handle_tcp_client<IO: AsyncRead + AsyncWrite + Unpin>(
 }
 
 #[cfg(test)]
+#[path = "../../utils/tests/support/rsa_fixture.rs"]
+mod rsa_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use server_utils::auth::{
@@ -1127,39 +1131,14 @@ mod tests {
     #[tokio::test]
     async fn bind_rejects_rsa_dtls_key_upfront_while_accepting_rsa_tcp_and_ecdsa_dtls() {
         use server_utils::tls::{CertificateSource, ServerTlsConfig, ServerTlsError};
-        let dir = std::env::temp_dir().join(format!("yams-stun-rsa-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let cert_path = dir.join("cert.pem");
-        let key_path = dir.join("key.pem");
-        let status = std::process::Command::new("openssl")
-            .args([
-                "req",
-                "-x509",
-                "-newkey",
-                "rsa:2048",
-                "-nodes",
-                "-keyout",
-                key_path.to_str().unwrap(),
-                "-out",
-                cert_path.to_str().unwrap(),
-                "-subj",
-                "/CN=localhost",
-                "-days",
-                "1",
-            ])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .expect("openssl required for RSA-2048 STUN DTLS test");
-        assert!(status.success());
-
+        let rsa = rsa_fixture::RsaFixture::new();
         let rsa_acceptor = ServerTlsConfig::new(
-            CertificateSource::try_from((Some(cert_path), Some(key_path))).unwrap(),
+            CertificateSource::try_from((Some(rsa.cert.clone()), Some(rsa.key.clone()))).unwrap(),
         )
         .prepare()
         .await
         .unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(rsa);
 
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
         // TCP TLS accepts RSA-2048.

@@ -34,7 +34,10 @@ use mp4_formats::boxes::{
 };
 use wire_codec::{
     WireDecodeWith,
-    cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
+    cicp::{
+        CicpColorPrimaries, CicpMatrixCoefficientsV4 as CicpMatrixCoefficients,
+        CicpTransferCharacteristics,
+    },
 };
 
 use crate::errors::{Mp4AdapterError, Mp4AdapterResult};

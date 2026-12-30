@@ -4,7 +4,8 @@
 //! - **ITU-T H.265 §7.3.6**: Base-layer slice headers with [`slice::HevcParameterSets`] context
 //! - **ITU-T H.265 §8.3**: Base-layer picture order, reference sets and slice lists with [`picture::PictureTracker`]
 //! - **ITU-T H.265 Annexes D & E**: Prefix SEI recovery and timing with SPS VUI/HRD context
-//! - **ISO/IEC 14496-15 §8.3.3.1.2 & Annex E.3**: [`hvcc::HevcDecoderConfigurationRecord`] (`hvcC`) and RFC 6381 `hvc1.*` / `hev1.*` codec suffix formatting & parsing
+//! - [`hvcc::HevcDecoderConfigurationRecord`] (`hvcC`) follows ISO/IEC 14496-15:2024 §8.3.2.1.
+//! - RFC 6381 `hvc1.*` / `hev1.*` suffix formatting and parsing use ISO/IEC 14496-15:2022 Annex E.3.
 
 #[cfg(feature = "decode")]
 pub mod decode;
@@ -37,18 +38,28 @@ mod tests {
 
     #[test]
     fn nal_unit_type_table_matches_every_header_code() {
-        use wire_codec::{InspectLabel, InspectValues};
+        use wire_codec::{BitHit, InspectLabel, InspectValues, ValueKey, ValueStatus};
 
         for code in 0..64u8 {
             let raw = [code << 1, 1];
             let plain = HevcNaluHeader::decode_exact(&raw[..]).unwrap();
             let report = HevcNaluHeader::inspect_slice(&raw);
             assert_eq!(report.parsed.unwrap(), plain);
+            assert_eq!(plain.encode_to_bytes().unwrap().as_ref(), &raw);
+            assert_eq!(HevcNaluType::from_header_byte(raw[0]), plain.nal_unit_type);
             let node = report
                 .tree
                 .find_by_path("nalu_header.nal_unit_type")
                 .unwrap();
             assert_eq!(node.value, wire_codec::SyntaxValue::UInt(u64::from(code)));
+            assert_eq!(node.span.start, BitPos::new(0, 1));
+            assert_eq!(node.span.end, BitPos::new(0, 7));
+            for bit in 1..=6 {
+                assert_eq!(
+                    report.tree.node_at_bit(BitPos::new(0, bit)),
+                    BitHit::Node(node.id)
+                );
+            }
             let entry = HevcNaluType::TABLE.lookup(u64::from(code)).unwrap();
             assert!(std::ptr::eq(
                 plain.nal_unit_type.value_info().unwrap(),
@@ -63,6 +74,23 @@ mod tests {
             assert_eq!(
                 node.semantics().refs().next().unwrap().citation(),
                 "ITU-T H.265 Table 7-1"
+            );
+        }
+        for (code, label) in [
+            (10, "RSV_VCL_N10"),
+            (11, "RSV_VCL_R11"),
+            (12, "RSV_VCL_N12"),
+            (13, "RSV_VCL_R13"),
+            (14, "RSV_VCL_N14"),
+            (15, "RSV_VCL_R15"),
+        ] {
+            let entry = HevcNaluType::TABLE.lookup(code).unwrap();
+            assert_eq!(entry.key, ValueKey::Exact(code));
+            assert_eq!(entry.label, label);
+            assert_eq!(entry.status, ValueStatus::Reserved);
+            assert_eq!(
+                entry.summary.unwrap().contains("non-reference"),
+                code % 2 == 0
             );
         }
         assert!(HevcNaluType::TABLE.lookup(64).is_none());

@@ -539,6 +539,178 @@ fn interleaved_streams_keep_independent_offsets_without_any_delivery_callbacks()
 }
 
 #[test]
+fn http_eac3_delivery_uses_the_audio_generation_after_video_initialization() {
+    use codec_common::{
+        FrameType,
+        audio::{AudioCodecCommon, AudioConfig, AudioFrameInfo},
+    };
+    use media_core::MediaFrame;
+
+    let payload = Bytes::from_static(include_bytes!("../../../../codec/ac3/tests/mono.eac3"));
+    let config = AudioConfig::from_inband_frame(AudioCodecCommon::EAC3, payload.clone()).unwrap();
+    let format = config.audio_format().unwrap();
+    let mut frames = sample_frames();
+    let mut count = 0;
+    for item in &mut frames {
+        item.frame = match &item.frame {
+            MediaFrame::AudioConfig { .. } => MediaFrame::audio_config(0, config.clone()).unwrap(),
+            MediaFrame::Audio { .. } => {
+                let frame_info = AudioFrameInfo::new(
+                    AudioCodecCommon::EAC3,
+                    FrameType::CodedFrames,
+                    format.sample_rate,
+                    format.sample_format,
+                    format.channels,
+                    count * 32_000_000,
+                );
+                count += 1;
+                MediaFrame::Audio {
+                    frame_info,
+                    payload: payload.clone(),
+                }
+            }
+            _ => continue,
+        };
+    }
+    assert!(count > 1);
+    let bytes = mux_fmp4(frames);
+    for strip in [false, true] {
+        let s = chunked(&bytes, Some(bytes.len() / 2), strip);
+        let audio = s
+            .frames
+            .iter()
+            .filter(|f| f.codec == analyzer_inputs::codecs::EAC3);
+        let mut audio = audio.peekable();
+        let config = audio.peek().unwrap();
+        assert_eq!(config.kind, FrameKind::Config);
+        let id = config.id;
+        assert!(id.0 > 0);
+        let mut delivered = 0;
+        for frame in audio {
+            let record = s.mp4_record(frame.id).unwrap();
+            assert!(record.delivered, "missing delivery for {:?}", frame.id);
+            assert_eq!(record.source.generation, 1);
+            assert_eq!(record.config, Some(id));
+            if frame.kind == FrameKind::Audio {
+                assert_eq!(s.sample_bytes(frame, payload.len()).unwrap(), payload);
+                delivered += 1;
+            }
+        }
+        assert_eq!(delivered, count);
+    }
+}
+
+#[test]
+fn paired_http_links_delivered_samples_while_both_responses_have_partial_boxes() {
+    use client_utils::tap::{HttpResponseLane, MemoryTap, TapFrameSource, TapQosEvent};
+    use httpfmp4_client::engine::HttpFmp4DemuxEngine;
+
+    let raw = sample_fmp4();
+    let mut tap = MemoryTap::new();
+    let mut frames = Vec::new();
+    let mut engine = HttpFmp4DemuxEngine::new(Default::default());
+    engine
+        .push_bytes(&raw, Instant::now(), &mut tap, &mut frames)
+        .unwrap();
+    engine.finish_eof().unwrap();
+    let mut live =
+        accumulator::LiveSessionAccumulator::new("paired", analyzer_inputs::formats::MP4);
+    let lanes = [HttpResponseLane::Primary, HttpResponseLane::Companion];
+    for lane in lanes {
+        live.begin_paired_media(lane, 0..usize::MAX);
+    }
+    // Two copies of the same representation deliberately reuse MP4 track
+    // IDs. Keep tap units and delivery sequences unique across responses.
+    let reads = Bytes::from([raw.as_ref(), &raw[..3]].concat());
+    let mut cursor = 0;
+    for (at, event) in tap.snapshot() {
+        for (i, lane) in lanes.into_iter().enumerate() {
+            let unit = |u: TapUnitId| TapUnitId(2 * u.0 + i as u64);
+            match event.clone() {
+                TapEvent::TransportUnit {
+                    id,
+                    payload,
+                    kind:
+                        TapTransportKind::IsobmffBox {
+                            box_type,
+                            position: Some(mut position),
+                        },
+                    ..
+                } => {
+                    let end = position.offset as usize + payload.len() + 3;
+                    live.push_paired_body(lane, at, HttpBodyKind::Body, reads.slice(cursor..end));
+                    if i + 1 == lanes.len() {
+                        cursor = end;
+                    }
+                    position.stream = unit(position.stream);
+                    position.init = position.init.map(unit);
+                    live.push_paired_box(
+                        lane,
+                        at,
+                        unit(id),
+                        box_type,
+                        payload.len(),
+                        Some(position),
+                    );
+                }
+                TapEvent::Qos(mut qos) => {
+                    if let TapQosEvent::FrameLineage {
+                        frame_seq,
+                        source,
+                        units,
+                        ..
+                    } = &mut qos
+                    {
+                        *frame_seq = 2 * *frame_seq + i as u64;
+                        for id in units {
+                            *id = unit(*id);
+                        }
+                        if let Some(source) = source {
+                            let TapFrameSource::IsoBmff(sample) = source else {
+                                panic!("expected ISO BMFF lineage for the fMP4 response");
+                            };
+                            sample.init = unit(sample.init);
+                        }
+                        live.push_tap_event(at, TapEvent::Qos(qos));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for frame in &frames {
+        for i in 0..2 {
+            let mut item = frame.clone();
+            item.frame_seq = 2 * item.frame_seq + i;
+            live.push_media_frame(item);
+        }
+    }
+    let session = live.snapshot().unwrap();
+    assert_eq!(cursor, reads.len());
+    assert_eq!(session.source.len(), 2 * raw.len());
+    assert_eq!(
+        session.frames.len(),
+        2 * frames.iter().filter(|i| !i.frame.is_metadata()).count()
+    );
+    assert!(!session.frames.is_empty());
+    for frame in &session.frames {
+        let meta = session.mp4_record(frame.id).unwrap();
+        assert!(meta.delivered);
+        let packet = session.packet(*frame.packet_ids.last().unwrap()).unwrap();
+        assert_eq!(
+            session.mp4_box_position(packet.id).unwrap().init,
+            Some(meta.init)
+        );
+        let spans = session.wire_media_spans(packet.byte_range.clone());
+        assert_eq!(
+            spans.iter().map(|s| s.media.len()).sum::<usize>(),
+            packet.byte_range.len()
+        );
+        assert!(spans.iter().all(|s| s.record.0 % 2 == meta.init.0 % 2));
+    }
+}
+
+#[test]
 fn http_discovery_precedes_codec_admission_with_and_without_transport() {
     use analyzer_core::TrackKind;
     let mut bytes = sample_fmp4().to_vec();

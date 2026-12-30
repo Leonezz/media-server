@@ -64,6 +64,7 @@ fn fmo_full_planes_and_slice_addresses_survive_arbitrary_slice_order() {
                 assert_eq!(addresses.count() + 1, info.macroblocks as usize);
             }
             slices.reverse();
+            assert!(check_picture_configuration(slices.iter().copied()).unwrap());
             let report = reverse.inspect(i as u32, &slices, slices.len() - 1, capture, || false);
             let other = report.parsed.unwrap();
             assert_eq!(frame.pixels, other.pixels);

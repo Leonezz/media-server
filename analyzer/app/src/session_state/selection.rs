@@ -1344,7 +1344,7 @@ mod tests {
                     chunk_number: (kind == HttpPartKind::Chunk).then_some(1),
                     bytes: raw.into(),
                     data_range,
-                    media: None,
+                    media: Vec::new(),
                 }),
             });
         }

@@ -7,12 +7,14 @@ mod alpha;
 mod av2;
 pub(super) use av2::direct_auxiliary;
 mod description;
+mod duration;
 mod edits;
 mod enhanced;
 mod inventory;
 
 pub use alpha::{Mp4Av2Alpha, Mp4Av2EmbeddedAlpha, Mp4Av2Plane};
 pub use description::{Mp4Description, Mp4DescriptionStatus};
+pub use duration::{Mp4Duration, Mp4DurationLookup, Mp4DurationSource, Mp4Durations};
 pub use edits::Mp4VideoProjection;
 pub use inventory::{MovieInventory, Mp4BoxPosition, Mp4Stream, SampleSync};
 pub use mp4_adapter::timeline::VideoSampleEdit as Mp4VideoEdit;
@@ -56,6 +58,8 @@ use crate::{
 pub struct Mp4Record {
     pub init: PacketId,
     pub source: SampleSource,
+    /// Set at publication only for a fragment row beyond the evidence budget.
+    pub(crate) duration_omitted: bool,
     /// Original container declaration, independent of parsed random access.
     pub sync: Option<SampleSync>,
     /// Edited timestamps before normalization or client clock alignment.
@@ -64,6 +68,9 @@ pub struct Mp4Record {
     pub delivered: bool,
     /// At least one unusable sample or fragment preceded this sample on its track.
     pub gap_before: bool,
+    /// The sample interpreter rejected the candidate. Any remaining sub-units
+    /// describe the original input only, irrespective of delivery.
+    pub(crate) inspection_only: bool,
     pub status: Mp4DescriptionStatus,
     /// HLS clock shared by all renditions in the same discontinuity sequence.
     pub discontinuity_sequence: Option<u64>,
@@ -94,6 +101,7 @@ fn metadata(source: &super::ContainerConfigs, id: FrameId) -> Option<super::Reco
             generation: m.source.generation,
             has_configuration: m.config.is_some(),
             supported: m.status == Mp4DescriptionStatus::Supported,
+            inspection_only: m.inspection_only,
             in_band: matches!(m.source.payload, SamplePayload::InBand),
         }),
         sample: m.clock().is_some(),
@@ -109,6 +117,14 @@ fn metadata(source: &super::ContainerConfigs, id: FrameId) -> Option<super::Reco
 }
 
 impl Mp4Record {
+    fn description_id(&self, track: TrackId) -> crate::DescriptionId {
+        crate::DescriptionId {
+            packet: self.init,
+            track,
+            entry: self.source.description_index,
+        }
+    }
+
     pub fn clock(&self) -> Option<SampleClock> {
         match self.source.payload {
             SamplePayload::Data { clock, .. } => Some(clock),
@@ -146,24 +162,12 @@ impl Mp4Record {
     }
 }
 
-#[derive(Debug, Clone)]
-enum Configuration {
-    Transport(Arc<Encoded>),
-    Eac3(Arc<codec_ac3::Eac3Config>),
-}
-
-impl Configuration {
-    fn transport(&self) -> Option<&Encoded> {
-        match self {
-            Self::Transport(c) => Some(c),
-            Self::Eac3(_) => None,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Mp4Records {
+    pub(crate) parameters: crate::index::parameters::mp4::Mp4Parameters,
+    pub(crate) uninterpreted_parameter_samples: u64,
     pub(crate) frames: imbl::HashMap<FrameId, Mp4Record>,
+    durations: Mp4Durations,
     descriptions: imbl::HashMap<TrackId, Arc<[Mp4Description]>>,
     av2_alpha: imbl::HashMap<TrackId, Mp4Av2Alpha>,
     // An in-band layer association belongs to its composition sample.
@@ -171,7 +175,7 @@ pub(crate) struct Mp4Records {
     pub(crate) embedded_alpha: imbl::HashMap<FrameId, alpha::EmbeddedAssociation>,
     positions: imbl::HashMap<PacketId, Mp4BoxPosition>,
     // Only configurations are retained. The compressed samples already belong to ByteSource.
-    configs: imbl::HashMap<FrameId, Configuration>,
+    configs: imbl::HashMap<FrameId, Arc<Encoded>>,
     // In-band activation and the stored declaration have distinct origins.
     av2_declarations: imbl::HashMap<FrameId, FrameId>,
     // Only the original sample records have a group assignment. Keep
@@ -238,6 +242,26 @@ pub(crate) fn cenc_sample(
 }
 
 impl Mp4Records {
+    fn note_uninterpreted_parameter_samples(&mut self, count: u64) {
+        self.uninterpreted_parameter_samples =
+            self.uninterpreted_parameter_samples.saturating_add(count);
+    }
+
+    pub(crate) fn configuration_base(
+        &self,
+        configuration: &crate::presentation::Configuration,
+    ) -> Option<Range<usize>> {
+        if !self.parameters.resets_description(configuration.record) {
+            return None;
+        }
+        let slot = configuration.description?.checked_sub(1)?;
+        self.descriptions
+            .get(&configuration.track)?
+            .get(slot as usize)?
+            .record
+            .clone()
+    }
+
     // Use the configuration bound to this sample, including when replaying
     // a realigned capture. The current track may have changed descriptions.
     fn audio_clock(&self, sample: &Mp4Record) -> Option<(AudioCodecCommon, u32)> {
@@ -245,18 +269,11 @@ impl Mp4Records {
             audio_format,
             config,
             ..
-        } = self.configs.get(&sample.config?)?.transport()?
+        } = self.configs.get(&sample.config?)?.as_ref()
         else {
             return None;
         };
         Some((config.as_ref().into(), audio_format.sample_rate.as_hz()))
-    }
-
-    fn audio_rate(&self, record: &Mp4Record) -> Option<u32> {
-        match record.config.and_then(|id| self.configs.get(&id)) {
-            Some(Configuration::Eac3(config)) => Some(config.streams()[0].sample_rate()),
-            _ => self.audio_clock(record).map(|(_, rate)| rate),
-        }
     }
 
     pub(crate) fn audible_samples_at(&self, id: FrameId, output_rate: u32) -> Option<Range<usize>> {
@@ -265,18 +282,17 @@ impl Mp4Records {
         if self.audio_edit_error(sample).is_some() {
             return Some(0..0);
         }
-        if let Some(Configuration::Eac3(config)) =
-            sample.config.and_then(|id| self.configs.get(&id))
-        {
-            let rate = NonZeroU32::new(config.streams()[0].sample_rate())?;
-            let scale = |n: usize| usize::try_from(scale_ticks(n as u128, rate, output_rate)).ok();
-            return Some(scale(indexed.start)?..scale(indexed.end)?);
-        }
         let Some((codec, rate)) = self.audio_clock(sample) else {
             return Some(indexed.clone());
         };
         if rate == output_rate || rate == 0 {
             return Some(indexed.clone());
+        }
+        if codec == AudioCodecCommon::EAC3 {
+            // Local inspection keeps a short final group at its actual extent.
+            let rate = NonZeroU32::new(rate)?;
+            let scale = |n: usize| usize::try_from(scale_ticks(n as u128, rate, output_rate)).ok();
+            return Some(scale(indexed.start)?..scale(indexed.end)?);
         }
         if let Some(edit) = self
             .edits
@@ -358,6 +374,11 @@ pub trait Movie {
         first: FrameId,
         last: FrameId,
     ) -> Option<(FrameId, FourCC)>;
+    /// Fragment layout decisions in this immutable session, including failed
+    /// rows. No index is exposed until a selected row has been observed.
+    fn mp4_durations(&self) -> Option<&Mp4Durations>;
+    /// Resolve a published record without inferring provenance from its packets.
+    fn mp4_duration_source(&self, id: FrameId) -> Mp4DurationLookup;
     fn mp4_config(&self, id: FrameId) -> Option<&Encoded>;
     fn mp4_inspect_target(&self, frame: &MediaFrame) -> InspectTarget;
     fn mp4_nalu_length_size(&self, id: FrameId) -> Option<u8>;
@@ -408,7 +429,8 @@ impl Movie for AnalysisSession {
         let record = mp4.frames.get(&id)?;
         let track = self.frame(id)?.track_id;
         let rate = mp4
-            .audio_rate(record)
+            .audio_clock(record)
+            .map(|(_, rate)| rate)
             .or_else(|| self.track(track)?.sample_rate)?;
         let audible = record.audible_samples.as_ref()?;
         if audible.is_empty() {
@@ -518,6 +540,17 @@ impl Movie for AnalysisSession {
             .map(|(&(_, id), groups)| (id, groups.first_kind()))
     }
 
+    fn mp4_durations(&self) -> Option<&Mp4Durations> {
+        let durations = &self.builtin()?.container_configs.mp4.durations;
+        (!durations.is_empty()).then_some(durations)
+    }
+
+    fn mp4_duration_source(&self, id: FrameId) -> Mp4DurationLookup {
+        self.builtin().map_or(Mp4DurationLookup::Unavailable, |s| {
+            s.container_configs.mp4.duration_source(id)
+        })
+    }
+
     fn mp4_config(&self, id: FrameId) -> Option<&Encoded> {
         let cfg = self.mp4_record(id)?.config?;
         self.builtin()?
@@ -525,7 +558,7 @@ impl Movie for AnalysisSession {
             .mp4
             .configs
             .get(&cfg)
-            .and_then(Configuration::transport)
+            .map(Arc::as_ref)
     }
 
     fn mp4_inspect_target(&self, frame: &MediaFrame) -> InspectTarget {
@@ -547,10 +580,10 @@ impl Movie for AnalysisSession {
     }
 
     fn mp4_nalu_length_size(&self, id: FrameId) -> Option<u8> {
-        match self.mp4_config(id)? {
-            Encoded::VideoConfig { config, .. } => config.nalu_length_size(),
-            _ => None,
-        }
+        let key = self
+            .mp4_record(id)?
+            .description_id(self.frame(id)?.track_id);
+        self.framing()?.description_width(key)
     }
 }
 
@@ -655,6 +688,9 @@ struct Mp4Indexer {
 
 struct Track {
     id: TrackId,
+    /// Whole-track counts are conclusive only for a nonempty stsd with
+    /// no other possible codec, even if an essential group blocks layout.
+    avc_hevc_only: bool,
     config: Option<(u64, FrameId)>,
     gop: u32,
     video: video::Track,
@@ -681,9 +717,10 @@ impl Track {
         self.invalidate();
     }
 
-    fn new(id: TrackId) -> Self {
+    fn new(id: TrackId, avc_hevc_only: bool) -> Self {
         Self {
             id,
+            avc_hevc_only,
             config: None,
             gop: 0,
             video: video::Track::default(),
@@ -838,6 +875,9 @@ impl Mp4Delivery {
             let Some(record) = mp4.frames.get(&raw.id) else {
                 continue;
             };
+            if record.inspection_only {
+                continue;
+            }
             let packet = *raw.packet_ids.last().ok_or_else(missing)?;
             self.keys
                 .insert((record.init, packet, record.source), raw.id);
@@ -886,7 +926,7 @@ impl Mp4Delivery {
         mp4.presentation_spans.clear();
         let records = mp4.frames.clone();
         for (id, record) in &records {
-            let rate = mp4.audio_rate(record).or_else(|| {
+            let rate = mp4.audio_clock(record).map(|(_, rate)| rate).or_else(|| {
                 let track = draft.frames[id.0 as usize].track_id;
                 draft.tracks[track.0 as usize].sample_rate
             });
@@ -902,6 +942,7 @@ impl Mp4Indexer {
         bytes: &ByteSource,
         located: LocatedFrame,
         sample: Option<&TrackSample>,
+        parameters: Option<mp4_adapter::demux::SampleParameters>,
     ) -> AnalyzerResult<FrameId> {
         let LocatedFrame {
             init,
@@ -938,12 +979,14 @@ impl Mp4Indexer {
         let mut record = Mp4Record {
             init,
             source,
+            duration_omitted: false,
             sync: sample.map(SampleSync::from),
             // Bind the original signed clock before publishing the frame and
             // accounting for its audible or visible presentation interval.
             edited_ns: sample.map(|s| (s.sample.dts_ns, s.sample.pts_ns)),
             delivered: false,
             gap_before: false,
+            inspection_only: false,
             status: Mp4DescriptionStatus::Supported,
             discontinuity_sequence,
             dts_ns,
@@ -1017,9 +1060,11 @@ impl Mp4Indexer {
                 .container_configs
                 .mp4
                 .configs
-                .insert(id, Configuration::Transport(Arc::new(frame)));
+                .insert(id, Arc::new(frame));
         }
-        Ok(state.index_record(
+        let description = record.description_id(state.id);
+        let config = record.config;
+        let id = state.index_record(
             draft,
             record,
             Captured {
@@ -1030,7 +1075,19 @@ impl Mp4Indexer {
                 kind: frame_kind,
                 damaged: false,
             },
-        ))
+        );
+        let mp4 = &mut draft.container_configs.mp4;
+        let indexed = &draft.frames[id.0 as usize];
+        if let Some(batch) = parameters {
+            mp4.parameters
+                .record_sample(indexed, description, config, batch);
+        } else if matches!(source.payload, SamplePayload::Description(_))
+            && let Some(Encoded::VideoConfig { config, .. }) = mp4.configs.get(&id).map(Arc::as_ref)
+        {
+            mp4.parameters
+                .record_description(indexed, description, config);
+        }
+        Ok(id)
     }
 }
 
@@ -1098,9 +1155,6 @@ impl Track {
             pts_ns,
             ..
         } = record;
-        let config = record
-            .config
-            .and_then(|id| draft.container_configs.mp4.configs.get(&id));
         let mut indexed = MediaFrame {
             id,
             track_id: self.id,
@@ -1126,9 +1180,9 @@ impl Track {
             index_units(
                 &mut indexed,
                 &mut draft.sub_units,
-                config.and_then(Configuration::transport),
+                &record,
                 &mut self.video,
-                draft.container_configs.video,
+                &mut draft.container_configs,
                 raw,
             );
         }
@@ -1147,14 +1201,14 @@ impl Track {
             capabilities.syntax_inspectable = true;
             if !capabilities.indexed || capabilities.reason.is_none() {
                 // Only configurations actually used by media constrain preview.
-                capabilities.reason = match config {
-                    Some(Configuration::Eac3(_)) if indexed.codec == crate::codecs::EAC3 => None,
-                    _ => crate::codecs::preview_limit(
-                        draft.container_configs.video,
-                        &indexed.codec,
-                        config.and_then(Configuration::transport),
-                    ),
-                };
+                let config = record
+                    .config
+                    .and_then(|id| draft.container_configs.mp4.configs.get(&id));
+                capabilities.reason = crate::codecs::preview_limit(
+                    draft.container_configs.video,
+                    &indexed.codec,
+                    config.map(Arc::as_ref),
+                );
             }
             // A valid sample entry does not establish any usable reference
             // slots. Only a supported closed sequence can start AV2 replay.
@@ -1257,9 +1311,9 @@ fn intersect_samples(start: u128, end: u128, window: Range<u128>) -> Option<Rang
 fn index_units(
     frame: &mut MediaFrame,
     units: &mut crate::SnapshotVec<SubUnit>,
-    config: Option<&Encoded>,
+    record: &Mp4Record,
     video: &mut video::Track,
-    bindings: video::Bindings,
+    configs: &mut super::ContainerConfigs,
     raw: Bytes,
 ) {
     if raw.is_empty() {
@@ -1283,6 +1337,10 @@ fn index_units(
         frame.sub_units.push(unit);
     };
     if let Some(audio) = crate::audio::binding(&frame.codec) {
+        let config = record
+            .config
+            .and_then(|id| configs.mp4.configs.get(&id))
+            .map(Arc::as_ref);
         if let Some(syntax) = audio.mp4_syntax(frame.kind, config) {
             one(syntax.kind, syntax.target, syntax.label);
         } else if frame.kind == FrameKind::Audio {
@@ -1294,12 +1352,15 @@ fn index_units(
         }
         return;
     }
-    let width = match config {
-        Some(Encoded::VideoConfig { config, .. }) => config.nalu_length_size(),
-        _ => None,
-    };
+    // A failed first sample of a new description has no committed decoder
+    // configuration. The selected description still governs its byte syntax.
+    let key = record.description_id(frame.track_id);
+    let width = configs
+        .framing
+        .as_ref()
+        .and_then(|f| f.description_width(key));
     let result = video.index(
-        bindings.get(&frame.codec),
+        configs.video.get(&frame.codec),
         video::Packet {
             bytes: raw,
             start: range.start,
@@ -1311,6 +1372,11 @@ fn index_units(
             children: &mut frame.sub_units,
         },
     );
+    if let Some(video::PrefixRead::Sample { field, failures }) = result.prefix
+        && let Some(framing) = &mut configs.framing
+    {
+        framing.record_description_sample(id, field, key, failures);
+    }
     frame.is_corrupted = result.damaged;
     frame.kind = result.kind;
 }

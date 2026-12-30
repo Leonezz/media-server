@@ -17,13 +17,20 @@ use super::*;
 use errors::FlvAdapterError;
 
 fn wire_round_trip(state: &mut FlvDemuxState, frame: &MediaFrame) -> MediaFrame {
+    let mut frames = wire_frames(state, frame);
+    assert_eq!(frames.len(), 1);
+    frames.pop().unwrap()
+}
+
+fn wire_frames(
+    state: &mut FlvDemuxState,
+    frame: &MediaFrame,
+) -> smallvec::SmallVec<[MediaFrame; 1]> {
     let tag = media_frame_to_flv_tag(frame, 4).unwrap();
     let wire = tag.encode_to_bytes().unwrap();
     assert_eq!(wire.len(), 11 + tag.tag_header.data_size as usize);
     let tag = FLVTag::decode_exact(wire).unwrap();
-    let mut frames = flv_tag_to_media_frames(tag, state).unwrap();
-    assert_eq!(frames.len(), 1);
-    frames.pop().unwrap()
+    flv_tag_to_media_frames(tag, state).unwrap()
 }
 
 #[test]
@@ -259,6 +266,214 @@ fn initial_negative_cts_keeps_room_for_presentation_and_later_underflow_is_rejec
     assert_eq!(output_ms(&mut first_video, &frame, options), 20);
 }
 
+fn flv_startup_pair() -> [MediaFrame; 4] {
+    let mut input = FlvDemuxState::default();
+    let mut decode = |kind, ms, bytes: &'static [u8]| {
+        input
+            .demux_body(kind, ms, Bytes::from_static(bytes))
+            .unwrap()
+            .pop()
+            .unwrap()
+    };
+    let avc = decode(
+        FLVTagType::Video,
+        0,
+        b"\x17\0\0\0\0\x01\x42\0\x1e\xff\xe0\0",
+    );
+    let aac = decode(FLVTagType::Audio, 0, b"\xaf\0\x11\x90");
+    let video = decode(FLVTagType::Video, 9233, b"\x17\x01\0\0\0\0\0\0\x02\x65\x80");
+    let mut audio = decode(FLVTagType::Audio, 9194, b"\xaf\x01\x01");
+    audio.set_decode_timestamp_ns(9_194_666_666);
+    [avc, aac, video, audio]
+}
+
+#[test]
+fn flv_dual_track_start_preserves_an_earlier_companion_and_signed_cts() {
+    for (options, remainder) in [
+        (FlvMuxOptions::STANDARD, 0),
+        (FlvMuxOptions::enhanced(false), 0),
+        (FlvMuxOptions::enhanced(true), 666_666),
+    ] {
+        for audio_first in [false, true] {
+            let [avc, aac, mut video, audio] = flv_startup_pair();
+            let (first, second, video_dts, video_pts, audio_dts) = if audio_first {
+                // A negative CTS places the video presentation before both DTS values.
+                video.set_presentation_timestamp_ms(9173);
+                (audio, video, 60_000_000, 0, 21_000_000)
+            } else {
+                (video, audio, 39_000_000, 39_000_000, 0)
+            };
+            let mut output = FlvOutput::default();
+            let mut replay = FlvDemuxState::default();
+            let mut times = Vec::new();
+            for frame in [avc, aac, first, second] {
+                for (_, tag) in output.push(frame, options).unwrap() {
+                    let wire = tag.encode_to_bytes().unwrap();
+                    let tag = FLVTag::decode_exact(wire).unwrap();
+                    for sample in flv_tag_to_media_frames(tag, &mut replay).unwrap() {
+                        if !sample.is_sequence_header() {
+                            times.push((
+                                sample.is_video(),
+                                sample.get_decode_timestamp_ns(),
+                                sample.get_presentation_timestamp_ns(),
+                            ));
+                        }
+                    }
+                }
+            }
+            assert!(output.finish().unwrap().is_empty());
+            let at = audio_dts + remainder;
+            let mut expected = vec![(true, video_dts, video_pts), (false, at, at)];
+            if audio_first {
+                expected.reverse();
+            }
+            assert_eq!(times, expected);
+        }
+    }
+}
+
+#[test]
+fn flv_start_keeps_timed_scripts_between_the_correct_samples() {
+    let options = FlvMuxOptions::STANDARD;
+    for future in [true, false] {
+        let [avc, aac, mut first, mut audio] = flv_startup_pair();
+        let mut output = FlvOutput::default();
+        for config in [avc, aac] {
+            output.push(config, options).unwrap();
+        }
+        first.set_decode_timestamp_ms(100);
+        first.set_presentation_timestamp_ms(100);
+        let mut second = first.clone();
+        second.set_decode_timestamp_ms(133);
+        second.set_presentation_timestamp_ms(133);
+        audio.set_decode_timestamp_ms(150);
+        let update = MediaFrame::Metadata {
+            timestamp_nano: 120_000_000,
+            metadata: Box::default(),
+        };
+        let mut batch = [first, update, second, audio];
+        if future {
+            batch.swap(0, 1);
+        }
+        let tags = batch
+            .into_iter()
+            .flat_map(|frame| output.push(frame, options).unwrap())
+            .map(|(frame, tag)| (frame.is_metadata(), tag.tag_header.timestamp))
+            .collect::<Vec<_>>();
+        assert_eq!(tags, [(false, 0), (true, 20), (false, 33), (false, 50)]);
+    }
+}
+
+#[test]
+fn flv_confirmed_pair_waits_for_the_other_tracks_configuration_and_media() {
+    let options = FlvMuxOptions::STANDARD;
+    for audio_first in [true, false] {
+        let [avc, aac, mut video, mut audio] = flv_startup_pair();
+        let mut output = FlvOutput::for_audio_video();
+        let frames = if audio_first {
+            audio.set_decode_timestamp_ms(9233);
+            video.set_decode_timestamp_ms(9194);
+            video.set_presentation_timestamp_ms(9194);
+            [aac, audio, avc, video]
+        } else {
+            [avc, video, aac, audio]
+        };
+        let mut times = vec![];
+        for frame in frames {
+            let tags = output.push(frame, options).unwrap();
+            for (frame, tag) in tags {
+                times.push((frame.is_sequence_header(), tag.tag_header.timestamp));
+            }
+        }
+        assert_eq!(times, [(true, 0), (false, 39), (true, 0), (false, 0)]);
+        assert!(!output.has_pending_media());
+    }
+}
+
+#[test]
+fn flv_companion_timeout_or_eof_only_commits_media_once() {
+    let options = FlvMuxOptions::STANDARD;
+    for eof in [true, false] {
+        let [avc, aac, video, audio] = flv_startup_pair();
+        let mut output = FlvOutput::default();
+        for config in [aac, avc] {
+            assert_eq!(output.push(config, options).unwrap().len(), 1);
+        }
+        assert!(!output.has_pending_media());
+        assert!(output.push(video.clone(), options).unwrap().is_empty());
+        assert!(output.has_pending_media());
+        let mut second = video;
+        second.set_decode_timestamp_ms(9266);
+        second.set_presentation_timestamp_ms(9266);
+        assert!(output.push(second, options).unwrap().is_empty());
+        let mut invalid = audio.clone();
+        if let MediaFrame::Audio { frame_info, .. } = &mut invalid {
+            frame_info.codec_id = AudioCodecCommon::OPUS;
+        }
+        assert!(matches!(
+            output.push(invalid, options),
+            Err(FlvAdapterError::UnsupportedAudioCodec(
+                AudioCodecCommon::OPUS
+            ))
+        ));
+        assert!(output.has_pending_media());
+        let tags = if eof {
+            output.finish()
+        } else {
+            output.flush_media()
+        }
+        .unwrap();
+        assert_eq!(
+            tags.iter()
+                .map(|(_, tag)| tag.tag_header.timestamp)
+                .collect::<Vec<_>>(),
+            [0, 33]
+        );
+        assert!(!output.has_pending_media());
+        assert!(output.flush_media().unwrap().is_empty());
+        assert!(output.finish().unwrap().is_empty());
+        assert!(matches!(
+            output.push(audio, options),
+            Err(FlvAdapterError::BeforeFlvOrigin {
+                timestamp_ms: 9194,
+                origin_ms: 9233
+            })
+        ));
+    }
+}
+
+#[test]
+fn flv_start_commits_immediately_for_one_track_zero_or_a_full_queue() {
+    let options = FlvMuxOptions::STANDARD;
+    let [avc, aac, video, mut audio] = flv_startup_pair();
+    let mut single = FlvOutput::default();
+    single.push(avc.clone(), options).unwrap();
+    assert_eq!(single.push(video.clone(), options).unwrap().len(), 1);
+    let mut zero = FlvOutput::default();
+    zero.push(avc.clone(), options).unwrap();
+    zero.push(aac.clone(), options).unwrap();
+    audio.set_decode_timestamp_ms(0);
+    assert_eq!(zero.push(audio.clone(), options).unwrap().len(), 1);
+    assert!(!zero.has_pending_media());
+    let mut late_zero = FlvOutput::default();
+    late_zero.push(avc.clone(), options).unwrap();
+    late_zero.push(aac.clone(), options).unwrap();
+    assert!(late_zero.push(video.clone(), options).unwrap().is_empty());
+    let tags = late_zero.push(audio, options).unwrap();
+    assert_eq!(tags[0].1.tag_header.timestamp, 9233);
+    assert_eq!(tags[1].1.tag_header.timestamp, 0);
+
+    let mut limited = FlvOutput::default();
+    limited.push(avc, options).unwrap();
+    limited.push(aac, options).unwrap();
+    for _ in 0..255 {
+        assert!(limited.push(video.clone(), options).unwrap().is_empty());
+    }
+    assert_eq!(limited.push(video, options).unwrap().len(), 256);
+    assert!(!limited.has_pending_media());
+    assert!(limited.finish().unwrap().is_empty());
+}
+
 #[test]
 fn startup_header_budget_does_not_discard_the_accepted_prefix() {
     let options = FlvMuxOptions::STANDARD;
@@ -299,7 +514,7 @@ fn startup_header_budget_does_not_discard_the_accepted_prefix() {
         FlvAdapterError::StartupLimit { frames: 257, .. }
     ));
     assert_eq!(error.diagnostic().unwrap().code(), "flv.startup_limit");
-    let tags = output.finish(options).unwrap();
+    let tags = output.finish().unwrap();
     assert_eq!(tags.len(), 256);
     assert_eq!(tags[255].1.tag_header.timestamp, 255);
 }
@@ -701,15 +916,13 @@ fn test_enhanced_flv_vp8_sequence_header_and_coded_frame_wire_roundtrip() {
     let mut state = FlvDemuxState::default();
     let mut vpcc = VpCodecConfigurationRecord::vp8_default();
     vpcc.video_full_range_flag = true;
+    vpcc.level = codec_vp8::vpcc::VpLevel::Undefined;
     let cfg_frame = MediaFrame::VideoConfig {
         timestamp_nano: 0,
         config: Box::new(VideoConfig::Vp8(Vp8VideoConfig::from_vpcc(vpcc))),
         layer_id: None,
     };
-    let MediaFrame::VideoConfig { config, .. } = wire_round_trip(&mut state, &cfg_frame) else {
-        panic!("expected VideoConfig");
-    };
-    assert!(matches!(*config, VideoConfig::Vp8(ref c) if c.vpcc == vpcc));
+    assert!(wire_frames(&mut state, &cfg_frame).is_empty());
 
     // Keyframe 640x360 VP8 bitstream: tag (frame_type=0, ver=0, show=1, part0=2 -> 0x000050 LE = [0x50, 0x00, 0x00])
     // + sync [0x9D, 0x01, 0x2A] + 640 LE [0x80, 0x02] + 360 LE [0x68, 0x01] + 2B part0
@@ -726,10 +939,23 @@ fn test_enhanced_flv_vp8_sequence_header_and_coded_frame_wire_roundtrip() {
             frame: raw_vp8_kf.clone(),
         },
     };
+    let mut frames = wire_frames(&mut state, &video_frame);
+    assert_eq!(frames.len(), 2);
+    let MediaFrame::VideoConfig {
+        config,
+        timestamp_nano,
+        ..
+    } = &frames[0]
+    else {
+        panic!("expected VideoConfig before VP8 keyframe");
+    };
+    assert_eq!(*timestamp_nano, 33_250_000);
+    assert_eq!(config.dimensions(), Some((640, 360)));
+    assert!(matches!(config.as_ref(), VideoConfig::Vp8(c) if c.vpcc == vpcc));
     let MediaFrame::Video {
         frame_info,
         payload,
-    } = wire_round_trip(&mut state, &video_frame)
+    } = frames.pop().unwrap()
     else {
         panic!("expected Video frame");
     };
@@ -740,6 +966,258 @@ fn test_enhanced_flv_vp8_sequence_header_and_coded_frame_wire_roundtrip() {
         payload,
         codec_common::video::VideoFrameUnit::Vp8 { ref frame } if frame == &raw_vp8_kf
     ));
+    assert!(wire_round_trip(&mut state, &video_frame).is_video_key_frame());
+}
+
+#[test]
+fn vp8_waits_for_a_verified_picture_and_reconfigures_at_each_size_change() {
+    use codec_vp8::vpcc::VpLevel;
+    let mut state = FlvDemuxState::default();
+    // An independent, bare VP-ISOBMFF 1.0 declaration and a mislabeled
+    // delta frame. Neither can supply a decoder's initial display size.
+    let sequence = Bytes::from_static(b"\x90vp08\0\0\x82\x02\x02\x02\0\0");
+    let delta = Bytes::from_static(b"\x91vp08\x31\0\0\xaa\xbb");
+    let key = Bytes::from_static(b"\xa1vp08\x50\0\0\x9d\x01\x2a\x80\x02\x68\x01\x11\x22");
+    let resized = Bytes::from_static(b"\x91vp08\x50\0\0\x9d\x01\x2a\x40\x01\xc0\x00\x11\x22");
+    for body in [sequence.clone(), delta.clone()] {
+        assert!(
+            state
+                .demux_body(FLVTagType::Video, 0, body)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let check = |frames: &[MediaFrame], size| {
+        let [MediaFrame::VideoConfig { config, .. }, sample] = frames else {
+            panic!("expected a complete configuration and one sample");
+        };
+        assert!(
+            matches!(config.as_ref(), VideoConfig::Vp8(cfg) if cfg.vpcc.level == VpLevel::Undefined)
+        );
+        assert_eq!(config.dimensions(), Some(size));
+        assert!(sample.is_video_key_frame());
+    };
+    check(
+        &state
+            .demux_body(FLVTagType::Video, 11, key.clone())
+            .unwrap(),
+        (640, 360),
+    );
+    let frames = state
+        .demux_body(FLVTagType::Video, 12, delta.clone())
+        .unwrap();
+    assert_eq!(frames.len(), 1);
+    assert!(!frames[0].is_video_key_frame());
+    assert_eq!(
+        state
+            .demux_body(FLVTagType::Video, 13, key.clone())
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        state
+            .demux_body(FLVTagType::Video, 14, resized.slice(..12))
+            .is_err()
+    );
+    check(
+        &state.demux_body(FLVTagType::Video, 15, resized).unwrap(),
+        (320, 192),
+    );
+    assert!(
+        state
+            .demux_body(FLVTagType::Video, 16, sequence)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        state
+            .demux_body(FLVTagType::Video, 17, delta.clone())
+            .unwrap()
+            .is_empty()
+    );
+    check(
+        &state
+            .demux_body(FLVTagType::Video, 18, key.clone())
+            .unwrap(),
+        (640, 360),
+    );
+    assert!(
+        state
+            .demux_body(FLVTagType::Video, 19, Bytes::from_static(b"\x92vp08"))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        state
+            .demux_body(FLVTagType::Video, 20, delta)
+            .unwrap()
+            .is_empty()
+    );
+    let restarted = state.demux_body(FLVTagType::Video, 21, key).unwrap();
+    assert_eq!(restarted.len(), 2);
+    assert!(
+        matches!(&restarted[0], MediaFrame::VideoConfig { config, .. }
+        if matches!(config.as_ref(), VideoConfig::Vp8(c) if c.vpcc.level != VpLevel::Undefined))
+    );
+}
+
+#[test]
+fn vp_picture_sizes_override_stale_metadata_in_both_enhanced_modes() {
+    use codec_common::video::VideoFrameUnit;
+    use codec_vp8::vpcc::VpLevel;
+
+    // Independent bare 1.0 declarations and uncompressed header prefixes.
+    // The VP9 prefixes are from libvpx-vp9 black frames at 64x48 and 80x64.
+    for (codec, sequence, delta, first, second, sizes) in [
+        (
+            VideoCodecCommon::VP8,
+            &b"\x90vp08\0\0\x82\x02\x02\x02\0\0"[..],
+            &b"\x31\0\0\xaa\xbb"[..],
+            &b"\x50\0\0\x9d\x01\x2a\x80\x02\x68\x01\x11\x22"[..],
+            &b"\x50\0\0\x9d\x01\x2a\x40\x01\xc0\0\x11\x22"[..],
+            [(640, 360), (320, 192)],
+        ),
+        (
+            VideoCodecCommon::VP9,
+            &b"\x90vp09\0\0\x82\x02\x02\x02\0\0"[..],
+            &b"\x86\0\x40\x92\x9c\x48\x50\0\0\x03\x70\0\0\x54\x70"[..],
+            &b"\x82\x49\x83\x42\0\x03\xf0\x02\xf6\x06\x38\x24"[..],
+            &b"\x82\x49\x83\x42\0\x04\xf0\x03\xf6\x06\x38\x24"[..],
+            [(64, 48), (80, 64)],
+        ),
+    ] {
+        for modex in [false, true] {
+            let mut state = FlvDemuxState::default();
+            let metadata = MediaFrame::Metadata {
+                timestamp_nano: 0,
+                metadata: Box::new(StreamMetadata {
+                    video_codec: Some(codec),
+                    width: Some(1920),
+                    height: Some(1080),
+                    ..Default::default()
+                }),
+            };
+            assert!(wire_round_trip(&mut state, &metadata).is_metadata());
+            assert!(
+                state
+                    .demux_body(FLVTagType::Video, 0, Bytes::from_static(sequence))
+                    .unwrap()
+                    .is_empty()
+            );
+            let transitions = [
+                (delta, None),
+                (first, Some(sizes[0])),
+                (first, None),
+                (second, Some(sizes[1])),
+                (first, Some(sizes[0])),
+            ];
+            for (index, (raw, dimensions)) in transitions.into_iter().enumerate() {
+                let time = index as u64 * 10_000_000 + 625_000;
+                let frame = Bytes::from_static(raw);
+                let sample = MediaFrame::Video {
+                    frame_info: VideoFrameInfo::new(
+                        codec,
+                        FrameType::CodedFrames,
+                        MediaFrameTimestamp::with_timestamp_nano(time),
+                    ),
+                    payload: if codec == VideoCodecCommon::VP8 {
+                        VideoFrameUnit::Vp8 { frame }
+                    } else {
+                        VideoFrameUnit::Vp9 { frame }
+                    },
+                };
+                let wire =
+                    media_frame_to_flv_tag_with_options(&sample, 4, FlvMuxOptions::enhanced(modex))
+                        .unwrap()
+                        .encode_to_bytes()
+                        .unwrap();
+                let mut output =
+                    flv_tag_to_media_frames(FLVTag::decode_exact(wire).unwrap(), &mut state)
+                        .unwrap();
+                if index == 0 {
+                    assert!(output.is_empty());
+                    continue;
+                }
+                let expected_time = if modex {
+                    time
+                } else {
+                    time / 1_000_000 * 1_000_000
+                };
+                let picture = output.pop().unwrap();
+                assert!(picture.is_video_key_frame());
+                assert_eq!(picture.get_decode_timestamp_ns(), expected_time);
+                let Some(dimensions) = dimensions else {
+                    assert!(output.is_empty());
+                    continue;
+                };
+                let [
+                    MediaFrame::VideoConfig {
+                        config,
+                        timestamp_nano,
+                        ..
+                    },
+                ] = output.as_slice()
+                else {
+                    panic!("each changed picture requires a new configuration");
+                };
+                assert_eq!(*timestamp_nano, expected_time);
+                assert_eq!(config.dimensions(), Some(dimensions));
+                let record = match config.as_ref() {
+                    VideoConfig::Vp8(c) => c.vpcc,
+                    VideoConfig::Vp9(c) => c.vpcc,
+                    _ => unreachable!(),
+                };
+                assert_eq!(record.level, VpLevel::Undefined);
+            }
+        }
+    }
+}
+
+#[test]
+fn vp_multitrack_picture_changes_commit_together_even_when_output_counts_differ() {
+    // OneTrack SequenceStart for 7 and 9. Track 7 preserves level 0,
+    // track 9 preserves level 21. The first two-track tag fails on track 9.
+    let mut state = FlvDemuxState::default();
+    for body in [
+        &b"\x96\x00vp08\x07\0\0\x82\x02\x02\x02\0\0"[..],
+        &b"\x96\x00vp08\x09\0\x15\x82\x02\x02\x02\0\0"[..],
+    ] {
+        assert!(
+            state
+                .demux_body(FLVTagType::Video, 0, Bytes::from_static(body))
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let key = b"\x50\0\0\x9d\x01\x2a\x80\x02\x68\x01\x11\x22";
+    let tag = |last: &[u8]| {
+        let mut wire = b"\x96\x11vp08".to_vec();
+        for (id, frame) in [(7, &key[..]), (9, last)] {
+            wire.extend_from_slice(&[id, 0, 0, frame.len() as u8]);
+            wire.extend_from_slice(frame);
+        }
+        Bytes::from(wire)
+    };
+    assert!(
+        state
+            .demux_body(FLVTagType::Video, 10, tag(&key[..5]))
+            .is_err()
+    );
+    let frames = state
+        .demux_body(FLVTagType::Video, 11, tag(b"\x31\0\0\xaa\xbb"))
+        .unwrap();
+    assert_eq!(frames.len(), 2);
+    assert!(frames.iter().all(|f| f.video_layer() == Some("7")));
+    assert!(matches!(&frames[0], MediaFrame::VideoConfig { config, .. }
+        if matches!(config.as_ref(), VideoConfig::Vp8(c) if c.vpcc.level.as_u8() == 0)));
+    let frames = state.demux_body(FLVTagType::Video, 12, tag(key)).unwrap();
+    assert_eq!(frames.len(), 3);
+    assert_eq!(frames[0].video_layer(), Some("7"));
+    assert_eq!(frames[1].video_layer(), Some("9"));
+    assert_eq!(frames[2].video_layer(), Some("9"));
+    assert!(matches!(&frames[1], MediaFrame::VideoConfig { config, .. }
+        if matches!(config.as_ref(), VideoConfig::Vp8(c) if c.vpcc.level.as_u8() == 21)));
 }
 
 #[test]
@@ -772,20 +1250,31 @@ fn test_enhanced_flv_vp9_sequence_header_and_coded_frame_wire_roundtrip() {
             },
         },
     };
-    let vp9_cfg =
+    let mut vp9_cfg =
         Vp9VideoConfig::from_intra_info(kf_hdr.profile, kf_hdr.intra_info().unwrap()).unwrap();
+    vp9_cfg.vpcc.level = codec_vp8::vpcc::VpLevel::L5_1;
+    vp9_cfg.vpcc.chroma_subsampling = codec_vp8::vpcc::VpChromaSubsampling::Yuv420Colocated;
+    vp9_cfg.vpcc.colour_primaries = wire_codec::cicp::CicpColorPrimaries::Unspecified;
     let expected_vpcc = vp9_cfg.vpcc;
     let cfg_frame = MediaFrame::VideoConfig {
         timestamp_nano: 0,
         config: Box::new(VideoConfig::Vp9(vp9_cfg)),
         layer_id: None,
     };
-    let MediaFrame::VideoConfig { config, .. } = wire_round_trip(&mut state, &cfg_frame) else {
-        panic!("expected VP9 VideoConfig");
-    };
-    assert!(matches!(*config, VideoConfig::Vp9(ref c) if c.vpcc == expected_vpcc));
+    assert!(wire_frames(&mut state, &cfg_frame).is_empty());
 
     let raw_vp9_kf = Bytes::from(kf_hdr.encode_prefix_with_tail(&[0x33, 0x44]).unwrap());
+    // The second indexed header advertises profile 1, unlike SequenceStart.
+    // A rejected sample must not consume the pending keyframe configuration.
+    let mixed =
+        codec_vp9::superframe::pack_superframe(&[raw_vp9_kf.clone(), Bytes::from_static(&[0xa8])])
+            .unwrap();
+    let body = Bytes::from([&b"\x91vp09"[..], &mixed].concat());
+    let error = state.demux_body(FLVTagType::Video, 20, body).unwrap_err();
+    assert_eq!(
+        error.diagnostic().unwrap().code(),
+        "vp9.configuration_mismatch"
+    );
     let vid_frame = MediaFrame::Video {
         frame_info: VideoFrameInfo::new(
             VideoCodecCommon::VP9,
@@ -796,10 +1285,17 @@ fn test_enhanced_flv_vp9_sequence_header_and_coded_frame_wire_roundtrip() {
             frame: raw_vp9_kf.clone(),
         },
     };
+    let mut frames = wire_frames(&mut state, &vid_frame);
+    assert_eq!(frames.len(), 2);
+    let MediaFrame::VideoConfig { config, .. } = &frames[0] else {
+        panic!("expected VP9 VideoConfig before keyframe");
+    };
+    assert!(matches!(config.as_ref(), VideoConfig::Vp9(c) if c.vpcc == expected_vpcc));
+    assert_eq!(config.dimensions(), Some((1280, 720)));
     let MediaFrame::Video {
         frame_info,
         payload,
-    } = wire_round_trip(&mut state, &vid_frame)
+    } = frames.pop().unwrap()
     else {
         panic!("expected VP9 Video");
     };
@@ -809,6 +1305,7 @@ fn test_enhanced_flv_vp9_sequence_header_and_coded_frame_wire_roundtrip() {
         payload,
         codec_common::video::VideoFrameUnit::Vp9 { ref frame } if frame == &raw_vp9_kf
     ));
+    assert!(wire_round_trip(&mut state, &vid_frame).is_video_key_frame());
 }
 
 #[test]
@@ -1320,6 +1817,86 @@ fn mp3_8khz_wire_id_cannot_bypass_mp3_validation() {
 }
 
 #[test]
+fn eac3_vbr_tag_advertises_its_peak_once_in_either_order() {
+    let raw = include_bytes!("../../../codec/ac3/tests/mono.eac3");
+    // Same mono service with 2048 additional fill bytes, 576 kb/s.
+    let mut large = raw[..raw.len() - 2].to_vec();
+    large[2..4].copy_from_slice(&0x047f_u16.to_be_bytes());
+    large.resize(large.len() + 2048, 0);
+    large.extend_from_slice(&0xfa0f_u16.to_be_bytes());
+    for (a, b) in [
+        (raw.as_slice(), large.as_slice()),
+        (large.as_slice(), raw.as_slice()),
+    ] {
+        let mut state = FlvDemuxState::default();
+        let body = Bytes::from([b"\x91ec-3".as_slice(), a, b].concat());
+        let frames = state
+            .demux_body(FLVTagType::Audio, 0, body.clone())
+            .unwrap();
+        assert!(matches!(frames.as_slice(), [
+            MediaFrame::AudioConfig { config, .. },
+            MediaFrame::Audio { payload: first, .. },
+            MediaFrame::Audio { payload: second, .. },
+        ] if matches!(config.as_ref(), AudioConfig::Eac3(c) if c.data_rate_kbps() == 576)
+            && first.as_ref() == a && second.as_ref() == b));
+        assert_eq!(
+            state.demux_body(FLVTagType::Audio, 64, body).unwrap().len(),
+            2
+        );
+    }
+}
+
+#[test]
+fn eac3_coded_frames_keep_packet_boundaries_and_require_explicit_enhanced_support() {
+    let raw = include_bytes!("../../../codec/ac3/tests/mono.eac3");
+    let packet = [b"\x91ec-3".as_slice(), raw].concat();
+    let mut state = FlvDemuxState::default();
+    let mut push =
+        |data: &[u8]| state.demux_body(FLVTagType::Audio, 10, Bytes::copy_from_slice(data));
+    assert!(push(b"\x90ec-3").unwrap().is_empty());
+    assert!(push(b"\x90ec-3\x02\x00\x20\x02\x00").is_err());
+    assert!(push(&[b"\x91ac-3".as_slice(), raw].concat()).is_err());
+    let mut aggregate = [packet.as_slice(), raw].concat();
+    *aggregate.last_mut().unwrap() ^= 1;
+    assert!(matches!(
+        push(&aggregate),
+        Err(FlvAdapterError::DecodeAudioConfig(_))
+    ));
+    *aggregate.last_mut().unwrap() ^= 1;
+    let frames = push(&aggregate).unwrap();
+    let [config, first, second] = frames.as_slice() else {
+        panic!()
+    };
+    assert!(
+        matches!(config, MediaFrame::AudioConfig { config, audio_format, .. }
+        if matches!(config.as_ref(), AudioConfig::Eac3(cfg) if cfg.data_rate_kbps() == 64)
+        && audio_format.channels == ChannelLayout::Mono)
+    );
+    for (sample, ts) in [(first, 10_000_000), (second, 42_000_000)] {
+        assert!(matches!(sample, MediaFrame::Audio { frame_info, payload }
+            if frame_info.codec_id == AudioCodecCommon::EAC3 && frame_info.timestamp_nano == ts
+            && frame_info.duration_nano.unwrap().get() == 32_000_000 && payload.as_ref() == raw));
+    }
+    assert_eq!(push(&packet).unwrap().len(), 1);
+    let mut mux = FlvMuxState::default();
+    for options in [
+        FlvMuxOptions::STANDARD,
+        FlvMuxOptions::negotiated(false, true, true, false),
+    ] {
+        assert!(matches!(
+            mux.mux(config, options),
+            Err(FlvAdapterError::UnsupportedAudioCodec(
+                AudioCodecCommon::EAC3
+            ))
+        ));
+    }
+    let options = FlvMuxOptions::negotiated(false, false, false, true);
+    assert!(mux.mux(config, options).unwrap().is_none());
+    let tag = mux.mux(first, options).unwrap().unwrap();
+    assert_eq!(tag.body_with_filter.encode_to_bytes().unwrap(), packet);
+}
+
+#[test]
 fn ffmpeg_ac3_signals_are_validated_before_exposing_the_first_sample() {
     let raw = include_bytes!("../../../codec/ac3/tests/surround.ac3");
     let packet = [b"\x91ac-3".as_slice(), raw].concat();
@@ -1364,9 +1941,7 @@ fn ffmpeg_ac3_signals_are_validated_before_exposing_the_first_sample() {
         assert_eq!(tag.body_with_filter.encode_to_bytes().unwrap(), packet);
         assert!(matches!(
             push(b"\x91ec-3"),
-            Err(FlvAdapterError::UnsupportedAudioCodec(
-                AudioCodecCommon::EAC3
-            ))
+            Err(FlvAdapterError::DecodeAudioConfig(_))
         ));
     }
 }

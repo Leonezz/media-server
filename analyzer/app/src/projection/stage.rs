@@ -429,7 +429,7 @@ fn project_container_header_stage(session: &AnalysisSession) -> StageDataKind {
                 rows: vec![
                     SummaryRow {
                         key: t!("stage_format").into_owned(),
-                        value: session.format.short_label().to_owned(),
+                        value: session.summary.source_label().into_owned(),
                     },
                     SummaryRow {
                         key: t!("stage_header_bytes").into_owned(),

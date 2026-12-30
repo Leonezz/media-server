@@ -1,6 +1,51 @@
 use super::*;
 
 #[test]
+fn every_mp4_audio_track_has_its_own_codec_index_and_decode_coverage() {
+    let file = "../decode/tests/audio.mp4";
+    let inventory = report(&["info", file, "--verbose"]);
+    let tracks = inventory["data"]["tracks"].as_array().unwrap();
+    // Counts come from the three stsz boxes, independently of the decoder.
+    let expected = [("mp3", 2, 17), ("ac3", 6, 13), ("eac3", 1, 13)];
+    assert_eq!(tracks.len(), expected.len());
+    // Each track contributes one description record in addition to the
+    // coded samples. Neither indexing nor decoder coverage counts that record.
+    assert_eq!(inventory["data"]["counts"]["records"], 46);
+    assert_eq!(inventory["data"]["summary"]["frame_count"], 46);
+    for (i, (codec, channels, samples)) in expected.into_iter().enumerate() {
+        let track = &tracks[i];
+        assert_eq!(track["source_track_id"], i + 1);
+        assert_eq!(track["codec"], codec);
+        assert_eq!(track["sample_rate"], 48_000);
+        assert_eq!(track["channels"], channels);
+        assert_eq!(track["declared_samples"], samples);
+        assert_eq!(track["indexed_samples"], samples);
+        assert_eq!(track["records"], samples + 1);
+        assert_eq!(track["capabilities"]["indexed"], true);
+        assert_eq!(track["capabilities"]["syntax_inspectable"], true);
+        assert_eq!(track["capabilities"]["preview_compatible"], true);
+        #[cfg(feature = "deep-analysis")]
+        {
+            let id = track["track"].as_u64().unwrap().to_string();
+            let doctor = report(&[
+                "doctor",
+                file,
+                "--track",
+                &id,
+                "--decode",
+                "--require-complete",
+            ]);
+            let decode = &doctor["coverage"]["decode"];
+            assert_eq!(doctor["coverage"]["complete"], true);
+            assert_eq!(decode["selected"], samples);
+            assert_eq!(decode["checked"], samples, "{codec}: {decode}");
+            assert_eq!(decode["unavailable"], 0);
+            assert_eq!(decode["failed"], 0);
+        }
+    }
+}
+
+#[test]
 fn audio_options_distinguish_unavailable_from_wrong_arguments() {
     let file = "../decode/tests/audio.mp4";
     probe(&["audio", "sample", file, "--record", "3"], 2);

@@ -17,7 +17,7 @@ use super::{
     NegotiatedVideoFec, OfferExtensions, ServerDescriptionParams, SessionRole,
     WhepClientOfferParams, WhipClientOfferParams, build_local_candidates,
     codec::{OPUS_FMTP, VIDEO_CODECS, default_video_fmtp, webrtc_video_codec, whip_audio_codec},
-    media::LocalDescription,
+    media::{BundleSection, LocalDescription, ice_attributes},
     tracks::{collect_tracks_msid_semantic, resolve_outbound_msids},
 };
 use crate::{
@@ -40,7 +40,7 @@ impl Offer {
         &self,
         local: &LocalDescription<'_>,
         direction: MediaDirection,
-    ) -> WebRtcProtoResult<(String, MsidSemantic)> {
+    ) -> WebRtcProtoResult<(String, super::LocalIce, MsidSemantic)> {
         let mut sections = Vec::new();
         let mut mids = Vec::new();
         if let Some(video) = &self.video {
@@ -52,7 +52,7 @@ impl Offer {
                     video,
                     direction,
                     &self.extensions,
-                    true,
+                    BundleSection::Tagged,
                     self.video_fec,
                     None,
                 )
@@ -60,15 +60,16 @@ impl Offer {
             sections.push(section);
         }
         if let Some(audio) = &self.audio {
+            let placement = BundleSection::offer(sections.is_empty());
             mids.push(audio.mid.clone());
             let section = if matches!(direction, MediaDirection::RecvOnly) {
-                local.audio_offer(&audio.mid, &self.extensions, audio.codec, self.audio_fec)
+                local.audio_offer(audio, &self.extensions, self.audio_fec, placement)
             } else {
                 local.media_with_fec(
                     audio,
                     direction,
                     &self.extensions,
-                    sections.is_empty(),
+                    placement,
                     None,
                     self.audio_fec,
                 )
@@ -77,10 +78,11 @@ impl Offer {
         }
         if let Some(dc) = &self.datachannel {
             mids.push(dc.mid.clone());
-            sections.push(local.datachannel(dc, sections.is_empty()));
+            sections.push(local.datachannel(dc, BundleSection::offer(sections.is_empty())));
         }
         let semantic = collect_tracks_msid_semantic(self.video.as_ref(), self.audio.as_ref());
-        Ok((local.session(mids, sections, &semantic)?, semantic))
+        let (sdp, ice) = local.session(mids, sections, &semantic)?;
+        Ok((sdp, ice, semantic))
     }
 
     fn client(
@@ -97,19 +99,24 @@ impl Offer {
             pwd,
             fingerprint,
             candidates,
-            trickle,
-            cname: format!("yams-cli-{ufrag}"),
+            ice: ice_attributes(trickle, IceMode::Full),
+            cname: super::local_cname(),
             setup: SetupRole::Actpass,
-            ice_lite: false,
             rtcp_rsize: true,
         };
         let direction = match role {
             SessionRole::WhipPublish => MediaDirection::SendOnly,
             SessionRole::WhepPlay => MediaDirection::RecvOnly,
         };
-        let (local_sdp, msid_semantic) = self.render(&local, direction)?;
+        let (local_sdp, local_ice, msid_semantic) = self.render(&local, direction)?;
         Ok(ClientNegotiatedSession {
             role,
+            offered: super::MediaKinds {
+                video: self.video.is_some(),
+                audio: self.audio.is_some(),
+            },
+            local_cname: local.cname,
+            local_ice,
             local_sdp,
             remote_ufrag: String::new(),
             remote_pwd: String::new(),
@@ -168,30 +175,49 @@ fn make_extensions(
 fn audio_track(
     video: bool,
     codec: RtpAudioCodec,
+    aac: Option<&super::AacHbrParameters>,
     msids: Vec<Msid>,
     used_ssrcs: &[u32],
-) -> NegotiatedTrack<RtpAudioCodec> {
-    let pt = codec.default_payload_type();
-    let te_pt = rtp_formats::payload_types::rtp_payload_type::TELEPHONE_EVENT_AUDIO;
-    NegotiatedTrack {
+) -> WebRtcProtoResult<NegotiatedTrack<RtpAudioCodec>> {
+    let (pt, clock_rate, channels, fmtp) = match (codec, aac) {
+        (RtpAudioCodec::Mpeg4Generic, Some(plan)) => (
+            super::codec::AAC_PT,
+            plan.clock_rate(),
+            Some(plan.channels()),
+            Some(plan.fmtp()),
+        ),
+        (RtpAudioCodec::Mpeg4Generic, None) => {
+            return Err(WebRtcProtoError::UnsupportedWhipAudio(codec.into()));
+        }
+        (_, Some(_)) => {
+            return Err(WebRtcProtoError::Negotiation(
+                "AAC parameters require MPEG4-GENERIC audio".into(),
+            ));
+        }
+        (_, None) => (
+            codec.default_payload_type(),
+            codec.default_clock_rate(),
+            codec.rtp_channels(),
+            (codec == RtpAudioCodec::Opus).then(|| OPUS_FMTP.to_owned()),
+        ),
+    };
+    let te = super::NegotiatedTelephoneEvent::offer(clock_rate);
+    Ok(NegotiatedTrack {
         mid: if video { "1" } else { "0" }.to_owned(),
         payload_type: pt,
-        clock_rate: codec.default_clock_rate(),
-        channels: codec.rtp_channels(),
+        clock_rate,
+        channels,
         ssrc: super::alloc_distinct_ssrc(used_ssrcs, rand::rng().random_range(100_000..u32::MAX)),
         remote_ssrc: None,
         codec,
-        fmtp: (codec == RtpAudioCodec::Opus).then(|| OPUS_FMTP.to_owned()),
+        fmtp,
         rtx: None,
-        telephone_event: (pt != te_pt).then_some(super::NegotiatedTelephoneEvent {
-            payload_type: te_pt,
-            clock_rate: 8_000,
-        }),
+        telephone_event: (pt != te.payload_type).then_some(te),
         msids,
         rids: Vec::new(),
         simulcast: None,
         simulcast_layers: Vec::new(),
-    }
+    })
 }
 
 fn whep_video_track(codec: RtpVideoCodec, msids: Vec<Msid>) -> NegotiatedTrack<RtpVideoCodec> {
@@ -357,14 +383,17 @@ pub fn build_whip_client_offer_with_extensions(
             }
         }
     }
-    let audio = audio_codec.map(|codec| {
-        audio_track(
-            video.is_some(),
-            codec,
-            vec![Msid::with_track(stream_id, "audio0")],
-            &used_ssrcs,
-        )
-    });
+    let audio = audio_codec
+        .map(|codec| {
+            audio_track(
+                video.is_some(),
+                codec,
+                ext.aac,
+                vec![Msid::with_track(stream_id, "audio0")],
+                &used_ssrcs,
+            )
+        })
+        .transpose()?;
     if let Some(a) = &audio {
         used_ssrcs.push(a.ssrc);
     }
@@ -383,6 +412,7 @@ pub fn build_whip_client_offer_with_extensions(
         video.as_ref().map(|v| v.ssrc),
         ext,
     );
+    let audio_fec = audio_fec.filter(|_| audio_codec == Some(RtpAudioCodec::Opus));
     if let (Some(v), Some(NegotiatedVideoFec::FlexFec { ssrc: base_fec, .. })) =
         (&mut video, video_fec)
         && v.simulcast_layers.len() >= 2
@@ -447,14 +477,22 @@ pub fn build_whep_client_offer_with_extensions(
             used_ssrcs.push(rtx.ssrc);
         }
     }
-    let audio = params.want_audio.then(|| {
-        audio_track(
-            params.want_video,
-            RtpAudioCodec::Opus,
-            Vec::new(),
-            &used_ssrcs,
-        )
-    });
+    let audio = params
+        .want_audio
+        .then(|| {
+            audio_track(
+                params.want_video,
+                if ext.aac.is_some() {
+                    RtpAudioCodec::Mpeg4Generic
+                } else {
+                    RtpAudioCodec::Opus
+                },
+                ext.aac,
+                Vec::new(),
+                &used_ssrcs,
+            )
+        })
+        .transpose()?;
     if let Some(a) = &audio {
         used_ssrcs.push(a.ssrc);
     }
@@ -501,7 +539,6 @@ pub fn generate_whep_offer_with_extensions(
         ));
     }
 
-    let cname = format!("yams-{}", params.local_ufrag);
     let local_candidates =
         build_local_candidates(params.candidate_ips, params.udp_port, params.tcp_port);
 
@@ -515,7 +552,7 @@ pub fn generate_whep_offer_with_extensions(
         let msids = resolve_outbound_msids(
             &params.whep_msid.video_msids,
             params.whep_msid.default_stream_id.as_deref(),
-            &cname,
+            params.local_ufrag,
             "video-0",
         );
         Some(whep_video_track(codec, msids))
@@ -529,33 +566,34 @@ pub fn generate_whep_offer_with_extensions(
             used_ssrcs.push(rtx.ssrc);
         }
     }
-    let audio = params.has_audio.then(|| {
-        let msids = resolve_outbound_msids(
-            &params.whep_msid.audio_msids,
-            params.whep_msid.default_stream_id.as_deref(),
-            &cname,
-            if params.has_video {
-                "audio-1"
-            } else {
-                "audio-0"
-            },
-        );
-        let codec = params
-            .whep_msid
-            .preferred_audio_codec
-            .and_then(|c| RtpAudioCodec::try_from(c).ok())
-            .filter(|c| {
-                matches!(
-                    c,
-                    RtpAudioCodec::Opus
-                        | RtpAudioCodec::Pcmu
-                        | RtpAudioCodec::Pcma
-                        | RtpAudioCodec::G722
-                )
-            })
-            .unwrap_or(RtpAudioCodec::Opus);
-        audio_track(params.has_video, codec, msids, &used_ssrcs)
-    });
+    let audio = params
+        .has_audio
+        .then(|| {
+            let msids = resolve_outbound_msids(
+                &params.whep_msid.audio_msids,
+                params.whep_msid.default_stream_id.as_deref(),
+                params.local_ufrag,
+                if params.has_video {
+                    "audio-1"
+                } else {
+                    "audio-0"
+                },
+            );
+            let codec = params
+                .whep_msid
+                .preferred_audio_codec
+                .map(whip_audio_codec)
+                .transpose()?
+                .unwrap_or(RtpAudioCodec::Opus);
+            audio_track(
+                params.has_video,
+                codec,
+                params.whep_msid.aac.as_deref(),
+                msids,
+                &used_ssrcs,
+            )
+        })
+        .transpose()?;
     if let Some(a) = &audio {
         used_ssrcs.push(a.ssrc);
     }
@@ -577,10 +615,9 @@ pub fn generate_whep_offer_with_extensions(
         pwd: params.local_pwd,
         fingerprint: params.cert_fingerprint,
         candidates: &local_candidates,
-        cname,
+        cname: super::local_cname(),
         setup: SetupRole::Actpass,
-        trickle: true,
-        ice_lite: params.ice_mode == IceMode::Lite,
+        ice: ice_attributes(true, params.ice_mode),
         rtcp_rsize: true,
     };
     let offer = Offer {
@@ -591,9 +628,11 @@ pub fn generate_whep_offer_with_extensions(
         datachannel,
         extensions: NegotiatedExtMap::offer(),
     };
-    let (answer_sdp, msid_semantic) = offer.render(&local, MediaDirection::SendOnly)?;
+    let (answer_sdp, local_ice, msid_semantic) = offer.render(&local, MediaDirection::SendOnly)?;
     Ok(NegotiatedSession {
         role: SessionRole::WhepPlay,
+        local_cname: local.cname,
+        local_ice,
         remote_ufrag: String::new(),
         remote_pwd: String::new(),
         remote_fingerprint: None,

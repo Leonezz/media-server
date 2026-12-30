@@ -2,7 +2,9 @@
 //! metadata and private-byte range for an unrecognized or encoded track.
 use std::ops::Range;
 
-use wire_codec::{ByteCursor, WireSchema};
+use wire_codec::{
+    ByteCursor, InspectValues, RefRole, ValueInfo, ValueKey, ValueTable, WireSchema, cicp,
+};
 
 use crate::{Result, fields::*};
 
@@ -167,22 +169,83 @@ pub struct Video {
     pub colour: Option<Colour>,
 }
 
+// RFC 9559 enumerates exactly the individual codes from the original CICP
+// tables. It does not list their reserved ranges or later matrix assignments.
+// Reuse the code definitions while citing the RFC's own restrictions.
+const fn listed_codes<const N: usize>(table: &ValueTable) -> [ValueInfo; N] {
+    let source = table.entries();
+    let mut entries = [source[0]; N];
+    let mut i = 0;
+    let mut n = 0;
+    while i < source.len() {
+        if let ValueKey::Exact(_) = source[i].key {
+            entries[n] = source[i];
+            n += 1;
+        }
+        i += 1;
+    }
+    assert!(n == N);
+    entries
+}
+
+macro_rules! colour_codes {
+    ($name:ident, $source:ident, $count:literal, $id:literal, $table:literal) => {
+        struct $name;
+        impl InspectValues for $name {
+            const TABLE: &'static ValueTable = {
+                static ENTRIES: [ValueInfo; $count] = listed_codes(cicp::$source::TABLE);
+                static TABLE: ValueTable = ValueTable::new(
+                    $id,
+                    &[media_standards::RFC9559.reference(RefRole::ValueTable, Some($table))],
+                    &ENTRIES,
+                );
+                &TABLE
+            };
+        }
+    };
+}
+
+colour_codes!(
+    Matrix,
+    CicpMatrixCoefficients,
+    15,
+    "matroska.matrix_coefficients",
+    "Table 12"
+);
+colour_codes!(
+    Transfer,
+    CicpTransferCharacteristics,
+    19,
+    "matroska.transfer_characteristics",
+    "Table 16"
+);
+colour_codes!(
+    Primaries,
+    CicpColorPrimaries,
+    14,
+    "matroska.primaries",
+    "Table 17"
+);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name="matroska_colour",spec=media_standards::RFC9559,syntax="5.1.4.1.28.16")]
 pub struct Colour {
     #[wire(
         rename = "matrix_coefficients",
+        values = Matrix,
         semantics = "5.1.4.1.28.17",
         doc = "Matrix used to derive luma and chroma from the colour components."
     )]
     pub matrix: u64,
     #[wire(
         rename = "transfer_characteristics",
+        values = Transfer,
         semantics = "5.1.4.1.28.26",
         doc = "Transfer function relating colour values to the underlying light intensity."
     )]
     pub transfer: u64,
     #[wire(
+        values = Primaries,
         semantics = "5.1.4.1.28.27",
         doc = "Chromaticities of the colour primaries and the reference white point."
     )]

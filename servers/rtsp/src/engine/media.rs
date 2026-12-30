@@ -23,7 +23,6 @@ use wire_codec::WireEncode;
 
 use super::{RtspEngineEvent, RtspEngineMode, RtspServerEngine, RtspSetupPlan, egress::Completion};
 use crate::{
-    SERVER_AGENT,
     errors::{Deadline, RtspServerError, RtspServerResult},
     obs::{RtspTrackObs, RtspUdpDropReason},
 };
@@ -38,6 +37,7 @@ enum PendingPayload {
         dtmf: stream_center::metadata::DtmfEventInfo,
         timestamp_nano: u64,
     },
+    DtmfContinuation,
 }
 
 // A receipt spans every packet in the sample, including earlier turns.
@@ -116,7 +116,6 @@ pub(super) struct RtspTrackState {
     pub(super) report_pending: bool,
     pli_pending: bool,
     pipeline: TrackCodecPipeline,
-    remote_ssrc: Option<u32>,
     pub(super) track_obs: Arc<RtspTrackObs>,
     pub(super) video_progress: VideoProgress,
     first_obs_synced: bool,
@@ -244,7 +243,7 @@ impl RtspTrackState {
             local_ssrc,
             clock_rate,
             session_bw_bytes_per_sec,
-            Some(SERVER_AGENT.to_owned()),
+            Some(plan.local_cname().to_owned()),
             history_cap,
             anchor,
             initial_rtcp_jitter,
@@ -281,7 +280,6 @@ impl RtspTrackState {
             report_pending: false,
             pli_pending: false,
             pipeline,
-            remote_ssrc: None,
             track_obs,
             video_progress: VideoProgress::default(),
             first_obs_synced: false,
@@ -305,46 +303,44 @@ impl RtspTrackState {
         }
     }
 
-    fn is_record(&self) -> bool {
+    pub(super) fn is_record(&self) -> bool {
         self.record_ingest().is_some()
     }
 
     fn collect_ingress(
-        &mut self,
+        &self,
         now: Instant,
         interleave: &mut RtpAvInterleave<()>,
+        sync: &mut super::record::RecordSync,
         out: RtpIngestOutput,
         frames: &mut Vec<MediaFrame>,
     ) {
-        // Late packets of a retired source and rejected PTs cannot take
-        // over the SSRC used for reports and picture-loss indications.
-        if let Some(ssrc) = out.accepted_ssrc {
-            self.remote_ssrc = Some(ssrc);
-        }
         if out.inband_config_updated {
             self.track_obs.on_inband_config_updated();
         }
-        yams_diagnostics::log_samples!(out.diagnostics);
         let ingest = self
             .record_ingest()
             .expect("ingress belongs to a recording");
-        interleave.push(
-            now,
-            ingest,
-            out,
-            |_| ((), 0),
-            |_, frame, ()| frames.push(frame),
-        );
+        // A replacement can be admitted while the previous SSRC's last
+        // pictures are still being emitted. Preserve their original clock.
+        let source = out.draining_ssrc.or_else(|| ingest.primary_ssrc());
+        let more = out.more;
+        interleave.begin_batch(ingest, &out);
+        collect_synced(now, interleave, frames, |aligned| {
+            sync.ingest(now, source, out, aligned)
+        });
+        interleave.end_batch(ingest, more, |_, frame, ()| frames.push(frame));
     }
 
     fn ingress_event(
-        &mut self,
+        &self,
         now: Instant,
         interleave: &mut RtpAvInterleave<()>,
+        sync: &mut super::record::RecordSync,
         out: RtpIngestOutput,
     ) -> Option<RtspEngineEvent> {
         let mut frames = Vec::with_capacity(out.frames.len() + out.dtmf_events.len());
-        self.collect_ingress(now, interleave, out, &mut frames);
+        self.collect_ingress(now, interleave, sync, out, &mut frames);
         (!frames.is_empty()).then_some(RtspEngineEvent::IngressMediaFrames(frames))
     }
 
@@ -357,13 +353,31 @@ impl RtspTrackState {
         }
         self.first_obs_synced = true;
         self.last_obs_sync = now;
-        if self.is_record() {
-            let snap = self.rtp_engine.inspect_inbound(self.remote_ssrc, now);
+        if let TrackCodecPipeline::Record(ingest) = &self.pipeline {
+            let snap = self.rtp_engine.inspect_inbound(ingest.primary_ssrc(), now);
             self.track_obs.set_inbound_snapshot(snap);
         } else {
             let snap = self.rtp_engine.inspect_outbound(now);
             self.track_obs.set_outbound_snapshot(snap);
         }
+    }
+}
+
+// RTCP can release a private prefix from both tracks. Compare the actual
+// translated timestamps regardless of which packet or timer released it.
+fn collect_synced(
+    now: Instant,
+    interleave: &mut RtpAvInterleave<()>,
+    frames: &mut Vec<MediaFrame>,
+    release: impl FnOnce(&mut Vec<MediaFrame>),
+) {
+    if !interleave.is_paired() {
+        return release(frames);
+    }
+    let mut aligned = Vec::new();
+    release(&mut aligned);
+    for frame in aligned {
+        interleave.push(now, frame, (), 0, |_, frame, ()| frames.push(frame));
     }
 }
 
@@ -378,7 +392,7 @@ impl RtspServerEngine {
         }
     }
 
-    /// Return the earliest peer inactivity, periodic RTCP or RTP gap deadline.
+    /// Return the earliest idle, RTCP, recording startup or RTP gap deadline.
     pub fn poll_timeout(&self) -> Option<Instant> {
         let mut earliest = self.idle_deadline;
         let mut consider = |deadline: Instant| {
@@ -388,6 +402,9 @@ impl RtspServerEngine {
             });
         };
 
+        if let Some(deadline) = self.record_sync.deadline() {
+            consider(deadline);
+        }
         for track in &self.tracks {
             if !track.shared_multicast && !track.report_pending {
                 consider(track.rtp_engine.poll_timeout());
@@ -417,6 +434,9 @@ impl RtspServerEngine {
             ));
         }
         let mut flushed_frames = Vec::new();
+        collect_synced(now, &mut self.interleave, &mut flushed_frames, |aligned| {
+            self.record_sync.expire(now, aligned);
+        });
 
         for idx in 0..self.tracks.len() {
             if !self.tracks[idx].shared_multicast {
@@ -432,7 +452,13 @@ impl RtspServerEngine {
             let track = &mut self.tracks[idx];
             if let TrackCodecPipeline::Record(ingest) = &mut track.pipeline {
                 let out = ingest.poll_watchdog(now)?;
-                track.collect_ingress(now, &mut self.interleave, out, &mut flushed_frames);
+                track.collect_ingress(
+                    now,
+                    &mut self.interleave,
+                    &mut self.record_sync,
+                    out,
+                    &mut flushed_frames,
+                );
             }
         }
 
@@ -455,10 +481,19 @@ impl RtspServerEngine {
                 if let TrackCodecPipeline::Record(ingest) = &mut track.pipeline {
                     let out = ingest.finish();
                     finished &= !out.more;
-                    track.collect_ingress(now, &mut self.interleave, out, &mut frames);
+                    track.collect_ingress(
+                        now,
+                        &mut self.interleave,
+                        &mut self.record_sync,
+                        out,
+                        &mut frames,
+                    );
                 }
             }
             if finished {
+                collect_synced(now, &mut self.interleave, &mut frames, |aligned| {
+                    self.record_sync.finish(aligned);
+                });
                 self.interleave.finish(|_, frame, ()| frames.push(frame));
             }
         }
@@ -505,7 +540,11 @@ impl RtspServerEngine {
         rtcp_jitter_factor: f64,
     ) -> RtspServerResult<()> {
         self.tracks[idx].pli_pending = false;
-        if let Some(remote_ssrc) = self.tracks[idx].remote_ssrc {
+        // The depacketizer owns the current source. An unexpected PT
+        // or a late packet from a retired source must not redirect PLI.
+        if let TrackCodecPipeline::Record(ingest) = &self.tracks[idx].pipeline
+            && let Some(remote_ssrc) = ingest.primary_ssrc()
+        {
             let pli = rtp_formats::rtcp::feedback::RtcpPliPacket::new(
                 self.tracks[idx].rtp_engine.local_ssrc(),
                 remote_ssrc,
@@ -546,7 +585,7 @@ impl RtspServerEngine {
                     continue;
                 }
                 if let TrackCodecPipeline::Play(egress) = &self.tracks[idx].pipeline
-                    && egress.dtmf_packet_count(dtmf)?.is_some()
+                    && egress.telephone_event_pt().is_some()
                 {
                     self.pending_samples.push_back(PendingSample {
                         index: idx,
@@ -607,24 +646,7 @@ impl RtspServerEngine {
     }
 
     pub(crate) fn can_resume_egress(&self) -> bool {
-        let Some(front) = self.pending_samples.front() else {
-            return false;
-        };
-        match front.payload {
-            PendingPayload::Sample { .. } => self.can_buffer_batch(),
-            PendingPayload::Dtmf { dtmf, .. } => {
-                let TrackCodecPipeline::Play(egress) = &self.tracks[front.index].pipeline else {
-                    return false;
-                };
-                match egress.dtmf_packet_count(dtmf) {
-                    Ok(Some(count)) => {
-                        // Each RFC 4733 packet is 16 bytes RTP + 4 bytes interleaved framing.
-                        self.can_buffer_rtp_packets(count, count.saturating_mul(20))
-                    }
-                    Ok(None) | Err(_) => true,
-                }
-            }
-        }
+        self.has_pending_sample() && self.can_buffer_batch()
     }
 
     pub fn resume_egress(&mut self, now: Instant) -> RtspServerResult<()> {
@@ -634,50 +656,47 @@ impl RtspServerEngine {
         let Some(sample) = self.pending_samples.pop_front() else {
             return Ok(());
         };
+        let TrackCodecPipeline::Play(egress) = &mut self.tracks[sample.index].pipeline else {
+            unreachable!("playing track owns the pending sample");
+        };
+        if let PendingPayload::Dtmf {
+            dtmf,
+            timestamp_nano,
+        } = sample.payload
+        {
+            // Rely on the audio anchor after earlier batches have been handed off.
+            egress.begin_dtmf(dtmf, timestamp_nano)?;
+        }
+        let batch = egress.take_transport_batch()?;
+        let more = egress.has_pending();
+        if let Some(mapping) = batch.clock {
+            let clock = self
+                .sender_timeline
+                .sample(now, mapping.pts_ns, mapping.rtp_timestamp);
+            self.tracks[sample.index].rtp_engine.set_sender_clock(clock);
+        }
+        let packets = batch.packets;
         match sample.payload {
-            PendingPayload::Dtmf {
-                dtmf,
-                timestamp_nano,
-            } => {
-                let count = match &self.tracks[sample.index].pipeline {
-                    TrackCodecPipeline::Play(egress) => egress.dtmf_packet_count(dtmf)?,
-                    TrackCodecPipeline::Record(_) => None,
-                };
-                let Some(count) = count else {
-                    return Ok(());
-                };
-                if !self.can_buffer_rtp_packets(count, count.saturating_mul(20)) {
-                    // Preserve strict sequence ordering and avoid mutating next_sequence
-                    // until the entire DTMF burst fits in the bounded output queue.
+            PendingPayload::Dtmf { .. } | PendingPayload::DtmfContinuation => {
+                let failed = Arc::default();
+                for packet in packets {
+                    let raw = packet.encode_to_bytes()?;
+                    self.enqueue_track_packet(
+                        sample.index,
+                        now,
+                        raw,
+                        Completion::Rtp {
+                            packet,
+                            frame_end: None,
+                            failed: Arc::clone(&failed),
+                        },
+                    )?;
+                }
+                if more {
                     self.pending_samples.push_front(PendingSample {
                         index: sample.index,
-                        payload: PendingPayload::Dtmf {
-                            dtmf,
-                            timestamp_nano,
-                        },
+                        payload: PendingPayload::DtmfContinuation,
                     });
-                    return Ok(());
-                }
-                let packets = match &mut self.tracks[sample.index].pipeline {
-                    TrackCodecPipeline::Play(egress) => {
-                        egress.packetize_dtmf(dtmf, timestamp_nano)?
-                    }
-                    TrackCodecPipeline::Record(_) => None,
-                };
-                if let Some(packets) = packets {
-                    for pkt in packets {
-                        let raw = pkt.encode_to_bytes()?;
-                        self.enqueue_track_packet(
-                            sample.index,
-                            now,
-                            raw,
-                            Completion::Rtp {
-                                packet: pkt,
-                                frame_end: None,
-                                failed: Arc::default(),
-                            },
-                        )?;
-                    }
                 }
                 Ok(())
             }
@@ -686,12 +705,6 @@ impl RtspServerEngine {
                 video,
                 failed,
             } => {
-                let TrackCodecPipeline::Play(egress) = &mut self.tracks[sample.index].pipeline
-                else {
-                    unreachable!("playing track owns the pending sample");
-                };
-                let packets = egress.take_transport_batch()?;
-                let more = egress.has_pending();
                 let count = packets.len();
                 for (i, pkt) in packets.into_iter().enumerate() {
                     let raw = pkt.encode_to_bytes()?;
@@ -773,12 +786,27 @@ impl RtspServerEngine {
         if is_rtcp {
             match track.rtp_engine.on_inbound_rtcp_bytes(now, data) {
                 Ok((compound, feedback_events)) => {
+                    if track.is_record() {
+                        let mut ready = Vec::new();
+                        collect_synced(now, &mut self.interleave, &mut ready, |aligned| {
+                            self.record_sync
+                                .observe(now, &track.media_type, &compound, aligned);
+                        });
+                        if !ready.is_empty() {
+                            self.events
+                                .push_back(RtspEngineEvent::IngressMediaFrames(ready));
+                        }
+                    }
                     if self.mode == RtspEngineMode::Recording
                         && let TrackCodecPipeline::Record(ingest) = &mut track.pipeline
                         && let Some(out) = self.interleave.on_rtcp_bye(ingest, now, &compound)
                     {
-                        self.events
-                            .extend(track.ingress_event(now, &mut self.interleave, out));
+                        self.events.extend(track.ingress_event(
+                            now,
+                            &mut self.interleave,
+                            &mut self.record_sync,
+                            out,
+                        ));
                     }
                     let mut retransmit: Vec<RtpTrivialPacket> = Vec::new();
                     let mut request_keyframe = false;
@@ -789,8 +817,13 @@ impl RtspServerEngine {
                             } => {
                                 retransmit.extend(retransmit_packets);
                             }
-                            RtpFeedbackEvent::Pli { .. } | RtpFeedbackEvent::Fir { .. } => {
-                                request_keyframe = true;
+                            RtpFeedbackEvent::Pli { media_ssrc, .. }
+                            | RtpFeedbackEvent::Fir { media_ssrc, .. } => {
+                                // FIR may address several senders. A later entry
+                                // for another sender must not undo a local match.
+                                request_keyframe |= !track.is_record()
+                                    && track.media_type == SDPMediaType::Video
+                                    && media_ssrc == track.rtp_engine.local_ssrc();
                             }
                         }
                     }
@@ -830,8 +863,12 @@ impl RtspServerEngine {
         };
         if let TrackCodecPipeline::Record(ingest) = &mut track.pipeline {
             let out = ingest.push_rtp(now, pkt)?;
-            self.events
-                .extend(track.ingress_event(now, &mut self.interleave, out));
+            self.events.extend(track.ingress_event(
+                now,
+                &mut self.interleave,
+                &mut self.record_sync,
+                out,
+            ));
         }
         track.sync_obs(now, false);
         self.peer_activity(now);

@@ -4,7 +4,7 @@
 use super::*;
 use codec_av2::content::{Av2ChromaPosition, Av2Color, Av2MatrixCoefficients};
 use mp4_formats::boxes::{PixelAspectRatioBox, PixelChannelId};
-use wire_codec::cicp::CicpMatrixCoefficients;
+use wire_codec::cicp::CicpMatrixCoefficientsV4 as CicpMatrixCoefficients;
 
 pub(super) fn interpreted(payload: &'static [u8]) -> Av2TemporalUnit {
     let ci = Av2Obu::try_new(

@@ -171,9 +171,10 @@ pub(super) fn probe(
     let trace = playback
         .video()
         .trace_prediction(s, target.record, frame, trace_point, || false)?;
+    // A slice identifies the coded unit even when all components share it.
+    report.data["unit_id"] = json!(trace.slice);
     if let Some(c) = trace.block.evidence.colour_plane {
         report.data["colour_plane_id"] = (c as u8).into();
-        report.data["unit_id"] = json!(trace.slice);
     }
     if q.operation == Operation::Trace {
         let graph = analyzer_runtime::dependencies::trace_dependencies(

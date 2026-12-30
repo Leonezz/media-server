@@ -2,7 +2,7 @@ use proc_macro2::{Ident, TokenStream};
 use quote::quote;
 use syn::{Error, Expr, LitStr, Meta, Path, Token, punctuated::Punctuated};
 
-use super::{extract_str_lit, ungroup};
+use super::{ItemRole, extract_str_lit, ungroup};
 
 fn path(expr: &Expr) -> syn::Result<Path> {
     match ungroup(expr) {
@@ -158,6 +158,15 @@ impl References {
             || self.additional.iter().any(|(_, role, _)| inherited(role))
     }
 
+    #[cfg(test)]
+    pub fn cites_table(&self) -> bool {
+        self.direct
+            .iter()
+            .map(|(role, _)| role)
+            .chain(self.additional.iter().map(|(_, role, _)| role))
+            .any(|role| role.as_ref().is_some_and(|id| id == "ValueTable"))
+    }
+
     fn clause_spec<'a>(&'a self, parent: Option<&'a Path>, loc: &LitStr) -> syn::Result<&'a Path> {
         self.spec
             .as_ref()
@@ -206,13 +215,51 @@ pub(super) enum FieldSource {
     Inherited,
 }
 
+// Parse and emit the same spelling. Only the declared domains can appear in
+// generated code, independently of which features are enabled by the caller.
+macro_rules! domains {
+    ($($name:ident),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(super) enum Domain { $($name),+ }
+
+        impl Domain {
+            fn parse(expr: &Expr) -> syn::Result<Self> {
+                match path(expr)?.require_ident()?.to_string().as_str() {
+                    $(stringify!($name) => Ok(Self::$name),)+
+                    _ => Err(Error::new_spanned(
+                        expr, concat!("expected a wire value domain: ", stringify!($($name),+)),
+                    )),
+                }
+            }
+
+            fn tokens(self) -> TokenStream {
+                match self {
+                    $(Self::$name => quote!(::wire_codec::ValueDomain::$name),)+
+                }
+            }
+        }
+    };
+}
+
+domains!(
+    Code, Negotiated, Numeric, Flag, Bitmask, Fixed, Reserved, Identifier, Text, Structure, Bytes,
+    Contextual, Opaque,
+);
+
+/// A table interprets a code, while a quantity describes a measurement.
+/// A field cannot bind both, regardless of the order of its attributes.
+enum Binding {
+    Values(Path),
+    Quantity(Ident),
+}
+
 #[derive(Default)]
 pub(super) struct Metadata {
     pub refs: References,
     policy: Option<Ident>,
     note: Option<String>,
-    values: Option<Path>,
-    quantity: Option<Ident>,
+    binding: Option<Binding>,
+    domain: Option<Domain>,
 }
 
 impl Metadata {
@@ -225,14 +272,14 @@ impl Metadata {
                 set(&mut self.note, extract_str_lit(&nv.value)?, meta)?;
             }
             Meta::NameValue(nv) if nv.path.is_ident("values") => {
-                set(&mut self.values, path(&nv.value)?, meta)?;
+                self.bind(Binding::Values(path(&nv.value)?), meta)?;
+            }
+            Meta::NameValue(nv) if nv.path.is_ident("domain") => {
+                set(&mut self.domain, Domain::parse(&nv.value)?, meta)?;
             }
             Meta::NameValue(nv) if nv.path.is_ident("quantity") => {
-                set(
-                    &mut self.quantity,
-                    path(&nv.value)?.require_ident()?.clone(),
-                    meta,
-                )?;
+                let quantity = path(&nv.value)?.require_ident()?.clone();
+                self.bind(Binding::Quantity(quantity), meta)?;
             }
             _ => return self.refs.parse(meta),
         }
@@ -241,6 +288,63 @@ impl Metadata {
 
     pub fn is_local(&self) -> bool {
         self.policy.as_ref().is_some_and(|p| p == "local")
+    }
+
+    fn bind(&mut self, binding: Binding, meta: &Meta) -> syn::Result<()> {
+        if self.binding.is_some() {
+            return Err(Error::new_spanned(
+                meta,
+                "a field can declare only one binding (`values` or `quantity`)",
+            ));
+        }
+        self.binding = Some(binding);
+        Ok(())
+    }
+
+    pub fn has_table(&self) -> bool {
+        matches!(self.binding, Some(Binding::Values(_)))
+    }
+
+    /// Resolve once, before both token generation and the source inventory.
+    /// A unit, a citation or the Rust storage type alone cannot determine a domain.
+    pub fn resolve_domain(&mut self, role: ItemRole, ident: &Ident) -> syn::Result<()> {
+        let domain = match (&self.binding, self.domain) {
+            (None, domain) => domain,
+            (Some(Binding::Values(_)), None | Some(Domain::Code)) => Some(Domain::Code),
+            (Some(Binding::Values(_)), Some(Domain::Negotiated)) => Some(Domain::Negotiated),
+            (Some(Binding::Values(table)), _) => {
+                return Err(Error::new_spanned(
+                    table,
+                    "a value table requires a Code or Negotiated domain",
+                ));
+            }
+            (Some(Binding::Quantity(_)), None | Some(Domain::Numeric)) => Some(Domain::Numeric),
+            (Some(Binding::Quantity(quantity)), _) => {
+                return Err(Error::new_spanned(
+                    quantity,
+                    "a quantity requires a numeric domain",
+                ));
+            }
+        };
+        self.domain = match (role, domain) {
+            (ItemRole::Scope, Some(_)) => {
+                return Err(Error::new_spanned(ident, "a scope has no value domain"));
+            }
+            (ItemRole::Opaque, None | Some(Domain::Opaque)) => Some(Domain::Opaque),
+            (ItemRole::Opaque, _) => {
+                return Err(Error::new_spanned(
+                    ident,
+                    "an opaque field cannot declare an interpreted domain",
+                ));
+            }
+            (_, domain) => domain,
+        };
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn domain(&self) -> Option<Domain> {
+        self.domain
     }
 
     /// A value table describes code points, not the field itself. Only
@@ -320,13 +424,6 @@ impl Metadata {
             self.refs
                 .clause_spec(owner.and_then(|m| m.refs.spec.as_ref()), loc)?;
         }
-        let is_root = owner.is_none();
-        if is_root && let Some(quantity) = &self.quantity {
-            return Err(Error::new_spanned(
-                quantity,
-                "a quantity describes a scalar field",
-            ));
-        }
         let Some(policy) = &self.policy else {
             return Ok(());
         };
@@ -337,13 +434,13 @@ impl Metadata {
                     "local definitions require a summary",
                 ));
             }
-            if !self.refs.is_empty() || self.values.is_some() {
+            if !self.refs.is_empty() || self.has_table() {
                 return Err(Error::new_spanned(
                     policy,
                     "local definitions cannot cite external sources or value tables",
                 ));
             }
-        } else if is_root || self.refs.is_empty() {
+        } else if owner.is_none() || self.refs.is_empty() {
             return Err(Error::new_spanned(
                 policy,
                 "direct_only requires a field with its own reference",
@@ -362,21 +459,20 @@ impl Metadata {
         };
         let summary = option(doc);
         let note = option(self.note.as_ref());
-        let quantity = option(
-            self.quantity
-                .as_ref()
-                .map(|q| quote!(::wire_codec::FieldQuantity::#q)),
-        );
+        let domain = option(self.domain.map(Domain::tokens));
+        let (table, measure) = match &self.binding {
+            Some(Binding::Values(ty)) => (Some(ty), None),
+            Some(Binding::Quantity(q)) => (None, Some(q)),
+            None => (None, None),
+        };
+        let quantity = option(measure.map(|q| quote!(::wire_codec::FieldQuantity::#q)));
         let refs = self.refs.tokens(parent, "Semantics")?;
-        let values = option(
-            self.values
-                .as_ref()
-                .map(|ty| quote!(<#ty as ::wire_codec::InspectValues>::TABLE)),
-        );
+        let values = option(table.map(|ty| quote!(<#ty as ::wire_codec::InspectValues>::TABLE)));
         Ok(quote! {
             &::wire_codec::Semantics {
                 citation_policy: ::wire_codec::CitationPolicy::#policy,
-                summary: #summary, note: #note, refs: #refs, values: #values, quantity: #quantity,
+                summary: #summary, note: #note, refs: #refs, domain: #domain,
+                values: #values, quantity: #quantity,
             }
         })
     }

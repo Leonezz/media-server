@@ -16,6 +16,14 @@ name = "yam_client"
 path = "src/media_client.rs"
 
 [[bin]]
+name = "yam_agent"
+path = "src/yam_agent.rs"
+
+[[bin]]
+name = "yam_scheduler"
+path = "src/yam_scheduler.rs"
+
+[[bin]]
 name = "stun_client"
 path = "src/stun_client.rs"
 
@@ -33,6 +41,7 @@ members = [
     "adapters/*",
     "analyzer/*",
     "clients/*",
+    "cluster/*",
     "codec/*",
     "diagnostics",
     "diagnostics/macros",
@@ -95,6 +104,7 @@ sys-locale = "0.3"
 rust-i18n = "4.2.4"
 ring = "0.17.14"
 rustix = { version = "1.1", features = ["fs"] }
+windows-sys = "0.61.2"
 semver = "1.0"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 objc2 = { version = "0.6.5", default-features = false, features = ["std"] }
@@ -259,6 +269,9 @@ webrtc-proto = { path = "proto/webrtc" }
 webrtc-transport = { path = "transport/webrtc" }
 
 client-utils = { path = "clients/utils" }
+cluster-types = { path = "cluster/types" }
+yam-agent = { path = "cluster/agent" }
+yam-scheduler = { path = "cluster/scheduler" }
 yams-net = { path = "transport/net" }
 cmaf-client = { path = "clients/cmaf" }
 dash-client = { path = "clients/dash" }
@@ -316,6 +329,7 @@ stun_server = { path = "stun_server" }
 turn_server = { path = "turn_server" }
 
 [dependencies]
+axum.workspace = true
 tokio-util = { workspace = true, features = ["rt"] }
 yams-diagnostics = { workspace = true, features = ["macros"] }
 thiserror = { workspace = true }
@@ -334,6 +348,8 @@ tracing-appender = { workspace = true }
 
 yam_server = { workspace = true }
 yam_client = { workspace = true }
+yam-agent.workspace = true
+yam-scheduler.workspace = true
 observability = { workspace = true, features = ["host-logging"] }
 stun_client = { workspace = true }
 stun_server = { workspace = true }

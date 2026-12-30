@@ -63,12 +63,7 @@ impl RtpMediaParameters {
                 if hz == 0 {
                     return Err(RtpAdapterError::InvalidAacRate);
                 }
-                let mut params = RtpMpeg4Fmtp::try_from(asc.as_ref())?;
-                // Signal non-default steps so peers can time aggregated AUs.
-                params.constant_duration = asc
-                    .output_samples_per_frame()
-                    .filter(|&ticks| ticks != 1_024)
-                    .map(u64::from);
+                let params = RtpMpeg4Fmtp::try_from(asc.as_ref())?;
                 (
                     RtpAudioCodec::Mpeg4Generic,
                     hz,
@@ -104,6 +99,9 @@ impl RtpMediaParameters {
                 Some(ac3.channels()),
                 None,
             ),
+            AudioConfig::Eac3(_) => {
+                return Err(RtpError::UnsupportedAudioCodec(config.into()).into());
+            }
             AudioConfig::G711(g711) => {
                 let codec = match g711.law() {
                     codec_common::audio::G711Law::MuLaw => RtpAudioCodec::Pcmu,
@@ -192,11 +190,13 @@ impl RtpMediaParameters {
         }
     }
 
-    /// Build a transport-neutral RTP/AVP track description and advertise RFC 4733
-    /// `telephone-event/8000` on audio tracks when the payload type does not collide.
+    /// Build a transport-neutral RTP/AVP track with RFC 4733 telephone events.
+    /// The event and primary PT share an SSRC and timestamp origin, so keep a
+    /// single RTP clock (RFC 7160 §4.1). This is not always the PCM sample rate.
     pub fn into_rtp_avp_media_with_dtmf(self) -> SdpMediaBuilder {
         let is_audio = self.media_type == SDPMediaType::Audio;
         let primary_pt = self.rtpmap.payload_type;
+        let clock_rate = self.rtpmap.clock_rate;
         let mut media = self.into_rtp_avp_media();
         let te_pt = rtp_formats::payload_types::rtp_payload_type::TELEPHONE_EVENT_AUDIO;
         if is_audio && primary_pt != te_pt {
@@ -205,13 +205,14 @@ impl RtpMediaParameters {
                 .rtpmap(RtpMap {
                     payload_type: te_pt,
                     encoding_name: iana_formats::media_types::SUBTYPE_TELEPHONE_EVENT.to_owned(),
-                    clock_rate: 8_000,
+                    clock_rate,
                     encoding_params: None,
                 })
                 .fmtp(FormatParameters {
                     fmt: te_pt,
-                    params: rtp_formats::codec::telephone_event::TelephoneEventFmtp::DEFAULT_DTMF
-                        .to_owned(),
+                    params:
+                        rtp_formats::codec::telephone_event::TelephoneEventFmtp::supported_dtmf()
+                            .to_string(),
                 });
         }
         media
@@ -383,6 +384,7 @@ impl RtpTrackSpec {
         codec: impl Into<RtpCodec>,
         payload_type: u8,
         clock_rate: u32,
+        channels: Option<u8>,
         fmtp: Option<&str>,
     ) -> RtpAdapterResult<Self> {
         let codec = codec.into();
@@ -390,10 +392,7 @@ impl RtpTrackSpec {
             payload_type,
             encoding_name: codec.as_sdp_name().to_owned(),
             clock_rate: u64::from(clock_rate),
-            encoding_params: match codec {
-                RtpCodec::Audio(a) => a.rtp_channels().map(u64::from),
-                RtpCodec::Video(_) => None,
-            },
+            encoding_params: channels.map(u64::from),
         };
         let fmtp = fmtp.map(|params| FormatParameters {
             fmt: payload_type,
@@ -737,17 +736,7 @@ impl PreparedPayload {
                         let f = fmtp.ok_or_else(|| invalid("fmtp"))?;
                         let params = f.params.parse::<RtpMpeg4Fmtp>()?;
                         RtpMpeg4GenericSequencer::validate_parameters(&params)?;
-                        let asc = AudioSpecificConfig::try_from(&params)?;
-                        let format = AudioFormat::try_from(&asc)?;
-                        if u64::from(format.sample_rate.as_hz()) != map.clock_rate {
-                            return Err(invalid("clock_rate"));
-                        }
-                        if map
-                            .encoding_params
-                            .is_some_and(|n| n != u64::from(format.channels.count()))
-                        {
-                            return Err(invalid("channels"));
-                        }
+                        let (asc, format) = params.aac_config(map)?;
                         Ok(Self::Aac {
                             params: Box::new(params),
                             asc: Box::new(asc),
@@ -873,6 +862,68 @@ mod tests {
                     assert!(selected.unwrap().is_none());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn shared_ssrc_telephone_events_keep_the_audio_rtp_clock_and_rescale_tones() {
+        use crate::engine::RtpEgressTrackEngine;
+        use codec_common::audio::G722Config;
+        use rtp_formats::codec::telephone_event::DtmfEventPayload;
+        use sdp_formats::{
+            builder::SdpBuilder,
+            session::{SDPConnectionInformation, SDPOrigin, SDPTimeInformation},
+        };
+        use wire_codec::WireDecode;
+
+        let aac = |asc: &[u8]| AudioConfig::from(AudioSpecificConfig::parse(asc).unwrap());
+        for (config, rate) in [
+            (aac(&[0x11, 0x90]), 48_000u32),
+            (aac(&[0x12, 0x10]), 44_100),
+            (AudioConfig::Opus(OpusConfig::default()), 48_000),
+            (AudioConfig::G722(G722Config::default()), 8_000),
+        ] {
+            let audio = RtpMediaParameters::from_audio_config(&config).unwrap();
+            let sdp = SdpBuilder::new(
+                SDPOrigin {
+                    user_name: "-".into(),
+                    unicast_address: "127.0.0.1".into(),
+                    ..Default::default()
+                },
+                "dtmf".into(),
+                SDPTimeInformation::permanent(),
+            )
+            .connection_info(SDPConnectionInformation::unicast(
+                std::net::Ipv4Addr::LOCALHOST.into(),
+            ))
+            .media_description(audio.into_rtp_avp_media_with_dtmf())
+            .build()
+            .unwrap();
+            let parsed: Sdp = sdp.to_string().parse().unwrap();
+            let media = &parsed.media_description[0];
+            let primary = RtpTrackSpec::select(media).unwrap().unwrap();
+            let (pt, event_rate, events) =
+                RtpTrackSpec::find_telephone_event_with_fmtp(media).unwrap();
+            assert_ne!(pt, primary.map.payload_type);
+            assert_eq!(primary.map.clock_rate, u64::from(rate));
+            assert_eq!(event_rate, rate);
+            let mut sender =
+                RtpEgressTrackEngine::from_sdp(42, &primary.map, primary.fmtp.as_ref(), 1200)
+                    .unwrap()
+                    .with_telephone_event_fmtp(pt, event_rate, events)
+                    .unwrap();
+            let event = media_core::DtmfEventInfo {
+                event: 5,
+                volume_dbm0: 10,
+                duration_ticks: 160,
+                clock_rate: 8_000,
+                end: false,
+            };
+            sender.begin_dtmf(event, 0).unwrap();
+            let packets = sender.take_transport_batch().unwrap().packets;
+            assert_eq!(packets[0].header.payload_type(), pt);
+            let tone = DtmfEventPayload::decode_exact(packets[0].payload.clone()).unwrap();
+            assert_eq!(u32::from(tone.duration), rate / 50);
         }
     }
 

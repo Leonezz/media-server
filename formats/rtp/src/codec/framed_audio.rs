@@ -69,29 +69,41 @@ impl TextInspect for MpaFmtp {
                 source: TextFieldError::invalid(field, root, pair.value),
             };
             if pair.key.eq_ignore_ascii_case("layer") {
-                out.layer = Some(c.try_map_uint_str(f.layer, pair.value, |s| {
-                    if s == "3" && out.layer.is_none() {
-                        Ok((3, 3))
-                    } else {
-                        Err(invalid(f.layer))
-                    }
-                })?);
-            } else if pair.key.eq_ignore_ascii_case("samplerate") {
-                out.sample_rate = Some(c.try_map_uint_str(f.sample_rate, pair.value, |s| {
-                    match s.parse::<u32>() {
-                        Ok(rate @ (16_000 | 22_050 | 24_000 | 32_000 | 44_100 | 48_000))
-                            if out.sample_rate.is_none() && !s.starts_with('+') =>
-                        {
-                            Ok((rate.into(), rate))
+                out.layer = Some(c.try_map_checked_uint_str(
+                    f.layer,
+                    pair.value,
+                    |s| {
+                        if s.len() != 1 {
+                            return Err(invalid(f.layer));
                         }
-                        Ok(_) => Err(invalid(f.sample_rate)),
-                        Err(error) => Err(RtpError::MpaFmtp {
-                            parameter: pair.index,
-                            source: TextFieldError::invalid(f.sample_rate, root, pair.value)
-                                .with_integer(error),
-                        }),
-                    }
-                })?);
+                        s.parse::<u8>().map_err(|_| invalid(f.layer))
+                    },
+                    |layer| match layer {
+                        3 if out.layer.is_none() => Ok(layer),
+                        _ => Err(invalid(f.layer)),
+                    },
+                )?);
+            } else if pair.key.eq_ignore_ascii_case("samplerate") {
+                out.sample_rate = Some(c.try_map_checked_uint_str(
+                    f.sample_rate,
+                    pair.value,
+                    |s| {
+                        super::fmtp_syntax::decimal::<u32>(f.sample_rate, root, s).map_err(
+                            |source| RtpError::MpaFmtp {
+                                parameter: pair.index,
+                                source,
+                            },
+                        )
+                    },
+                    |rate| match rate {
+                        16_000 | 22_050 | 24_000 | 32_000 | 44_100 | 48_000
+                            if out.sample_rate.is_none() =>
+                        {
+                            Ok(rate)
+                        }
+                        _ => Err(invalid(f.sample_rate)),
+                    },
+                )?);
             } else if !pair.key.is_empty() || pair.has_equals {
                 pair.unknown(c);
                 return Err(RtpError::UnsupportedMpaParameter {
@@ -413,12 +425,19 @@ mod tests {
         let rate = report.tree.find_by_path("samplerate").unwrap();
         assert_eq!(rate.value, SyntaxValue::UInt(44_100));
         assert_eq!(&raw[rate.span.byte_range()], "44100");
-        for (text, field) in [("layer=2", "layer"), ("samplerate=90000", "samplerate")] {
+        for (text, field, expected) in [
+            ("layer=2", "layer", SyntaxValue::UInt(2)),
+            ("layer=3;layer=3", "layer", SyntaxValue::UInt(3)),
+            ("layer=03", "layer", SyntaxValue::Text("03".into())),
+            ("layer=+3", "layer", SyntaxValue::Text("+3".into())),
+            ("samplerate=90000", "samplerate", SyntaxValue::UInt(90_000)),
+        ] {
             let report = MpaFmtp::inspect_text(text);
-            assert_eq!(
-                report.tree.find_by_path(field).unwrap().status,
-                NodeStatus::Invalid
-            );
+            let node = report.tree.get(report.tree.diagnostics[0].node_id).unwrap();
+            assert_eq!(node.name(), field);
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(node.value, expected);
+            assert_eq!(node.span.byte_range().end, text.len());
             for e in [
                 MpaFmtp::parse_text(text).unwrap_err(),
                 report.parsed.unwrap_err(),

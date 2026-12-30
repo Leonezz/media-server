@@ -231,6 +231,7 @@ mod codec {
                     kind: self.kind,
                     timestamp: pkt.header.timestamp,
                     sequence_number: pkt.header.sequence_number,
+                    origins: pkt.header.origins,
                     payload: pkt.payload,
                 }));
             Ok(())

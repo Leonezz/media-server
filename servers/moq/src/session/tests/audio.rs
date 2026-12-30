@@ -358,12 +358,18 @@ async fn malformed_catalog_can_retry_but_unsupported_publish_is_terminal() {
                 ingest.push_object(
                     engine,
                     now,
+                    RequestId::SERVER_INITIAL,
                     track("a", "catalog"),
                     TrackAlias(1),
-                    GroupId(group),
-                    ObjectId(0),
-                    &[],
-                    payload,
+                    moq_adapter::ingest::MoqIngestObject {
+                        location: moq_formats::primitives::Location {
+                            group: GroupId(group),
+                            object: ObjectId(0),
+                        },
+                        subgroup: Some(moq_formats::primitives::SubgroupId(0)),
+                        properties: &[],
+                        payload,
+                    },
                 );
             };
         push(ingest, &mut session.engine, 0, Bytes::from_static(b"{"));

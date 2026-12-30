@@ -574,12 +574,7 @@ mod tests {
             })
             .unwrap();
         let nal = source.source.slice(idr.byte_range.clone()).unwrap();
-        let split = nal.len() / 2;
-        let indicator = nal[0] & 0xe0 | 28;
-        let mut start = vec![indicator, 0x85];
-        let mut end = vec![indicator, 0x45];
-        start.extend_from_slice(&nal[1..split]);
-        end.extend_from_slice(&nal[split..]);
+        let [start, end] = fu_a(nal);
 
         let mut capture = rtp_capture([
             (1, 0, 90000, false, stap.as_slice()),
@@ -589,6 +584,7 @@ mod tests {
         ]);
         let mut decoder = crate::playback().video();
         let original = decoder.decode_frame(&source, key.id);
+        assert!(decoder.supports_thumbnail(&capture, FrameId(0)));
         let decoded = decoder.decode_frame(&capture, FrameId(0));
         assert_eq!(capture.frames[0].packet_ids.len(), 3);
         assert_eq!(
@@ -610,7 +606,18 @@ mod tests {
                 .all(|id| crate::playback().unit_inspector(&capture, *id).is_none())
         );
         capture.frames[0].packet_ids.pop();
+        assert!(!decoder.supports_thumbnail(&capture, FrameId(0)));
         assert!(decoder.decode_frame(&capture, FrameId(0)).frame().is_none());
+    }
+
+    fn fu_a(nal: &[u8]) -> [Vec<u8>; 2] {
+        let split = nal.len() / 2;
+        let indicator = nal[0] & 0xe0 | 28;
+        let kind = nal[0] & 0x1f;
+        [
+            [&[indicator, 0x80 | kind][..], &nal[1..split]].concat(),
+            [&[indicator, 0x40 | kind][..], &nal[split..]].concat(),
+        ]
     }
 
     fn rtp_capture<'a>(
@@ -793,6 +800,123 @@ mod tests {
                 range.start + 12..range.end
             });
             assert_eq!(source_ranges.as_slice(), expected);
+        }
+    }
+
+    #[test]
+    fn rtp_complementary_fields_do_not_require_physical_nal_ids() {
+        use analyzer_core::FrameId;
+        use wire_codec::nalu::find_annexb_nalu_ranges;
+
+        // JM 19.0, SPS, three PPSs, top IDR and complementary bottom P.
+        let stream = include_bytes!("../../../codec/h264/tests/fixtures/paff-fields-cabac.264");
+        let nals: Vec<_> = find_annexb_nalu_ranges(stream)
+            .take(8)
+            .map(|(_, range)| &stream[range])
+            .collect();
+        let capture = |units: &[&[u8]], fragment: usize| {
+            let [start, end] = fu_a(units[fragment]);
+            let mut packets = units.to_vec();
+            packets.splice(fragment..=fragment, [start.as_slice(), end.as_slice()]);
+            rtp_capture(
+                packets
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &payload)| (1, i as u16, 90_000, i + 1 == packets.len(), payload)),
+            )
+        };
+        let source =
+            analyzer_inputs::Inputs::from_bytes("pair.h264", stream.as_slice().into(), None)
+                .unwrap();
+        let key = source
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoKey)
+            .unwrap();
+        let playback = crate::playback();
+        let mut video = playback.video();
+        let original = video.decode_frame(&source, key.id);
+        let expected = &original.frame().unwrap().planes;
+        let accepts = playback
+            .video_provider(analyzer_inputs::codecs::AVC_ID)
+            .unwrap()
+            .accepts_configuration
+            .unwrap();
+        let id = FrameId(0);
+        for fragment in [4, 5, 0] {
+            let session = capture(&nals[..6], fragment);
+            assert_eq!(session.frames.len(), 1);
+            assert!(session.picture_references(id).is_none());
+            assert!(
+                analyzer_inputs::avc_units(&session, id)
+                    .unwrap()
+                    .all(|unit| unit.unwrap().unit.is_none())
+            );
+            assert!(accepts(&session, &session.frames[0]), "FU-A NAL {fragment}");
+            assert!(video.supports_thumbnail(&session, id));
+            for result in [
+                video.decode_thumbnail(&session, id, || false),
+                video.decode_frame(&session, id),
+            ] {
+                let DecodeState::Ready(frame) = result else {
+                    panic!("missing field pair with FU-A NAL {fragment}")
+                };
+                assert_eq!(&frame.planes, expected);
+            }
+        }
+        // A complete transport group does not prove a complete field pair.
+        let mut mismatched = nals[..6].to_vec();
+        mismatched[5] = nals[7];
+        let mut truncated = nals[..6].to_vec();
+        truncated[5] = &nals[5][..1];
+        for units in [&nals[..5], &mismatched, &nals[..7], &truncated] {
+            let session = capture(units, 4);
+            if units.len() == 5 {
+                assert!(!accepts(&session, &session.frames[0]));
+            }
+            assert!(!video.supports_thumbnail(&session, id));
+            assert!(video.decode_frame(&session, id).frame().is_none());
+        }
+    }
+
+    #[test]
+    fn rtp_field_preflight_rejects_an_incompatible_sps_or_missing_bottom_origin() {
+        use analyzer_core::FrameId;
+        use wire_codec::nalu::find_annexb_nalu_ranges;
+
+        let stream = include_bytes!("../../../codec/h264/tests/fixtures/paff-fields-cabac.264");
+        let nals: Vec<_> = find_annexb_nalu_ranges(stream)
+            .take(6)
+            .map(|(_, range)| &stream[range])
+            .collect();
+        // Repeat SPS 0 between fields, then change only its frame_num gap
+        // policy. The other damaged case starts the bottom field at MB 1.
+        let mut changed = nals[0].to_vec();
+        changed[5] ^= 0x02;
+        let later = &[0x41, 0x46, 0x86, 0x39, 0xf6, 0x47, 0x25, 0xbb];
+        let id = FrameId(0);
+        let mut video = crate::playback().video();
+        for (sps, bottom, valid) in [
+            (nals[0], nals[5], true),
+            (&changed, nals[5], false),
+            (nals[0], later, false),
+        ] {
+            let [start, end] = fu_a(nals[4]);
+            for top in [&[nals[4]][..], &[&start[..], &end[..]]] {
+                let packets = [&[nals[0], nals[1]][..], top, &[sps, bottom]].concat();
+                let session =
+                    rtp_capture(packets.iter().enumerate().map(|(i, &payload)| {
+                        (1, i as u16, 90_000, i + 1 == packets.len(), payload)
+                    }));
+                assert_eq!(session.frames.len(), 1);
+                assert!(!session.frames[0].is_corrupted);
+                assert_eq!(
+                    session.picture_references(id).is_some(),
+                    valid && top.len() == 1
+                );
+                assert_eq!(video.supports_thumbnail(&session, id), valid);
+                assert_eq!(video.decode_frame(&session, id).frame().is_some(), valid);
+            }
         }
     }
 

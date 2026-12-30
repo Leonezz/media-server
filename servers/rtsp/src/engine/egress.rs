@@ -44,16 +44,6 @@ impl RtspServerEngine {
             && self.tcp_completions.len() + self.udp_out.len() <= MAX_PACKETS - 64
     }
 
-    pub(super) fn available_rtp_packet_slots(&self) -> usize {
-        (MAX_PACKETS - 32).saturating_sub(self.tcp_completions.len() + self.udp_out.len())
-    }
-
-    pub(super) fn can_buffer_rtp_packets(&self, packet_count: usize, bytes: usize) -> bool {
-        self.can_buffer_batch()
-            && self.available_rtp_packet_slots() >= packet_count
-            && self.reserve_output(bytes, false).is_ok()
-    }
-
     pub(super) fn reserve_output(&self, bytes: usize, control: bool) -> RtspServerResult<()> {
         let limit = if control {
             MAX_QUEUED_BYTES
@@ -335,7 +325,7 @@ impl RtspServerEngine {
                     failed.store(true, Ordering::Relaxed);
                     return;
                 }
-                track.rtp_engine.on_outbound_rtp(now, &packet);
+                track.rtp_engine.on_outbound_unicast_rtp(now, &packet);
                 if let Some((ingested, video)) = frame_end
                     && !failed.load(Ordering::Relaxed)
                 {

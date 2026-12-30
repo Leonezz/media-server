@@ -1,6 +1,6 @@
 //! Probing a candidate never consumes or truncates either active queue.
 //! Only a complete, playable set of candidate tracks can replace them.
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{
     HlsAction, HlsPullEngine, HlsPullMode, HlsTrackRole, HlsTrackState, ManifestCodecs,
@@ -229,31 +229,33 @@ impl HlsPullEngine {
         role: HlsTrackRole,
         fetched_url: &Url,
         media: &MediaPlaylist,
+        started: Option<Instant>,
     ) -> HlsClientResult<()> {
         let mut pending = self.pending_variant.take().expect("active probe");
         let change_audio = self.changes_audio(pending.audio.as_ref());
         let (primary, audio) = match role {
             HlsTrackRole::Primary => {
                 let needs_independent = self.primary.may_have_video();
-                let boundary =
-                    if self.require_complete && self.primary.has_consumed_or_partial_media() {
-                        let Some(boundary) = switch_boundary(
-                            self.mode,
-                            &self.primary,
-                            media,
-                            change_audio,
-                            needs_independent,
-                        ) else {
-                            self.reject_candidate(
-                                pending,
-                                candidate_ended_before_cursor(&self.primary, media),
-                            );
-                            return Ok(());
-                        };
-                        boundary
-                    } else {
-                        SwitchBoundary::AtCursor
+                let boundary = if self.require_complete
+                    && self.primary.can_resume_rendition(&pending.primary)
+                {
+                    let Some(boundary) = switch_boundary(
+                        self.mode,
+                        &self.primary,
+                        media,
+                        change_audio,
+                        needs_independent,
+                    ) else {
+                        self.reject_candidate(
+                            pending,
+                            candidate_ended_before_cursor(&self.primary, media),
+                        );
+                        return Ok(());
                     };
+                    boundary
+                } else {
+                    SwitchBoundary::AtCursor
+                };
                 let mut track =
                     self.prepare_track(role, pending.primary.clone(), &self.primary, media);
                 track.codecs = pending.codecs;
@@ -272,6 +274,7 @@ impl HlsPullEngine {
                     pending.audio.is_some(),
                     fetched_url,
                     media,
+                    started,
                 )?;
                 if track.reloaded_for_skip
                     || (self.require_complete
@@ -350,6 +353,7 @@ impl HlsPullEngine {
                     pending.audio.is_some(),
                     fetched_url,
                     media,
+                    started,
                 )?;
                 if track.reloaded_for_skip
                     || (self.require_complete
@@ -383,6 +387,7 @@ impl HlsPullEngine {
         source: &HlsTrackState,
         media: &MediaPlaylist,
     ) -> HlsTrackState {
+        let resume = source.can_resume_rendition(&url);
         let mut track = HlsTrackState::new(role, self.purpose.hls_demux(self.demux_config.clone()));
         track.media_url = Some(url);
         track.active_discontinuity_sequence = source.active_discontinuity_sequence.or_else(|| {
@@ -394,7 +399,7 @@ impl HlsPullEngine {
         let video = source.may_have_video();
         track.awaiting_independent_part = video;
         track.awaiting_video_keyframe = video;
-        if source.has_consumed_or_partial_media() {
+        if resume {
             track.initial_sync_done = true;
             track.last_consumed_msn = source.last_consumed_msn;
             track.next_expected_msn = source.next_expected_msn;
@@ -421,27 +426,20 @@ impl HlsPullEngine {
 
     fn commit_variant(
         &mut self,
-        mut primary: PreparedTrack,
+        primary: PreparedTrack,
         change_audio: bool,
         audio: Option<PreparedTrack>,
     ) {
         self.queue
             .retain(|step| !change_audio && step.role() == Some(HlsTrackRole::Audio));
-        std::mem::swap(&mut primary.track.demux, &mut self.primary.demux);
         let previous = std::mem::replace(&mut self.primary, primary.track);
-        if self.primary.codecs != previous.codecs {
-            // The previous transport may even have been MPEG-TS. Preserve
-            // session counters, but bind the fresh demuxer only on commit.
-            self.primary.demux.adopt(previous.demux);
-        }
-        self.primary.demux.reset_transport();
+        self.primary.inherit_demux(previous);
         self.commit_plan(primary.plan);
         if change_audio {
             self.audio = audio.map(|mut audio| {
-                if let Some(old) = &mut self.audio {
-                    std::mem::swap(&mut audio.track.demux, &mut old.demux);
+                if let Some(old) = self.audio.take() {
+                    audio.track.inherit_demux(old);
                 }
-                audio.track.demux.reset_transport();
                 self.commit_plan(audio.plan);
                 audio.track
             });
@@ -451,6 +449,33 @@ impl HlsPullEngine {
 }
 
 impl HlsTrackState {
+    /// Progress through a parameter-only prefix is local to its rendition.
+    /// Until the first sample, start the target at its own playlist boundary.
+    fn can_resume_rendition(&self, target: &Url) -> bool {
+        self.has_consumed_or_partial_media()
+            && (self.media_url.as_ref() == Some(target)
+                || !self.demux.is_mpegts()
+                || self
+                    .progress
+                    .and_then(|p| p.samples.max_timestamp())
+                    .is_some())
+    }
+
+    fn inherit_demux(&mut self, mut old: Self) {
+        std::mem::swap(&mut self.demux, &mut old.demux);
+        if self.codecs != old.codecs {
+            // Retain counters but never reuse an init bound to a different CODECS declaration.
+            self.demux.adopt(old.demux);
+        }
+        if self.media_url == old.media_url {
+            self.ts_tail = old.ts_tail;
+            self.demux.reset_transport();
+        } else if self.demux.is_mpegts() {
+            self.demux.reset_rendition();
+            self.ts_tail = super::MpegTsVideoTail::new_rendition();
+        }
+    }
+
     fn merge_audio_progress(&mut self, old: &Self) {
         let Some(audio) = old.progress else { return };
         if let Some(progress) = &mut self.progress {

@@ -2,8 +2,9 @@
 //! free text, key material and entire packets. Never move those to the writer.
 
 use client_utils::tap::{
-    ManifestKind, TapDir, TapEvent, TapHandshakeEvent as Handshake, TapMoqDelivery,
-    TapQosEvent as Qos, TapSignalingEvent as Signal, TapTransportKind as Transport,
+    ManifestKind, TapDeliveryStep, TapDir, TapEvent, TapHandshakeEvent as Handshake,
+    TapMoqDelivery, TapQosEvent as Qos, TapRtpAdmission, TapRtpSource, TapRtxSkip,
+    TapSignalingEvent as Signal, TapTransportKind as Transport,
 };
 use moq_formats::transport::{
     messages::{ControlStreamMessage, RequestStreamMessage},
@@ -64,6 +65,25 @@ pub(super) struct MoqObject {
     status: u8,
     property_bytes: usize,
     payload_bytes: usize,
+}
+
+#[derive(Debug, Copy, Clone, Serialize)]
+pub(super) struct RtpSource {
+    unit: u64,
+    track_key: u64,
+    media_ssrc: Option<u32>,
+    generation: Option<u64>,
+}
+
+impl From<TapRtpSource> for RtpSource {
+    fn from(source: TapRtpSource) -> Self {
+        Self {
+            unit: source.unit.0,
+            track_key: source.track_key,
+            media_ssrc: source.media_ssrc,
+            generation: source.generation.map(|unit| unit.0),
+        }
+    }
 }
 
 #[derive(Debug, Copy, Clone, Serialize)]
@@ -140,17 +160,40 @@ pub(super) enum Summary {
         packet: PacketSummary,
     },
     SequenceGap {
-        track_key: u64,
-        expected_seq: u64,
-        actual_seq: u64,
+        #[serde(flatten)]
+        source: RtpSource,
+        expected_seq: u16,
+        actual_seq: u16,
     },
     Feedback {
         direction: Direction,
     },
+    RtpAdmission {
+        #[serde(flatten)]
+        source: RtpSource,
+        seq: u16,
+        decision: &'static str,
+    },
     RtxRecovered {
-        media_ssrc: u32,
+        #[serde(flatten)]
+        source: RtpSource,
+        rtx_ssrc: u32,
         rtx_seq: u16,
         recovered_seq: u16,
+        repaired_gap: bool,
+    },
+    RtxSkipped {
+        #[serde(flatten)]
+        source: RtpSource,
+        rtx_ssrc: u32,
+        rtx_seq: u16,
+        reason: &'static str,
+    },
+    LiveQueue(media_core::delivery::LiveQueueDecision),
+    FrameDelivery {
+        frame_seq: u64,
+        submission: Option<u64>,
+        step: &'static str,
     },
     FrameLineage {
         frame_seq: u64,
@@ -374,25 +417,80 @@ impl From<TapEvent> for Summary {
             } => Self::transport(id.0, direction, kind, payload.len()),
             TapEvent::Qos(qos) => match qos {
                 Qos::SequenceGap {
-                    track_key,
+                    source,
                     expected_seq,
                     actual_seq,
                 } => Self::SequenceGap {
-                    track_key,
+                    source: source.into(),
                     expected_seq,
                     actual_seq,
                 },
                 Qos::Feedback { direction, .. } => Self::Feedback {
                     direction: direction.into(),
                 },
+                Qos::RtpAdmission {
+                    source,
+                    seq,
+                    decision,
+                } => Self::RtpAdmission {
+                    source: source.into(),
+                    seq,
+                    decision: match decision {
+                        TapRtpAdmission::Accepted => "accepted",
+                        TapRtpAdmission::Resynchronized => "resynchronized",
+                        TapRtpAdmission::AlreadyBuffered => "already_buffered",
+                        TapRtpAdmission::BehindWindow => "behind_window",
+                        TapRtpAdmission::RetiredSource => "retired_source",
+                        TapRtpAdmission::AuxiliaryRejected => "auxiliary_rejected",
+                        TapRtpAdmission::UnexpectedPayloadType => "unexpected_payload_type",
+                        TapRtpAdmission::IngestFailed => "ingest_failed",
+                    },
+                },
                 Qos::RtxRecovered {
-                    media_ssrc,
+                    source,
+                    rtx_ssrc,
                     rtx_seq,
                     recovered_seq,
+                    repaired_gap,
                 } => Self::RtxRecovered {
-                    media_ssrc,
+                    source: source.into(),
+                    rtx_ssrc,
                     rtx_seq,
                     recovered_seq,
+                    repaired_gap,
+                },
+                Qos::RtxSkipped {
+                    source,
+                    rtx_ssrc,
+                    rtx_seq,
+                    reason,
+                } => Self::RtxSkipped {
+                    source: source.into(),
+                    rtx_ssrc,
+                    rtx_seq,
+                    reason: match reason {
+                        TapRtxSkip::Malformed => "malformed",
+                        TapRtxSkip::PaddingProbe => "padding_probe",
+                    },
+                },
+                Qos::LiveQueue(decision) => Self::LiveQueue(decision),
+                Qos::FrameDelivery {
+                    frame_seq,
+                    submission,
+                    step,
+                } => Self::FrameDelivery {
+                    frame_seq,
+                    submission,
+                    step: match step {
+                        TapDeliveryStep::Offered => "offered",
+                        TapDeliveryStep::OfferRejected => "offer_rejected",
+                        TapDeliveryStep::SubmitFailed => "submit_failed",
+                        TapDeliveryStep::Submitted => "submitted",
+                        TapDeliveryStep::Flushed => "flushed",
+                        TapDeliveryStep::FlushFailed => "flush_failed",
+                        TapDeliveryStep::FlushTimedOut => "flush_timed_out",
+                        TapDeliveryStep::FlushCancelled => "flush_cancelled",
+                    },
                 },
                 Qos::FrameLineage {
                     frame_seq,

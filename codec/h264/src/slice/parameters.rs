@@ -4,6 +4,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use bytes::Bytes;
+use codec_h26x::{ParameterEffect, ParameterKey, ParameterKind};
 use wire_codec::{
     BitEncode, BitRead, BitWrite, InspectReport, MsbBitWriter, WireDecode, WireInspectWith,
     ebsp::invalid_escape, inspect::OwnedRbspBitReader,
@@ -26,17 +27,41 @@ use crate::{
 #[derive(Clone, Debug, Default)]
 pub struct AvcParameterSets {
     pub(super) sequences: Arc<BTreeMap<u8, (Bytes, Arc<Sps>)>>,
-    pub(super) pictures: Arc<BTreeMap<u8, (Bytes, Arc<Pps>)>>,
+    pub(super) pictures: Arc<BTreeMap<u8, Arc<PictureDeclaration>>>,
+}
+
+/// A PPS belongs to its declaration, not to the lifetime of a particular SPS.
+/// Keep the chroma context used to parse its scaling lists. A real PPS repeat
+/// under another chroma format is a new parse, even for identical EBSP bytes.
+#[derive(Debug)]
+pub(super) struct PictureDeclaration {
+    body: Bytes,
+    parsed: Pps,
+    chroma: ChromaFormatIdc,
+}
+
+impl PictureDeclaration {
+    fn usable_with(&self, sps: &Sps) -> bool {
+        self.chroma == sps.effective_chroma_format()
+            && valid_pps(&self.parsed, sps)
+            && sps.allows_pps_tools(&self.parsed)
+    }
 }
 
 /// Read the SPS ID used to decode this PPS, excluding the NAL header.
 pub fn pps_sps_id(body: &[u8]) -> H264CodecResult<u8> {
+    pps_reference(body, &mut None)
+}
+
+fn pps_reference(body: &[u8], picture: &mut Option<u8>) -> H264CodecResult<u8> {
     let mut c = OwnedRbspBitReader::new(body);
-    if c.read_ue()? > 255 {
+    let pps_id = c.read_ue()?;
+    if pps_id > 255 {
         return Err(H264CodecError::ParameterField {
             field: "pic_parameter_set_id",
         });
     }
+    *picture = Some(pps_id as u8);
     let id = c.read_ue()?;
     if id > 31 {
         return Err(H264CodecError::ParameterField {
@@ -105,11 +130,42 @@ fn parameter_reader(body: &[u8]) -> H264CodecResult<OwnedRbspBitReader<&[u8]>> {
 }
 
 impl Sps {
+    // Annex A.2 constrains activated parameter sets. Check only the tools
+    // signalled by this PPS when selecting the current SPS/PPS pair.
+    // This does not validate the sequence or activate a picture on receipt.
+    fn allows_pps_tools(&self, p: &Pps) -> bool {
+        const BASELINE: u8 = 66;
+        const EXTENDED: u8 = 88;
+        const CAVLC_444_INTRA: u8 = 44;
+
+        if p.more_data.is_some() && self.profile_idc_related.is_none() {
+            return false;
+        }
+        if (p.num_slice_groups_minus1 != 0 || p.redundant_pic_cnt_present_flag)
+            && (self.constraint_set1_flag || !matches!(self.profile_idc, BASELINE | EXTENDED))
+        {
+            return false;
+        }
+        let baseline = self.profile_idc == BASELINE || self.constraint_set0_flag;
+        if baseline && (p.weighted_pred_flag || p.weighted_bipred_idc != 0) {
+            return false;
+        }
+        let cavlc_only = baseline
+            || self.constraint_set2_flag
+            || matches!(self.profile_idc, EXTENDED | CAVLC_444_INTRA);
+        !cavlc_only || !p.entropy_coding_mode_flag
+    }
+
     /// Read a complete sequence parameter set body without the NAL header.
     /// Apply the same checks used before committing an in-band update.
     pub fn from_complete_ebsp(body: &[u8]) -> H264CodecResult<Self> {
+        Self::read_complete(body, &mut None)
+    }
+
+    fn read_complete(body: &[u8], id: &mut Option<u8>) -> H264CodecResult<Self> {
         let mut c = parameter_reader(body)?;
         let sps = Self::decode_bits_cursor(&mut c)?;
+        *id = Some(sps.seq_parameter_set_id);
         check_trailing_bits(&mut c)?;
         if !valid_sps(&sps) {
             return Err(H264CodecError::ParameterField { field: "sps" });
@@ -135,9 +191,9 @@ impl AvcParameterSets {
             bytes.extend_from_slice(&[0, 0, 0, 1, 0x67]);
             bytes.extend_from_slice(body);
         }
-        for (body, _) in self.pictures.values() {
+        for picture in self.usable_pictures() {
             bytes.extend_from_slice(&[0, 0, 0, 1, 0x68]);
-            bytes.extend_from_slice(body);
+            bytes.extend_from_slice(&picture.body);
         }
         bytes
     }
@@ -155,49 +211,124 @@ impl AvcParameterSets {
     /// Merge an incremental configuration, such as an SPS/PPS pair synthesized
     /// from in-band RTP units. Use `from_avcc` for a complete sequence header.
     pub fn update_from_avcc(&mut self, avcc: &AvcDecoderConfigurationRecord) {
-        for entry in &avcc.sequence_parameter_sets {
+        self.update_from_avcc_with(avcc, |_, _| {});
+    }
+
+    /// The ordinal counts the original SPS list followed by the PPS list.
+    /// Changes to dependent slots share the ordinal of the replacing SPS.
+    pub fn update_from_avcc_with(
+        &mut self,
+        avcc: &AvcDecoderConfigurationRecord,
+        mut emit: impl FnMut(usize, ParameterEffect),
+    ) {
+        for (ordinal, entry) in avcc.sequence_parameter_sets.iter().enumerate() {
             let s = &entry.parameter_set;
-            if valid_sps(s)
+            let effect = if valid_sps(s)
                 && let Some(body) = encoded(s)
             {
-                self.store_sps(s.clone(), &body);
-            }
+                self.store_sps(s.clone(), &body, |effect| emit(ordinal, effect))
+            } else {
+                ParameterEffect::Rejected {
+                    kind: ParameterKind::Sps,
+                    id: Some(s.seq_parameter_set_id),
+                }
+            };
+            emit(ordinal, effect);
         }
-        for entry in &avcc.picture_parameter_sets {
+        for (index, entry) in avcc.picture_parameter_sets.iter().enumerate() {
             let p = &entry.parameter_set;
-            if let Some((_, s)) = self.sequences.get(&p.seq_parameter_set_id)
+            let effect = if let Some((_, s)) = self.sequences.get(&p.seq_parameter_set_id)
                 && valid_pps(p, s)
                 && let Some(body) = encoded(p)
-                && self
-                    .pictures
-                    .get(&p.pic_parameter_set_id)
-                    .is_none_or(|(old, _)| *old != body)
             {
-                Arc::make_mut(&mut self.pictures)
-                    .insert(p.pic_parameter_set_id, (body, Arc::new(p.clone())));
-            }
+                self.store_pps(
+                    p.pic_parameter_set_id,
+                    s.effective_chroma_format(),
+                    body,
+                    |body| (body, p.clone()),
+                )
+            } else {
+                ParameterEffect::Rejected {
+                    kind: ParameterKind::Pps,
+                    id: Some(p.pic_parameter_set_id),
+                }
+            };
+            emit(avcc.sequence_parameter_sets.len() + index, effect);
         }
     }
 
-    fn store_sps(&mut self, sps: Sps, body: &[u8]) -> bool {
+    fn store_sps(
+        &mut self,
+        sps: Sps,
+        body: &[u8],
+        mut emit: impl FnMut(ParameterEffect),
+    ) -> ParameterEffect {
         let id = sps.seq_parameter_set_id;
+        let key = ParameterKey::new(ParameterKind::Sps, id);
         if let Some((bytes, previous)) = self.sequences.get(&id) {
             if bytes.as_ref() == body {
-                return false;
+                return ParameterEffect::Unchanged(key);
             }
-            let chroma_changed = previous.get_chroma_format_idc() != sps.get_chroma_format_idc();
-            if chroma_changed
-                || previous.pic_width_in_mbs_minus1 != sps.pic_width_in_mbs_minus1
-                || previous.pic_height_in_map_units_minus1 != sps.pic_height_in_map_units_minus1
-            {
-                Arc::make_mut(&mut self.pictures).retain(|_, (_, p)| {
-                    p.seq_parameter_set_id != id || (!chroma_changed && p.groups_fit(&sps))
-                });
+            // §7.4.1.2.1: replacing an SPS can change PPS usability but
+            // cannot replace its declaration. Derive both the notifications
+            // and the effective view from the same dependency check.
+            for (&pps_id, p) in self.pictures.iter() {
+                if p.parsed.seq_parameter_set_id != id {
+                    continue;
+                }
+                let pps = ParameterKey::new(ParameterKind::Pps, pps_id);
+                match (p.usable_with(previous), p.usable_with(&sps)) {
+                    (true, false) => emit(ParameterEffect::Suspended(pps)),
+                    (false, true) => emit(ParameterEffect::Resumed(pps)),
+                    _ => {}
+                }
             }
         }
         Arc::make_mut(&mut self.sequences)
             .insert(id, (Bytes::copy_from_slice(body), Arc::new(sps)));
-        true
+        ParameterEffect::Installed(key)
+    }
+
+    // A record owns its encoded bytes, whereas a NAL may borrow a whole sample.
+    // Materialize the stored pair only if a replacement is needed.
+    fn store_pps<B: AsRef<[u8]>>(
+        &mut self,
+        id: u8,
+        chroma: ChromaFormatIdc,
+        body: B,
+        stored: impl FnOnce(B) -> (Bytes, Pps),
+    ) -> ParameterEffect {
+        let key = ParameterKey::new(ParameterKind::Pps, id);
+        if self
+            .pictures
+            .get(&id)
+            .is_some_and(|old| old.chroma == chroma && old.body.as_ref() == body.as_ref())
+        {
+            return ParameterEffect::Unchanged(key);
+        }
+        let (body, parsed) = stored(body);
+        Arc::make_mut(&mut self.pictures).insert(
+            id,
+            Arc::new(PictureDeclaration {
+                body,
+                parsed,
+                chroma,
+            }),
+        );
+        ParameterEffect::Installed(key)
+    }
+
+    fn usable(&self, picture: &PictureDeclaration) -> bool {
+        self.sequences
+            .get(&picture.parsed.seq_parameter_set_id)
+            .is_some_and(|(_, sps)| picture.usable_with(sps))
+    }
+
+    fn usable_pictures(&self) -> impl Iterator<Item = &PictureDeclaration> {
+        self.pictures
+            .values()
+            .map(Arc::as_ref)
+            .filter(|p| self.usable(p))
     }
 
     /// Inspect a PPS EBSP using the chroma format of its referenced SPS.
@@ -209,32 +340,42 @@ impl AvcParameterSets {
     /// EBSP payloads active at a particular slice. Reusing an ID later must
     /// not change the SPS or PPS used to decode this picture.
     pub fn decoder_ebsp(&self, pps_id: u8) -> Option<(&[u8], &[u8])> {
-        let (pps, picture) = self.pictures.get(&pps_id)?;
-        let (sps, _) = self.sequences.get(&picture.seq_parameter_set_id)?;
-        Some((sps, pps))
+        let picture = self.pictures.get(&pps_id)?;
+        let (body, sps) = self.sequences.get(&picture.parsed.seq_parameter_set_id)?;
+        picture.usable_with(sps).then_some((body, &picture.body))
     }
 
-    #[cfg(feature = "decode")]
-    pub(crate) fn picture(&self, id: u8) -> Option<&Pps> {
-        self.pictures.get(&id).map(|(_, pps)| pps.as_ref())
+    /// Keep a known but incompatible declaration distinct from missing input.
+    pub(crate) fn picture_parameters(&self, id: u8) -> H264CodecResult<(&Pps, &Sps)> {
+        let picture = self
+            .pictures
+            .get(&id)
+            .ok_or(H264CodecError::MissingPps { id })?;
+        let sps_id = picture.parsed.seq_parameter_set_id;
+        let (_, sps) = self
+            .sequences
+            .get(&sps_id)
+            .ok_or(H264CodecError::MissingSps { id: sps_id })?;
+        if !picture.usable_with(sps) {
+            return Err(H264CodecError::IncompatiblePps { id, sps_id });
+        }
+        Ok((&picture.parsed, sps))
     }
 
     /// Look up the SPS referenced by a PPS EBSP, excluding its NAL header.
     pub(crate) fn pps_chroma(&self, body: &[u8]) -> Option<ChromaFormatIdc> {
         let (_, s) = self.sequences.get(&pps_sps_id(body).ok()?)?;
-        Some(
-            s.get_chroma_format_idc()
-                .unwrap_or(ChromaFormatIdc::Chroma420),
-        )
+        Some(s.effective_chroma_format())
     }
 
     /// Observe one complete NAL including its one-byte header. No Annex B
     /// start code or AVCC length prefix is expected.
     pub fn observe_bytes(&mut self, raw: Bytes) -> bool {
-        if !matches!(
-            raw.first().map(|&b| NALUType::from_header_byte(b)),
-            Some(NALUType::SPS | NALUType::PPS)
-        ) {
+        if raw
+            .first()
+            .and_then(|&b| NALUType::from_header_byte(b).parameter_kind())
+            .is_none()
+        {
             return false;
         }
         NalUnit::decode_exact(raw).is_ok_and(|n| self.observe(&n))
@@ -247,7 +388,7 @@ impl AvcParameterSets {
         &self,
         base: Option<&AvcDecoderConfigurationRecord>,
     ) -> H264CodecResult<Option<AvcDecoderConfigurationRecord>> {
-        let mut pictures: Vec<_> = self.pictures.values().map(|(_, p)| p.as_ref()).collect();
+        let mut pictures: Vec<_> = self.usable_pictures().map(|p| &p.parsed).collect();
         let mut sequences: Vec<_> = self.sequences().collect();
         if let Some(base) = base {
             pictures.sort_by_key(|p| {
@@ -311,12 +452,42 @@ impl AvcParameterSets {
         self.try_observe(n).unwrap_or(false)
     }
 
+    /// An external table can replace a PPS before the referenced SPS arrives.
+    /// Until the new bytes can be interpreted, no slice may use its predecessor.
+    pub fn remove_picture(&mut self, pps_id: u8) {
+        Arc::make_mut(&mut self.pictures).remove(&pps_id);
+    }
+
     /// Check a complete SPS or PPS before replacing its ID. Unrelated units
     /// and exact repeats leave the snapshot unchanged.
     pub fn try_observe(&mut self, n: &NalUnit) -> H264CodecResult<bool> {
-        if !matches!(n.header.nal_unit_type, NALUType::SPS | NALUType::PPS) {
+        self.try_observe_with(n, |_| {})
+    }
+
+    /// Report the table's decisions, including PPS suspension and resumption.
+    /// An error never transfers ownership of a slot.
+    pub fn try_observe_with(
+        &mut self,
+        n: &NalUnit,
+        mut emit: impl FnMut(ParameterEffect),
+    ) -> H264CodecResult<bool> {
+        let Some(kind) = n.header.nal_unit_type.parameter_kind() else {
             return Ok(false);
-        }
+        };
+        let mut id = None;
+        let effect = self.apply(n, &mut id, &mut emit).inspect_err(|_| {
+            emit(ParameterEffect::Rejected { kind, id });
+        })?;
+        emit(effect);
+        Ok(effect.changed())
+    }
+
+    fn apply(
+        &mut self,
+        n: &NalUnit,
+        id: &mut Option<u8>,
+        emit: impl FnMut(ParameterEffect),
+    ) -> H264CodecResult<ParameterEffect> {
         if n.header.nal_ref_idc == 0 {
             return Err(H264CodecError::ParameterField {
                 field: "nal_ref_idc",
@@ -328,33 +499,25 @@ impl AvcParameterSets {
             });
         }
         if n.header.nal_unit_type == NALUType::SPS {
-            let s = Sps::from_complete_ebsp(&n.body)?;
-            return Ok(self.store_sps(s, &n.body));
+            let s = Sps::read_complete(&n.body, id)?;
+            return Ok(self.store_sps(s, &n.body, emit));
         }
         let mut c = parameter_reader(&n.body)?;
-        let sps_id = pps_sps_id(&n.body)?;
+        let sps_id = pps_reference(&n.body, id)?;
         let (_, sps) = self
             .sequences
             .get(&sps_id)
             .ok_or(H264CodecError::MissingSps { id: sps_id })?;
-        let chroma = sps
-            .get_chroma_format_idc()
-            .unwrap_or(ChromaFormatIdc::Chroma420);
+        let chroma = sps.effective_chroma_format();
         let p = Pps::decode_bits_with_cursor(chroma, &mut c)?;
         check_trailing_bits(&mut c)?;
         if !valid_pps(&p, sps) {
             return Err(H264CodecError::ParameterField { field: "pps" });
         }
-        let id = p.pic_parameter_set_id;
-        if self
-            .pictures
-            .get(&id)
-            .is_some_and(|(body, _)| body == &n.body)
-        {
-            return Ok(false);
-        }
-        Arc::make_mut(&mut self.pictures)
-            .insert(id, (Bytes::copy_from_slice(&n.body), Arc::new(p)));
-        Ok(true)
+        Ok(
+            self.store_pps(p.pic_parameter_set_id, chroma, &n.body, |body| {
+                (Bytes::copy_from_slice(body), p)
+            }),
+        )
     }
 }

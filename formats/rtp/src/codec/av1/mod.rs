@@ -655,6 +655,9 @@ impl RtpAv1Sequencer {
             .ctx(RtpError::Av1SequenceFailed, |error| {
                 frame!("rtp.av1_payload", sequence, bytes).with_reason(error.diagnostic())
             })?;
+        if let Some(current) = &mut self.current_tu {
+            current.first_header.origins.append(&pkt.header.origins);
+        }
         let tu = self
             .current_tu
             .get_or_insert_with(|| InProgressAv1TemporalUnit {
@@ -716,6 +719,10 @@ impl RtpAv1Sequencer {
 }
 
 impl RtpBufferedSequencer for RtpAv1Sequencer {
+    fn account_non_media(&mut self, ssrc: u32, sequence: u16) {
+        self.budget.account_non_media(ssrc, sequence);
+    }
+
     fn enqueue(&mut self, packet: RtpTrivialPacket) -> Result<(), RtpError> {
         let queued = self.seq.enqueue(packet);
         let drained = drain_ordered(self.seq.try_dump(), |pkt| {

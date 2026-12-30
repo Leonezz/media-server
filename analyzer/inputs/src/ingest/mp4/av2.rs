@@ -549,10 +549,7 @@ impl Track {
                 record.config = Some(active);
                 let mp4 = &mut draft.container_configs.mp4;
                 mp4.av2_declarations.insert(active, declaration);
-                mp4.configs.insert(
-                    active,
-                    super::Configuration::Transport(std::sync::Arc::new(frame)),
-                );
+                mp4.configs.insert(active, std::sync::Arc::new(frame));
             }
         } else if !file_only {
             if let Av2SampleProjection::PropertyConflict(error) = activation {

@@ -2,7 +2,7 @@
 use codec_h26x::{ColourDescription, VideoSignal, VvcSourceScanType, vui::AspectRatioIdc};
 use wire_codec::{
     BitCursor, RbspByteCursor, WireCodecError, WireSchema,
-    cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
+    cicp::{CicpColorPrimaries, CicpMatrixCoefficientsV4, CicpTransferCharacteristics},
 };
 
 use crate::{VvcChromaFormat, VvcCodecError, VvcCodecResult, params::bounded_ue, profile::zero};
@@ -46,7 +46,7 @@ impl VvcColourVolumeStatus {
         if matches!(
             primaries,
             CicpColorPrimaries::Unspecified | CicpColorPrimaries::FutureReserved(_)
-        ) || matrix == CicpMatrixCoefficients::Unspecified
+        ) || matrix == CicpMatrixCoefficientsV4::Unspecified
             || matches!(
                 transfer,
                 Transfer::Unspecified
@@ -56,7 +56,7 @@ impl VvcColourVolumeStatus {
             )
         {
             Self::Ignored
-        } else if matches!(matrix, CicpMatrixCoefficients::FutureReserved(_)) {
+        } else if matches!(matrix, CicpMatrixCoefficientsV4::FutureReserved(_)) {
             Self::Unknown
         } else {
             Self::Applicable
@@ -132,11 +132,14 @@ pub struct VvcVuiParameters {
     /// Cropped output is suitable for an overscanning display.
     pub vui_overscan_appropriate_flag: Option<bool>,
     /// Source colour primaries as specified by H.273.
+    #[wire(values = wire_codec::cicp::CicpColorPrimariesV4)]
     pub vui_colour_primaries: Option<CicpColorPrimaries>,
     /// Source transfer characteristics as specified by H.273.
+    #[wire(values = wire_codec::cicp::CicpTransferCharacteristicsV4)]
     pub vui_transfer_characteristics: Option<CicpTransferCharacteristics>,
     /// Matrix coefficients as specified by H.273.
-    pub vui_matrix_coeffs: Option<CicpMatrixCoefficients>,
+    #[wire(values = wire_codec::cicp::CicpMatrixCoefficientsV4)]
+    pub vui_matrix_coeffs: Option<CicpMatrixCoefficientsV4>,
     /// Full range when true, limited range when false.
     pub vui_full_range_flag: Option<bool>,
     /// Chroma location shared by both fields of progressive frames.
@@ -265,15 +268,15 @@ impl VvcVuiParameters {
                         .ok_or_else(|| VvcCodecError::invalid(f.vui_transfer_characteristics, v))
                 })?;
                 let matrix = b.try_map_bits(f.vui_matrix_coeffs, 8, |v| {
-                    let code = CicpMatrixCoefficients::from_u8_opt(v as u8)
+                    let code = CicpMatrixCoefficientsV4::from_u8_opt(v as u8)
                         .ok_or_else(|| VvcCodecError::invalid(f.vui_matrix_coeffs, v))?;
                     // H.274 §7.3. H.266 has equal luma and chroma bit depths.
                     if chroma != VvcChromaFormat::Yuv444
                         && matches!(
                             code,
-                            CicpMatrixCoefficients::Identity
-                                | CicpMatrixCoefficients::YCgCoRe
-                                | CicpMatrixCoefficients::YCgCoRo
+                            CicpMatrixCoefficientsV4::Identity
+                                | CicpMatrixCoefficientsV4::YCgCoRe
+                                | CicpMatrixCoefficientsV4::YCgCoRo
                         )
                     {
                         return Err(VvcCodecError::invalid(f.vui_matrix_coeffs, v));

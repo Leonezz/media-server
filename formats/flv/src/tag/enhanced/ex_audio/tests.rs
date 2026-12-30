@@ -1,7 +1,7 @@
 use bytes::{Bytes, BytesMut};
 use wire_codec::{
-    BitHit, BitPos, ByteReader, ByteWriter, FieldRole, NodeStatus, SyntaxTree, SyntaxValue,
-    WireCodecError, WireDecode, WireEncode, WireInspect,
+    BitHit, BitPos, ByteReader, ByteWriter, NodeStatus, SyntaxValue, WireCodecError, WireDecode,
+    WireEncode, WireInspect,
 };
 use yams_diagnostics::Diagnostic;
 
@@ -12,33 +12,12 @@ use super::{
 use crate::{
     errors::FLVError,
     tag::{
-        FLVTag, audio_tag_header::AudioTagHeader, enhanced::AvMultiTrackType,
+        FLVTag,
+        audio_tag_header::AudioTagHeader,
+        enhanced::{AvMultiTrackType, coverage},
         flv_tag_body::FLVTagBody,
     },
 };
-
-fn coverage(tree: &SyntaxTree, len: usize) {
-    assert_eq!(tree.root().unwrap().span.byte_range(), 0..len);
-    assert!(tree.diagnostics.is_empty());
-    for node in &tree.nodes {
-        assert_eq!(node.status, NodeStatus::Ok);
-        let mut pos = node.span.start;
-        let mut visited = false;
-        for child in tree.nodes.iter().filter(|n| n.parent == Some(node.id)) {
-            if child.role() == FieldRole::Computed {
-                assert_eq!(child.span.effective_bits, 0);
-                continue;
-            }
-            assert_eq!(pos, child.span.start, "{}", child.name());
-            assert!(child.span.end <= node.span.end);
-            pos = child.span.end;
-            visited = true;
-        }
-        if visited {
-            assert_eq!(pos, node.span.end, "{}", node.name());
-        }
-    }
-}
 
 #[test]
 fn enhanced_coded_frames_keep_packet_type_and_fourcc_at_the_original_tag_offsets() {

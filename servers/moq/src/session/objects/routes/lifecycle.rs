@@ -5,10 +5,12 @@ use super::*;
 impl Source {
     fn deadline(&self) -> Option<Deadline> {
         let transition = match &self.phase {
-            SourcePhase::Confirming(_, deadline) | SourcePhase::Subscribing(deadline) => {
+            SourcePhase::Confirming(_, deadline) | SourcePhase::Subscribing(deadline, _) => {
                 Some(*deadline)
             }
-            SourcePhase::Established(state) => state.resuming,
+            SourcePhase::Established(state) => {
+                state.updating.as_ref().map(|update| update.deadline)
+            }
         };
         self.grant.expires_at.into_iter().chain(transition).min()
     }
@@ -117,7 +119,9 @@ impl Router {
     }
 
     pub(in crate::session::objects) fn leave(&mut self, peer: PeerId) {
-        self.peers.remove(&peer);
+        let Some(reason) = self.peers.remove(&peer).map(|peer| peer.on_disconnect) else {
+            return;
+        };
         self.pending.retain(|k, p| {
             if k.peer != peer {
                 return true;
@@ -144,7 +148,7 @@ impl Router {
             .copied()
             .collect();
         for key in keys {
-            self.retire(key, Done::GoingAway);
+            self.retire(key, reason);
         }
     }
 
@@ -191,7 +195,9 @@ impl Router {
         if self.sources.contains_key(&key) {
             self.remove_source(key, code, Code::Unavailable);
         }
-        self.take_reader(key);
+        if let Some(reader) = self.take_reader(key) {
+            self.release_unused_sources(&reader.track);
+        }
         self.cancel_history(key);
     }
 
@@ -206,7 +212,6 @@ impl Router {
         for fill in pending {
             self.cancel_history(fill);
         }
-        self.release_unused_sources(&reader.track);
         Some(reader)
     }
 
@@ -234,7 +239,7 @@ impl Router {
             })
             .collect();
         for source in sources {
-            self.stop_source(source, Reset::Cancelled, Done::GoingAway);
+            self.stop_source(source, Reset::Cancelled, Done::InternalError);
         }
     }
 
@@ -242,6 +247,11 @@ impl Router {
         let Some(reader) = self.take_reader(key) else {
             return;
         };
+        self.release_unused_sources(&reader.track);
+        self.finish_reader(key, reader, code);
+    }
+
+    fn finish_reader(&self, key: Key, reader: Reader, code: Done) {
         match reader.phase {
             ReaderPhase::Waiting { .. } => {
                 let error = match code {
@@ -317,18 +327,38 @@ impl Router {
         }
     }
 
+    /// The upstream engine has already terminated this request. In particular,
+    /// PUBLISH_DONE still owns its FIN and must not receive a second RESET.
+    pub(in crate::session::objects) fn malformed_source(&mut self, key: Key) {
+        if let Some(source) = self.sources.remove(&key) {
+            self.invalidate_track(&source.track, Some(key.peer));
+        }
+    }
+
     pub(in crate::session::objects) fn malformed(&mut self, track: &FullTrackName) {
+        self.invalidate_track(track, None);
+    }
+
+    /// §12.1. A publisher's explicit report identifies the affected peer.
+    /// A conflict detected only in the merged timeline implicates all inputs.
+    /// In both cases the cache and readers share the invalidated generation.
+    pub(in crate::session::objects) fn invalidate_track(
+        &mut self,
+        track: &FullTrackName,
+        publisher: Option<PeerId>,
+    ) {
+        let affected = |peer| publisher.is_none_or(|bad| peer == bad);
         self.malformed_history(track);
         self.opening.retain(|_, open| !match &open.purpose {
             Purpose::Offer { reader, .. } => reader.track == *track,
             Purpose::Withdrawn { track: name, .. } => name == track,
-            Purpose::Subscribe { track: name, .. } => name == track,
+            Purpose::Subscribe { track: name, .. } => name == track && affected(open.peer),
             _ => false,
         });
         let sources: Vec<_> = self
             .sources
             .iter()
-            .filter_map(|(&k, s)| (s.track == *track).then_some(k))
+            .filter_map(|(&k, s)| (s.track == *track && affected(k.peer)).then_some(k))
             .collect();
         for source in sources {
             self.sources.remove(&source);
@@ -337,15 +367,24 @@ impl Router {
                 Action::Cancel(source.id, Reset::MalformedTrack),
             );
         }
-        self.tracks.remove(track);
+        if self.sources.values().any(|source| source.track == *track) {
+            self.tracks.insert(track.clone(), Track::default());
+        } else {
+            self.tracks.remove(track);
+        }
         let readers: Vec<_> = self
             .readers
             .iter()
             .filter_map(|(&k, r)| (r.track == *track).then_some(k))
             .collect();
-        for reader in readers {
-            self.remove_reader(reader, Done::MalformedTrack);
+        for key in readers {
+            if let Some(reader) = self.take_reader(key) {
+                self.finish_reader(key, reader, Done::MalformedTrack);
+            }
         }
+        // Releasing the last source must not end another reader before
+        // it gets its MALFORMED_TRACK indication.
+        self.release_unused_sources(track);
         self.refresh_discovery();
     }
 }

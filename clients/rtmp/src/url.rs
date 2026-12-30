@@ -154,6 +154,29 @@ mod tests {
     }
 
     #[test]
+    fn ipv6_dial_address_is_unbracketed_but_tc_url_preserves_authority() {
+        for (url, dial, port, tc_url) in [
+            (
+                "rtmp://[::1]:1935/live/cam?x=1",
+                "::1",
+                1935,
+                "rtmp://[::1]:1935/live",
+            ),
+            (
+                "rtmps://[2001:db8::1]/live/cam",
+                "2001:db8::1",
+                443,
+                "rtmps://[2001:db8::1]/live",
+            ),
+        ] {
+            let target = RtmpTargetUrl::parse(url).unwrap();
+            assert_eq!(target.host, dial);
+            assert_eq!(target.port, port);
+            assert_eq!(target.tc_url, tc_url);
+        }
+    }
+
+    #[test]
     fn parses_targets_without_copying_query_into_tc_url_or_diagnostics() {
         let t1 = RtmpTargetUrl::parse("rtmp://127.0.0.1:19350/live/camera_01?token=abc").unwrap();
         assert!(!t1.is_tls);

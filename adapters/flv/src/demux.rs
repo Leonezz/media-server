@@ -1,7 +1,7 @@
 mod audio;
 mod video;
 
-use codec_common::video::VideoCodecCommon;
+use codec_common::video::{VideoCodecCommon, reader::VpTrack};
 use std::collections::{HashMap, HashSet};
 
 use bytes::Bytes;
@@ -47,7 +47,25 @@ impl VideoTracks {
     }
 }
 
-/// Per-stream decoder state. Video tracks retain independent NAL lengths. Audio
+#[derive(Debug, Clone, Copy)]
+enum VideoDecoder {
+    Configured {
+        codec: VideoCodecCommon,
+        nalu_length: Option<u8>,
+    },
+    Vp(VpTrack),
+}
+
+impl VideoDecoder {
+    fn codec(&self) -> VideoCodecCommon {
+        match self {
+            Self::Configured { codec, .. } => *codec,
+            Self::Vp(track) => track.codec_id(),
+        }
+    }
+}
+
+/// Per-stream decoder state. Video tracks retain independent NAL lengths and VP declarations. Audio
 /// frames have no track identifier, so a stream may carry only one audio track.
 #[derive(Debug, Clone)]
 pub struct FlvDemuxState {
@@ -56,7 +74,7 @@ pub struct FlvDemuxState {
     // state, even on a connection that previously carried another publisher.
     flv_origin_ms: Option<i32>,
     rtmp_dts_ms: Option<u64>,
-    video_configs: HashMap<u8, (VideoCodecCommon, Option<u8>)>,
+    video_configs: HashMap<u8, VideoDecoder>,
     // A damaged sequence header cannot silently rebind the previous width.
     awaiting_config: HashSet<u8>,
     video_tracks: VideoTracks,
@@ -211,10 +229,13 @@ impl FlvDemuxState {
     }
 
     pub fn video_nalu_length_for(&self, track_id: u8) -> u8 {
-        self.video_configs
-            .get(&track_id)
-            .and_then(|(_, width)| *width)
-            .unwrap_or(self.default_nalu_size_length)
+        match self.video_configs.get(&track_id) {
+            Some(VideoDecoder::Configured {
+                nalu_length: Some(width),
+                ..
+            }) => *width,
+            _ => self.default_nalu_size_length,
+        }
     }
 }
 
@@ -236,7 +257,7 @@ fn is_bootstrap(body: &FLVTagBody) -> bool {
                 matches!(
                     header.packet_type,
                     VideoPacketType::SequenceStart | VideoPacketType::Metadata
-                ) && header.packet_mod_ex.timestamp_nano.unwrap_or_default() == 0
+                ) && header.timestamp_nano().unwrap_or_default() == 0
             }
         },
     }

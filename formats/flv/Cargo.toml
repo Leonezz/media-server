@@ -22,5 +22,6 @@ tokio-util = { workspace = true, features = ["codec"], optional = true }
 
 amf-formats = { workspace = true }
 bytes = { workspace = true }
+smallvec = { workspace = true }
 codec-common = { workspace = true }
 wire-codec = { workspace = true }

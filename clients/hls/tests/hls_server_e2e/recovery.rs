@@ -1,5 +1,134 @@
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn cold_live_reload_uses_request_start_and_only_low_latency_consumes_parts() {
+    use std::sync::{Arc, Mutex};
+
+    use client_utils::{errors::ClientUtilsResult, tap::NoopTap};
+    use httpfmp4_client::segmented::{
+        ResourceBody, ResourceRequest, ResourceResponse, SegmentSource,
+    };
+    use tokio::time::Instant;
+
+    struct Body(Option<Bytes>);
+    impl ResourceBody for Body {
+        async fn next_chunk(&mut self) -> ClientUtilsResult<Option<Bytes>> {
+            Ok(self.0.take())
+        }
+    }
+    struct ColdSource {
+        init: Bytes,
+        segment: Bytes,
+        requests: Arc<Mutex<Vec<Instant>>>,
+    }
+    impl SegmentSource<NoopTap> for ColdSource {
+        type Body = Body;
+        async fn fetch(
+            &self,
+            req: ResourceRequest<'_>,
+            _: Arc<Mutex<NoopTap>>,
+        ) -> ClientUtilsResult<ResourceResponse<Body>> {
+            let bytes = match req.url.path() {
+                "/index.m3u8" => {
+                    let index = {
+                        let mut requests = self.requests.lock().unwrap();
+                        requests.push(Instant::now());
+                        requests.len()
+                    };
+                    tokio::time::advance(Duration::from_millis(500)).await;
+                    let media = match index {
+                        1 => "",
+                        2 | 3 => "#EXT-X-PART:DURATION=0.2,URI=\"part.m4s\",INDEPENDENT=YES\n",
+                        4 => "#EXTINF:0.2,\nfull.m4s\n",
+                        5 => "#EXTINF:0.2,\nfull.m4s\n#EXT-X-ENDLIST\n",
+                        _ => panic!("unexpected reload after ENDLIST"),
+                    };
+                    Bytes::from(format!(
+                        "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:10\n#EXT-X-PART-INF:PART-TARGET=0.2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI=\"init.mp4\"\n{media}"
+                    ))
+                }
+                "/init.mp4" => self.init.clone(),
+                "/part.m4s" | "/full.m4s" => {
+                    tokio::time::advance(Duration::from_secs(2)).await;
+                    self.segment.clone()
+                }
+                other => panic!("unexpected path {other}"),
+            };
+            Ok(ResourceResponse::Complete {
+                final_url: req.url.clone(),
+                body: Body(Some(bytes)),
+            })
+        }
+    }
+
+    for low_latency in [false, true] {
+        let (init, mut segments) = build_video_only_fmp4_segments(&[(6, 640, 30)]);
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let source = ColdSource {
+            init,
+            segment: segments.pop().unwrap(),
+            requests: requests.clone(),
+        };
+        let (mut sink, mut rx) = frame_channel(32);
+        let url = Url::parse("https://example.org/index.m3u8").unwrap();
+        let client = HlsClient::<NativeHttp1Backend>::new(HlsClientConfig {
+            low_latency,
+            session: SessionOptions::ordered(),
+            ..Default::default()
+        });
+        let (tx, mut progress) = tokio::sync::oneshot::channel();
+        let report = client
+            .with_progress(tx)
+            .pull_with_source(&url, source, &mut sink, None)
+            .await
+            .unwrap();
+        drop(sink);
+        let mut delivered = Vec::new();
+        while let Some(frame) = rx.next().await {
+            if matches!(frame.frame, MediaFrame::Video { .. }) {
+                delivered.push(frame.frame.get_decode_timestamp_ns());
+            }
+        }
+        assert_eq!(delivered.len(), 6);
+        assert!(delivered.windows(2).all(|pair| pair[0] < pair[1]));
+        let progress = progress.try_recv().unwrap();
+        assert_eq!(progress.playlists_fetched, report.playlists_fetched);
+        assert_eq!(progress.segments_fetched, report.segments_fetched);
+        assert_eq!(progress.parts_fetched, report.parts_fetched);
+        assert_eq!(progress.bytes_received, report.bytes_received);
+        assert_eq!(progress.frames_emitted, report.frames_emitted);
+        // Both URLs return the same six samples. LL-HLS demuxes the part
+        // and then the full segment before the overlap filter runs.
+        assert_eq!(
+            progress.media_samples_received,
+            if low_latency { 12 } else { 6 }
+        );
+        assert_eq!(progress.first_playlist, Some(Duration::from_millis(500)));
+        let request = progress.first_media_request.unwrap();
+        assert!(request > progress.first_playlist.unwrap());
+        assert_eq!(
+            progress.first_media_complete.unwrap() - request,
+            Duration::from_secs(2)
+        );
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 5);
+        if low_latency {
+            assert_eq!((report.parts_fetched, report.segments_fetched), (1, 1));
+            assert!(requests[2] - requests[1] < Duration::from_secs(10));
+        } else {
+            assert_eq!((report.parts_fetched, report.segments_fetched), (0, 1));
+            for (pair, interval) in requests.windows(2).zip([10, 10, 5, 10]) {
+                let elapsed = pair[1] - pair[0];
+                let expected = Duration::from_secs(interval);
+                assert!(
+                    elapsed >= expected && elapsed <= expected + Duration::from_millis(1),
+                    "{elapsed:?}"
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn promoted_segment_delivers_only_the_unseen_tail() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

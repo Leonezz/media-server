@@ -7,7 +7,7 @@ use std::{borrow::Cow, num::NonZeroU32};
 
 use wire_codec::{
     BitCursor, FieldSpec, InspectLabel, SyntaxValue, WireCodecError, WireSchema,
-    cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
+    cicp::{CicpColorPrimaries, CicpMatrixCoefficientsV4, CicpTransferCharacteristics},
 };
 
 use crate::{
@@ -122,7 +122,7 @@ impl InspectLabel for Av2TransferCharacteristics {
 /// Table 6.15 follows H.273 v4, retaining code 3 as an AV2 reservation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Av2MatrixCoefficients {
-    Cicp(CicpMatrixCoefficients),
+    Cicp(CicpMatrixCoefficientsV4),
     Reserved3,
 }
 
@@ -199,7 +199,7 @@ impl Av2Color {
             matrix: component(
                 self.matrix,
                 other.matrix,
-                Av2MatrixCoefficients::Cicp(CicpMatrixCoefficients::Unspecified),
+                Av2MatrixCoefficients::Cicp(CicpMatrixCoefficientsV4::Unspecified),
             )?,
             full_range: self.full_range,
         })
@@ -210,7 +210,7 @@ impl Av2Color {
     /// Reserved or unspecified components cannot prove a mismatch.
     pub(crate) fn conflicts_with(self, other: Self) -> bool {
         use CicpColorPrimaries as P;
-        use CicpMatrixCoefficients as M;
+        use CicpMatrixCoefficientsV4 as M;
         use CicpTransferCharacteristics as T;
 
         let primaries = |p| !matches!(p, P::Unspecified | P::FutureReserved(_));
@@ -274,10 +274,12 @@ impl Av2Color {
 #[wire(name = "av2_ci_explicit_color", spec = media_standards::AV2, syntax = "5.15", semantics = "6.10.6")]
 pub struct Av2ExplicitColor {
     /// Colour primaries in Table 6.14.
+    #[wire(values = wire_codec::cicp::CicpColorPrimariesV4)]
     pub ci_color_primaries: CicpColorPrimaries,
     /// Transfer characteristics including AV2 reservations.
     pub ci_transfer_characteristics: Av2TransferCharacteristics,
     /// Matrix transform in Table 6.15.
+    #[wire(values = wire_codec::cicp::CicpMatrixCoefficientsV4)]
     pub ci_matrix_coefficients: Av2MatrixCoefficients,
 }
 
@@ -363,7 +365,7 @@ impl Av2ColorDescription {
     pub fn color(&self) -> Option<Av2Color> {
         use Av2ColorDescriptionIdc as Id;
         use CicpColorPrimaries as P;
-        use CicpMatrixCoefficients as M;
+        use CicpMatrixCoefficientsV4 as M;
         use CicpTransferCharacteristics as T;
         let (primaries, transfer, matrix) = match self.ci_color_description_idc {
             Id::Explicit => {

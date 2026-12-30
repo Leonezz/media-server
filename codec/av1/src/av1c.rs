@@ -15,8 +15,8 @@ use crate::{
     errors::{Av1CodecError, Av1CodecResult},
     obu::{Av1Obu, Av1ObuStream, Av1ObuType, encode_av1_obus},
     seq::{
-        Av1BitDepth, Av1ChromaSamplePosition, Av1ColorConfig, Av1InitialDisplayDelay, Av1Level,
-        Av1Profile, Av1SequenceHeader, Av1Tier,
+        Av1BitDepth, Av1ChromaSamplePosition, Av1InitialDisplayDelay, Av1Level, Av1Profile,
+        Av1SequenceHeader, Av1Tier,
     },
 };
 
@@ -499,10 +499,13 @@ pub struct Av01CodecStringParams {
     /// Optional chroma sample position digit for 4:2:0 subsampling (0 unknown, 1 vertical, 2 colocated, 3 reserved).
     pub chroma_sample_position: Av1ChromaSamplePosition,
     /// Optional two-digit decimal CICP color primaries code identifying the chromaticity coordinates of the source.
+    #[wire(values = CicpColorPrimaries)]
     pub color_primaries: CicpColorPrimaries,
     /// Optional two-digit decimal CICP transfer characteristics code identifying the opto-electronic transfer function.
+    #[wire(values = CicpTransferCharacteristics)]
     pub transfer_characteristics: CicpTransferCharacteristics,
     /// Optional two-digit decimal CICP matrix coefficients code used to derive luma and chroma from RGB.
+    #[wire(values = CicpMatrixCoefficients)]
     pub matrix_coefficients: CicpMatrixCoefficients,
     /// Optional single-digit video range flag (0 for studio swing, 1 for full swing).
     pub full_range: bool,
@@ -701,11 +704,8 @@ impl TextInspect for Av01CodecStringParams {
                     c.decimal_byte::<_, Self::Error>(f.transfer_characteristics, token)?;
             }
             if let Some(token) = parts.next(c) {
-                out.matrix_coefficients = c.map_decimal_byte(
-                    f.matrix_coefficients,
-                    token,
-                    Av1ColorConfig::matrix_from_code,
-                )?;
+                out.matrix_coefficients =
+                    c.decimal_byte::<_, Self::Error>(f.matrix_coefficients, token)?;
             }
             if let Some(token) = parts.next(c) {
                 out.full_range = flag(c, f.full_range, token)?;

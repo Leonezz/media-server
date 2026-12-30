@@ -14,7 +14,7 @@ use client_utils::{
         DefaultHttpBackend, HttpClient, HttpClientBackend, HttpClientConfig, HttpClientConnection,
         HttpMethod,
     },
-    sink::{ClientControl, FrameSink},
+    sink::{ClientControl, FrameSink, PlaybackTracks},
     tap::{NoopTap, WireTap},
     tls::ClientTlsConfig,
 };
@@ -489,8 +489,25 @@ impl<B: HttpClientBackend, T: WireTap> OnvifClient<B, T> {
         sink: &mut S,
         control: Option<&mut tokio::sync::mpsc::Receiver<ClientControl>>,
     ) -> OnvifClientResult<RtspSessionReport> {
+        self.pull_rtsp_with_selection(url, cfg, sink, control, None)
+            .await
+    }
+
+    /// Forward the negotiated tracks while keeping URL validation and
+    /// credential scope on the same ONVIF media endpoint as the dial.
+    pub async fn pull_rtsp_with_selection<S: FrameSink>(
+        &self,
+        url: &Url,
+        cfg: RtspClientConfig,
+        sink: &mut S,
+        control: Option<&mut tokio::sync::mpsc::Receiver<ClientControl>>,
+        selection: Option<tokio::sync::watch::Sender<Option<PlaybackTracks>>>,
+    ) -> OnvifClientResult<RtspSessionReport> {
         let client = RtspClient::new(self.rtsp_config(url, cfg)?).with_tap(Arc::clone(&self.tap));
-        Ok(client.pull(url.as_str(), sink, control).await?)
+        let target = rtsp_client::url::RtspTargetUrl::parse(url.as_str())?;
+        Ok(client
+            .pull_target_with_selection(target, sink, control, selection)
+            .await?)
     }
 }
 

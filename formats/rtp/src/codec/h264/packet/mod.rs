@@ -6,7 +6,7 @@ use std::sync::Arc;
 use bytes::Buf;
 use codec_common::{
     errors::{CodecCommonError, CodecCommonResult},
-    video::{InbandAvcParameterSets, VideoConfig},
+    video::{InbandAvcParameterSets, ParameterEvent, VideoConfig},
 };
 use codec_h264::nalu::NalUnit;
 use wire_codec::{
@@ -37,11 +37,23 @@ impl AvcParameters {
     /// Install only fully checked updates. An SPS may precede its PPS, and
     /// parameter sets after a slice apply to the following picture.
     fn update(&mut self, units: &[NalUnit]) -> CodecCommonResult<()> {
+        self.update_with(units, |_| {}).map(drop)
+    }
+
+    /// The callback receives a trial. Encoding and validating the resulting
+    /// record may still fail. Only a successful return commits the trial.
+    fn update_with(
+        &mut self,
+        units: &[NalUnit],
+        emit: impl FnMut(ParameterEvent<'_>),
+    ) -> CodecCommonResult<bool> {
         if !self.sets.needs_update(units) {
-            return Ok(());
+            return Ok(false);
         }
         let mut staged = self.sets.clone();
-        if let Some(record) = staged.observe(None, units)? {
+        let record = staged.observe_with(None, units, emit, Ok)?;
+        let published = record.is_some();
+        if let Some(record) = record {
             let mut prefix = Vec::with_capacity(
                 record.sequence_parameter_sets.len() + record.picture_parameter_sets.len(),
             );
@@ -70,7 +82,7 @@ impl AvcParameters {
             }));
         }
         self.sets = staged;
-        Ok(())
+        Ok(published)
     }
 }
 

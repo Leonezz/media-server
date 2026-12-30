@@ -53,6 +53,7 @@ mod tests {
     mod mp4_http;
     mod mp4_inventory;
     mod mpegts;
+    mod rtp_parameters;
     mod whep;
     use std::{
         sync::Arc,
@@ -633,6 +634,9 @@ mod tests {
                 format!("{scheme}://{address}/moq/live/PRIVATE"),
                 CaptureOptions {
                     protocol: Some(analyzer_inputs::protocols::MOQ),
+                    // This UDP socket has no TLS peer. Keep admission and immediate
+                    // cancellation independent of the host's certificate store.
+                    moq_cert_sha256: vec!["01".repeat(32)],
                     ..Default::default()
                 },
             )
@@ -642,11 +646,11 @@ mod tests {
         }
     }
 
-    fn capture_interleaved(
+    fn interleaved_peer(
         sdp: &'static str,
         tracks: u8,
         send: impl FnOnce(&mut std::net::TcpStream) + Send + 'static,
-    ) -> AnalysisSession {
+    ) -> (String, std::thread::JoinHandle<()>) {
         use std::io::{BufRead, BufReader, Write};
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -690,6 +694,15 @@ mod tests {
             }
             send(rtsp.get_mut());
         });
+        (url, server)
+    }
+
+    fn capture_interleaved(
+        sdp: &'static str,
+        tracks: u8,
+        send: impl FnOnce(&mut std::net::TcpStream) + Send + 'static,
+    ) -> AnalysisSession {
+        let (url, server) = interleaved_peer(sdp, tracks, send);
         let handle = LiveCaptureHandle::start(url).unwrap();
         wait_for_eof(&handle);
         server.join().unwrap();
@@ -1634,15 +1647,20 @@ mod tests {
         let (first, http) = chunks[0];
         assert_eq!(&http.bytes[http.data_range.clone()], &flv[..17]);
         assert_eq!(http.media_range(), Some(13..17));
-        assert_eq!(session.transport_packet_range(first), 0..1);
+        assert!(
+            session
+                .transport_packet_ranges(first)
+                .eq(std::iter::once(0..1))
+        );
         let packet = session.transport_packets(first).next().unwrap();
         let first_part = http.packet_overlap(packet).unwrap();
         assert_eq!(http.media_offset(first_part.start), Some(13));
         assert_eq!(http.media_offset(first_part.end), None);
         let (second, http2) = chunks[1];
-        assert_eq!(
-            session.transport_packet_range(second),
-            0..session.packets.len()
+        assert!(
+            session
+                .transport_packet_ranges(second)
+                .eq(std::iter::once(0..session.packets.len()))
         );
         let second_part = http2.packet_overlap(packet).unwrap();
         assert_eq!(http2.media_offset(second_part.start), Some(17));
@@ -2317,7 +2335,7 @@ mod tests {
         0x80,
     ];
 
-    fn media(seq: u64) -> SequencedMediaFrame {
+    pub(super) fn media(seq: u64) -> SequencedMediaFrame {
         use codec_common::{
             FrameType, MediaFrameTimestamp,
             video::{VideoCodecCommon, VideoFrameInfo, VideoFrameUnit},
@@ -2487,7 +2505,11 @@ mod tests {
         let event = &session.transport[0];
         assert!(event.byte_range.is_empty());
         assert_eq!(event.wire.as_ref().unwrap().media_range(), None);
-        assert_eq!(session.transport_packet_range(event.id), 0..1);
+        assert!(
+            session
+                .transport_packet_ranges(event.id)
+                .eq(std::iter::once(0..1))
+        );
         assert!(session.transport_packet_at(event.id, 0).is_none());
         let stack = session.resolve_lineage(EntityAnchor::Transport(event.id));
         assert_eq!(stack.active_node().unwrap().packet_id, Some(PacketId(0)));

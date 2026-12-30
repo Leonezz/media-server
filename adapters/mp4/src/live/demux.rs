@@ -15,11 +15,11 @@ use wire_codec::{WireCodecError, WireDecode};
 use crate::{
     demux::{
         DemuxDiagnostics, DemuxTracks, FileProfile, Mp4DemuxConfig, Mp4FileInfo, PendingFragment,
-        SampleTrace, validate_cmaf_audio,
+        SampleTrace, validate_segmented_audio,
     },
     errors::{Mp4AdapterError, Mp4AdapterResult},
     fragment::decode_moof,
-    track::ManifestCodecs,
+    track::{ManifestCodecs, MpegAudioDeclaration},
 };
 
 const DEFAULT_MAX_LIVE_BOX_BYTES: usize = 32 * 1024 * 1024;
@@ -55,15 +55,95 @@ enum Delivery {
     Continuous,
     Http,
     Cmaf,
-    AwaitingManifestInit(ManifestCodecs),
-    Manifest(ManifestCodecs),
+    Manifest {
+        source: ManifestSource,
+        codecs: ManifestCodecs,
+        init: ManifestInit,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ManifestSource {
+    Playlist,
+    Dash(Option<MpegAudioDeclaration>),
+}
+
+impl ManifestSource {
+    fn required_init(self) -> ManifestInit {
+        match self {
+            Self::Dash(Some(_)) => ManifestInit::NeedFileType,
+            Self::Playlist | Self::Dash(None) => ManifestInit::NeedMovie,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ManifestInit {
+    Current,
+    NeedFileType,
+    NeedMovie,
 }
 
 impl Delivery {
-    fn manifest(self) -> Option<ManifestCodecs> {
+    fn awaiting_init(self) -> bool {
+        matches!(self, Self::Manifest { init, .. } if init != ManifestInit::Current)
+    }
+
+    fn check_brands(&mut self, box_type: FourCC, brands: &FileTypeBox) -> Mp4AdapterResult<()> {
+        let Self::Manifest {
+            source: ManifestSource::Dash(Some(_)),
+            init,
+            ..
+        } = self
+        else {
+            return Ok(());
+        };
+        let cmaf = [
+            FourCC::CMFC,
+            FourCC::CMF2,
+            FourCC::CMFF,
+            FourCC::CMFL,
+            FourCC::CMFS,
+        ]
+        .into_iter()
+        .any(|brand| brands.has_compatible_brand(brand));
+        let allowed = match box_type {
+            FourCC::FTYP => &[FourCC::ISO5, FourCC::ISO6, FourCC::DASH][..],
+            _ => &[FourCC::MSDH, FourCC::MSIX][..],
+        };
+        if cmaf
+            || !allowed
+                .iter()
+                .any(|&brand| brands.has_compatible_brand(brand))
+        {
+            return Err(Mp4AdapterError::DashAudioBrand { box_type });
+        }
+        if box_type == FourCC::FTYP {
+            *init = ManifestInit::NeedMovie;
+        }
+        Ok(())
+    }
+
+    fn validate_movie(self, moov: &MovieBox) -> Mp4AdapterResult<()> {
         match self {
-            Self::AwaitingManifestInit(codecs) | Self::Manifest(codecs) => Some(codecs),
-            Self::Continuous | Self::Http | Self::Cmaf => None,
+            Self::Continuous | Self::Http => Ok(()),
+            Self::Cmaf
+            | Self::Manifest {
+                source: ManifestSource::Playlist,
+                ..
+            } => validate_segmented_audio(moov, None),
+            Self::Manifest {
+                source: ManifestSource::Dash(mpeg_audio),
+                init,
+                ..
+            } => {
+                if mpeg_audio.is_some() && init != ManifestInit::NeedMovie {
+                    return Err(Mp4AdapterError::DashAudioBrand {
+                        box_type: FourCC::FTYP,
+                    });
+                }
+                validate_segmented_audio(moov, mpeg_audio)
+            }
         }
     }
 }
@@ -134,22 +214,50 @@ impl Fmp4StreamDemuxEngine {
     /// Segmented playback also requires a supported codec declaration
     /// in the manifest. AV2 carriage alone does not establish one.
     pub fn new_manifest(config: Fmp4StreamDemuxConfig) -> Self {
+        Self::segmented(config, ManifestSource::Playlist)
+    }
+
+    /// DASH may explicitly declare MPEG audio in a compatible ISO BMFF profile.
+    pub fn new_dash(config: Fmp4StreamDemuxConfig) -> Self {
+        Self::segmented(config, ManifestSource::Dash(None))
+    }
+
+    fn segmented(config: Fmp4StreamDemuxConfig, source: ManifestSource) -> Self {
         Self {
-            delivery: Delivery::AwaitingManifestInit(ManifestCodecs::default()),
+            delivery: Delivery::Manifest {
+                source,
+                codecs: ManifestCodecs::default(),
+                init: source.required_init(),
+            },
             ..Self::new(config)
         }
     }
 
-    /// Bind the selected presentation before reading its initialization. A
-    /// changed AV2 declaration cannot reuse the prior track or its file brands.
+    /// A new selected declaration cannot reuse the prior tracks or file brands.
     pub fn set_manifest_codecs(&mut self, codecs: ManifestCodecs) {
         if self.config.demux.include_video
-            && self
-                .delivery
-                .manifest()
-                .is_some_and(|current| current != codecs)
+            && let Delivery::Manifest {
+                source,
+                codecs: current,
+                init,
+            } = &mut self.delivery
+            && *current != codecs
         {
-            self.delivery = Delivery::AwaitingManifestInit(codecs);
+            *current = codecs;
+            *init = source.required_init();
+            self.profile = None;
+        }
+    }
+
+    /// Changing the DASH declaration requires a fresh initialization, including
+    /// a compatible file type before a declared MPEG audio movie.
+    pub fn select_dash_mpeg_audio(&mut self, declaration: Option<MpegAudioDeclaration>) {
+        if let Delivery::Manifest { source, init, .. } = &mut self.delivery
+            && let ManifestSource::Dash(current) = source
+            && *current != declaration
+        {
+            *current = declaration;
+            *init = source.required_init();
             self.profile = None;
         }
     }
@@ -353,7 +461,7 @@ impl Fmp4StreamDemuxEngine {
                 offset: self.bytes_consumed,
             });
         }
-        if matches!(self.delivery, Delivery::AwaitingManifestInit(_)) {
+        if self.delivery.awaiting_init() {
             return Err(Mp4AdapterError::MissingMoov);
         }
         self.file_info
@@ -414,6 +522,7 @@ impl Fmp4StreamDemuxEngine {
                 self.segment_base_ns = None;
             }
             let parsed = FileTypeBox::decode_exact(payload)?;
+            self.delivery.check_brands(box_type, &parsed)?;
             if box_type == FourCC::FTYP || self.profile.is_none() {
                 self.profile = Some(FileProfile::new(box_type, &parsed));
             }
@@ -432,11 +541,11 @@ impl Fmp4StreamDemuxEngine {
             }
             let moov = MovieBox::decode_exact(payload.clone())?;
             let profile = self.profile.unwrap_or_default();
-            if self.delivery == Delivery::Cmaf || self.delivery.manifest().is_some() {
-                validate_cmaf_audio(&moov)?;
-                if self.config.demux.include_video {
-                    validate_delivery_video(&moov, profile.cmaf)?;
-                }
+            self.delivery.validate_movie(&moov)?;
+            if matches!(self.delivery, Delivery::Cmaf | Delivery::Manifest { .. })
+                && self.config.demux.include_video
+            {
+                validate_delivery_video(&moov, profile.cmaf)?;
             }
             let (mut tracks, file_info, startup_frames) =
                 DemuxTracks::open_stream(&moov, &self.config.demux, profile)?;
@@ -446,11 +555,10 @@ impl Fmp4StreamDemuxEngine {
                 }
                 tracks.bind_av2_selection();
             }
-            if let Some(codecs) = self.delivery.manifest() {
-                if self.config.demux.include_video {
-                    codecs.validate_video(&moov, &file_info)?;
-                }
-                self.delivery = Delivery::Manifest(codecs);
+            if self.config.demux.include_video
+                && let Delivery::Manifest { codecs, .. } = self.delivery
+            {
+                codecs.validate_video(&moov, &file_info)?;
             }
             if self.tracks.timeline_committed() {
                 tracks.align_timeline_with(&self.tracks);
@@ -466,13 +574,14 @@ impl Fmp4StreamDemuxEngine {
             self.diagnostics.init(&file_info);
             self.file_info = Some(file_info);
             self.tracks = tracks;
+            if let Delivery::Manifest { init, .. } = &mut self.delivery {
+                *init = ManifestInit::Current;
+            }
             out.extend(startup_frames);
             return Ok(());
         }
 
-        if matches!(box_type, FourCC::MOOF | FourCC::MDAT)
-            && matches!(self.delivery, Delivery::AwaitingManifestInit(_))
-        {
+        if matches!(box_type, FourCC::MOOF | FourCC::MDAT) && self.delivery.awaiting_init() {
             return Err(Mp4AdapterError::MissingMoov);
         }
 

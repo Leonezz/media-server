@@ -90,6 +90,99 @@ fn catalog_decoder_requires_a_contiguous_prefix_and_recovers_at_a_snapshot() {
 }
 
 #[test]
+fn msf_770_snapshot_preserves_ended_publish_tracks_and_the_live_decoder_on_rejection() {
+    let audio = named(b"home", "audio");
+    let mut engine = MoqIngestEngine::new().with_catalog_namespace(audio.namespace.clone());
+    let snapshot = |namespace: &str, live: bool| {
+        format!(
+            r#"{{"version":"draft-02","tracks":[
+                {{"name":"audio","packaging":"loc","isLive":true,"codec":"opus",
+                  "samplerate":48000,"channelConfig":"2","bitrate":64000}}
+            ],"publishTracks":[
+                {{"name":"log","namespace":"{namespace}","packaging":"moqlog","role":"log","isLive":{live}}}
+            ]}}"#
+        )
+    };
+    receive(&mut engine, 1, 0, &[], snapshot("home", true).as_bytes()).unwrap();
+    receive(&mut engine, 2, 0, &[], snapshot("home", false).as_bytes()).unwrap();
+    let packet = Bytes::from_static(&[0x84, 0xff, 0xfe]);
+    engine
+        .on_media_object(
+            &audio,
+            GroupId(7),
+            ObjectId(0),
+            &[LocProperty::Timestamp(100_000)],
+            packet.clone(),
+        )
+        .unwrap();
+    let config = engine.track_config(&audio).unwrap().clone();
+    let position = engine.last_catalog_location();
+    let resumed = snapshot("home", true).replace(r#""namespace":"home","#, "");
+    assert!(matches!(
+        receive(&mut engine, 3, 0, &[], resumed.as_bytes()),
+        Err(MoqAdapterError::InvalidCatalogGroup(_))
+    ));
+    assert_eq!(engine.last_catalog_location(), position);
+    assert!(!engine.catalog().unwrap().publish_tracks[0].is_live);
+    assert!(Arc::ptr_eq(&config, engine.track_config(&audio).unwrap()));
+    let next = engine
+        .on_media_object(&audio, GroupId(7), ObjectId(1), &[], packet)
+        .unwrap();
+    assert_eq!(next[0].frame.get_presentation_timestamp_ns(), 102_500_000);
+    // A different namespace can publish the same bare name at the rejected position.
+    receive(&mut engine, 3, 0, &[], snapshot("other", true).as_bytes()).unwrap();
+    assert!(engine.catalog().unwrap().publish_tracks[0].is_live);
+}
+
+#[test]
+fn msf_770_equivalent_property_aliases_preserve_the_opus_clock_and_config() {
+    let audio = named(b"home", "audio");
+    let packet = Bytes::from_static(&[0x84, 0xff, 0xfe]);
+    let init = LocProperty::AudioConfig(Bytes::from_static(
+        b"OpusHead\x01\x02\0\0\x80\xbb\0\0\0\0\0",
+    ));
+    for kind in ["track-property", "object-property"] {
+        let mut engine = MoqIngestEngine::new().with_catalog_namespace(audio.namespace.clone());
+        let snapshot = format!(
+            r#"{{"version":"draft-02","tracks":[
+                {{"name":"audio","packaging":"loc","isLive":true,"codec":"opus",
+                  "samplerate":48000,"channelConfig":"2","bitrate":64000,"initRef":"A"}}
+            ],"initDataList":[
+                {{"id":"A","type":"{kind}","data":"0x0F"}},{{"id":"B","type":"{kind}","data":"0x0f"}}
+            ]}}"#
+        );
+        receive(&mut engine, 1, 0, &[], snapshot.as_bytes()).unwrap();
+        let mut props = vec![LocProperty::Timestamp(100_000)];
+        if kind == "track-property" {
+            engine
+                .set_track_properties(&audio, std::slice::from_ref(&init))
+                .unwrap();
+        } else {
+            props.push(init.clone());
+        }
+        engine
+            .on_media_object(&audio, GroupId(7), ObjectId(0), &props, packet.clone())
+            .unwrap();
+        let config = engine.track_config(&audio).unwrap().clone();
+        let alias = br#"{"generatedAt":2,"deltaUpdate":[
+            {"op":"update","tracks":[{"parentName":"audio","initRef":"B"}]}
+        ]}"#;
+        let changes = receive(&mut engine, 1, 1, &[], alias).unwrap();
+        assert!(
+            !changes
+                .iter()
+                .any(|item| matches!(item.frame, MediaFrame::AudioConfig { .. }))
+        );
+        assert!(Arc::ptr_eq(&config, engine.track_config(&audio).unwrap()));
+        let next = engine
+            .on_media_object(&audio, GroupId(7), ObjectId(1), &[], packet.clone())
+            .unwrap();
+        assert_eq!(next[0].frame.get_presentation_timestamp_ns(), 102_500_000);
+        assert!(next[0].inferred_timestamp);
+    }
+}
+
+#[test]
 fn short_catalog_fill_preserves_the_furthest_missing_location_until_a_new_snapshot() {
     let mut engine = MoqIngestEngine::new();
     let end = Location {
@@ -117,6 +210,11 @@ fn gzip(input: &[u8]) -> Vec<u8> {
     encoder.finish().unwrap()
 }
 
+fn gzip_members(input: &[u8]) -> Vec<u8> {
+    let (first, second) = input.split_at(input.len() / 2);
+    [gzip(first), gzip(second)].concat()
+}
+
 fn compression(n: u64) -> LocProperty {
     LocProperty::Unknown(RawKeyValuePair::even(MSF_COMPRESSION, n).unwrap())
 }
@@ -135,15 +233,21 @@ fn catalog_compression_is_exclusive_and_checks_the_entire_gzip_object() {
     );
     receive(&mut engine, 1, 0, &[immutable], &compressed).unwrap();
     receive(&mut engine, 1, 1, &[compression(0)], UPDATE).unwrap();
-    let mut concatenated = compressed.clone();
-    concatenated.extend_from_slice(&compressed);
+    let members = gzip_members(SNAPSHOT);
+    let mut bad_tail = members.clone();
+    bad_tail.extend_from_slice(b"trailing");
     let mut incorrect_check = compressed.clone();
     let crc = incorrect_check.len() - 8;
     incorrect_check[crc] ^= 0x01;
+    let mut bad_second = members.clone();
+    let crc = bad_second.len() - 8;
+    bad_second[crc] ^= 0x01;
     for bad in [
         &compressed[..compressed.len() - 1],
         &incorrect_check,
-        &concatenated,
+        &members[..members.len() - 1],
+        &bad_second,
+        &bad_tail,
         &gzip(&vec![b' '; MAX_CATALOG_BYTES + 1]),
     ] {
         assert!(matches!(
@@ -166,7 +270,7 @@ fn catalog_compression_is_exclusive_and_checks_the_entire_gzip_object() {
     let name = FullTrackName::new(TrackNamespace(vec![]), "catalog");
     engine.set_track_properties(&name, &gzip_prop).unwrap();
     assert!(receive(&mut engine, 2, 0, &gzip_prop, &compressed).is_err());
-    receive(&mut engine, 2, 0, &[], &compressed).unwrap();
+    receive(&mut engine, 2, 0, &[], &members).unwrap();
     assert_eq!(engine.catalog().unwrap().tracks[0].name, "source");
 }
 
@@ -179,7 +283,7 @@ const AUDIO_CATALOG: &[u8] = br#"{"version":"draft-02","tracks":[
 fn media_compression_is_resolved_before_decoding_and_never_leaks_compressed_audio() {
     let name = FullTrackName::new(TrackNamespace(vec![]), "sound");
     let raw = Bytes::from_static(&[1, 2, 3, 4]);
-    let coded = Bytes::from(gzip(&raw));
+    let coded = Bytes::from(gzip_members(&raw));
     let init = LocProperty::AudioConfig(Bytes::from_static(&[0x12, 0x10]));
     let pts = LocProperty::Timestamp(123);
     for on_track in [true, false] {
@@ -240,7 +344,14 @@ fn media_compression_is_resolved_before_decoding_and_never_leaks_compressed_audi
             );
         }
     }
-    let payload = Bytes::from(gzip(&[0; 4097]));
+    let payload = Bytes::from(gzip_members(&[0; 4096]));
+    assert_eq!(
+        msf_payload(payload, Some(MsfCompression::Gzip), &[], 4096)
+            .unwrap()
+            .len(),
+        4096
+    );
+    let payload = Bytes::from(gzip_members(&[0; 4097]));
     assert!(matches!(
         msf_payload(payload, Some(MsfCompression::Gzip), &[], 4096),
         Err(MoqAdapterError::InvalidCompression)

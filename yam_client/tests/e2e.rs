@@ -674,6 +674,12 @@ async fn pipe_relays_live_stream_to_multiple_sinks() {
 const MATRIX_ALL_EGRESSES: &[MatrixEgress] = &[
     MatrixEgress::Httpflv,
     MatrixEgress::HttpflvStd,
+    MatrixEgress::HttpflvStdRejectAudio,
+    MatrixEgress::Httpfmp4,
+    MatrixEgress::Hls,
+    MatrixEgress::HlsTs,
+    MatrixEgress::Dash,
+    MatrixEgress::DashIsoff,
     MatrixEgress::Rtmp,
     MatrixEgress::Rtsp,
     MatrixEgress::Whep,
@@ -717,13 +723,95 @@ async fn run_matrix_slice(
         .filter(|c| !c.passed)
         .map(|c| format!("{}: {:?}", c.name, c.error))
         .collect();
+    assert_eq!(report.entry.status, "ready");
     assert_eq!(
-        report.failed, 0,
-        "matrix had {} failures: {failed:?}",
-        report.failed
+        (report.failed, report.blocked),
+        (0, 0),
+        "matrix failures {failed:?}"
     );
     assert_eq!(report.total, expected_total);
+    assert_eq!(report.passed, expected_total);
+    assert!(report.cases.iter().all(|c| c.introspected && c.cleaned_up));
+    for case in &report.cases {
+        if matches!(case.egress.as_str(), "MoqWt" | "MoqQuic") {
+            let moq = &case.playback.as_ref().unwrap()["moq"];
+            assert_eq!(moq["setup_progress"], "subscribed", "{}", case.name);
+            for field in ["bytes_received", "bytes_sent", "frames_delivered"] {
+                assert!(
+                    moq[field].as_u64().is_some_and(|n| n > 0),
+                    "{} {field}",
+                    case.name
+                );
+            }
+        }
+        if matches!(case.ingest.as_str(), "MoqWt" | "MoqQuic") {
+            let moq = &case.publisher.as_ref().unwrap()["moq"];
+            assert_eq!(moq["setup_progress"], "publish_ready", "{}", case.name);
+            assert!(moq["frames_published"].as_u64().is_some_and(|n| n > 0));
+        }
+    }
+    let json = serde_json::to_string(&report).unwrap();
+    assert!(!json.contains("127.0.0.1") && !json.contains(stream_prefix));
     srv.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matrix_failed_publisher_blocks_egresses_without_attempting_them() {
+    use yam_client::commands::matrix::MatrixStage;
+    let srv = TestServer::start().await;
+    // Accept exactly one publishing connection and close it during the
+    // handshake. An RTMP pull would create an unwanted second connection.
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let run = commands::matrix::execute(
+        GlobalOpts::default(),
+        MatrixArgs {
+            http: srv.http_base(),
+            rtmp_port: Some(port),
+            rtsp_port: None,
+            moq_port: None,
+            ingest: vec![MatrixIngest::Rtmp],
+            egress: vec![MatrixEgress::Rtmp, MatrixEgress::Whep],
+            include_advanced: false,
+            stream_prefix: "matrix_blocked_pub".into(),
+            case_duration: Duration::from_secs(1),
+        },
+    );
+    let (result, ()) = timeout(Duration::from_secs(12), async {
+        tokio::join!(run, async {
+            drop(listener.accept().await.unwrap());
+        })
+    })
+    .await
+    .unwrap();
+    let report = result.unwrap();
+    assert_eq!(
+        (report.total, report.passed, report.failed, report.blocked),
+        (2, 0, 0, 2)
+    );
+    for case in report.cases {
+        assert_eq!(case.stage, Some(MatrixStage::Publish));
+        assert!(case.blocked() && !case.passed && !case.introspected && case.cleaned_up);
+        assert!(case.error.is_some() && case.stats.is_none() && case.playback.is_none());
+    }
+    assert!(
+        timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    );
+    srv.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn matrix_cmaf_ingest_to_all_egresses() {
+    run_matrix_slice(
+        vec![MatrixIngest::Cmaf],
+        MATRIX_ALL_EGRESSES.to_vec(),
+        false,
+        "e2e_mtx_cmaf",
+        MATRIX_ALL_EGRESSES.len(),
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -733,7 +821,7 @@ async fn matrix_rtmp_ingest_to_all_egresses() {
         MATRIX_ALL_EGRESSES.to_vec(),
         false,
         "e2e_mtx_rtmp",
-        8,
+        MATRIX_ALL_EGRESSES.len(),
     )
     .await;
 }
@@ -745,7 +833,7 @@ async fn matrix_rtsp_ingest_to_all_egresses() {
         MATRIX_ALL_EGRESSES.to_vec(),
         false,
         "e2e_mtx_rtsp",
-        8,
+        MATRIX_ALL_EGRESSES.len(),
     )
     .await;
 }
@@ -757,7 +845,7 @@ async fn matrix_whip_ingest_to_all_egresses() {
         MATRIX_ALL_EGRESSES.to_vec(),
         false,
         "e2e_mtx_whip",
-        8,
+        MATRIX_ALL_EGRESSES.len(),
     )
     .await;
 }
@@ -769,7 +857,7 @@ async fn matrix_moq_quic_ingest_to_all_egresses() {
         MATRIX_ALL_EGRESSES.to_vec(),
         false,
         "e2e_mtx_moqq",
-        8,
+        MATRIX_ALL_EGRESSES.len(),
     )
     .await;
 }
@@ -781,7 +869,7 @@ async fn matrix_moq_wt_ingest_to_all_egresses() {
         MATRIX_ALL_EGRESSES.to_vec(),
         false,
         "e2e_mtx_moqwt",
-        8,
+        MATRIX_ALL_EGRESSES.len(),
     )
     .await;
 }
@@ -791,8 +879,10 @@ async fn matrix_verifies_advanced_scenarios() {
     run_matrix_slice(vec![], vec![], true, "e2e_mtx_adv", 4).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn turn_command_verifies_allocation_and_udp_echo() {
+    use std::time::Instant;
+    use turn_proto::engine::{TurnClientEngine, TurnClientEvent, TurnParameters, TurnRelease};
     #[derive(Debug)]
     struct TestTurnAuth;
 
@@ -830,27 +920,91 @@ async fn turn_command_verifies_allocation_and_udp_echo() {
     let stop = CancellationToken::new();
     let srv_task = tokio::spawn(turn_srv.from_udp(turn_sock).serve(stop.clone()));
 
-    let report = timeout(
-        Duration::from_secs(8),
-        commands::turn::execute(TurnArgs {
-            server: format!("turn://{turn_addr}"),
-            username: "alice".into(),
-            password: "secret".into(),
-            peer_transport: TurnPeerTransport::Udp,
-            peer: None,
-            bind: "127.0.0.1:0".parse().unwrap(),
-            count: 3,
-            payload_bytes: 48,
-            timeout: Duration::from_secs(5),
-        }),
-    )
+    // Keep a second live allocation while a different UDP client leaves
+    // immediately after sending REFRESH(0). On Windows the abandoned reply
+    // can cause WSAECONNRESET on the shared listening socket.
+    let allocate = || async {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut engine =
+            TurnClientEngine::new(TurnParameters::new(turn_addr, "alice", "secret"), false);
+        let allocate = engine.start_allocate(Instant::now()).unwrap();
+        socket.send_to(&allocate, turn_addr).await.unwrap();
+        let mut buf = [0; 2048];
+        loop {
+            let (n, from) = socket.recv_from(&mut buf).await.unwrap();
+            let poll = engine.handle_packet(Instant::now(), from, &buf[..n]);
+            for tx in poll.transmits {
+                socket.send_to(&tx, turn_addr).await.unwrap();
+            }
+            if matches!(poll.events.as_slice(), [TurnClientEvent::Allocated { .. }]) {
+                return (socket, engine);
+            }
+            assert!(poll.events.is_empty(), "{:?}", poll.events);
+        }
+    };
+    timeout(Duration::from_secs(5), async {
+        let (survivor, mut engine) = allocate().await;
+        let (leaving, mut other) = allocate().await;
+        let delete = other.start_deallocate(Instant::now()).unwrap().unwrap();
+        leaving.send_to(&delete, turn_addr).await.unwrap();
+        drop(leaving);
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert!(
+            !srv_task.is_finished(),
+            "another client's departure stopped the listener"
+        );
+        let delete = engine.start_deallocate(Instant::now()).unwrap().unwrap();
+        survivor.send_to(&delete, turn_addr).await.unwrap();
+        let mut buf = [0; 2048];
+        // Drop the first reply and retransmit once after the route was retired.
+        survivor.recv_from(&mut buf).await.unwrap();
+        let deadline = engine.next_timeout().unwrap();
+        tokio::time::sleep_until(deadline.into()).await;
+        let retry = engine.handle_timeout(Instant::now());
+        assert_eq!(retry.transmits.len(), 1);
+        survivor
+            .send_to(&retry.transmits[0], turn_addr)
+            .await
+            .unwrap();
+        let (n, from) = survivor.recv_from(&mut buf).await.unwrap();
+        let reply = engine.handle_packet(Instant::now(), from, &buf[..n]);
+        assert!(
+            matches!(
+                reply.events.as_slice(),
+                [TurnClientEvent::Deallocated(TurnRelease::AlreadyAbsent)]
+            ),
+            "{:?}",
+            reply.events
+        );
+    })
     .await
-    .unwrap()
-    .unwrap();
+    .expect("the independent allocation must be releasable");
 
-    assert_eq!(report.packets_sent, 3);
-    assert_eq!(report.packets_received, 3);
-    assert!(!report.relayed_addr.is_empty());
+    for payload_bytes in [8, 512, 1200].into_iter().cycle().take(9) {
+        let report = timeout(
+            Duration::from_secs(8),
+            commands::turn::execute(TurnArgs {
+                server: format!("turn://{turn_addr}"),
+                username: "alice".into(),
+                password: "secret".into(),
+                peer_transport: TurnPeerTransport::Udp,
+                peer: None,
+                bind: "127.0.0.1:0".parse().unwrap(),
+                count: 10,
+                payload_bytes,
+                timeout: Duration::from_secs(5),
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(report.packets_sent, 10);
+        assert_eq!(report.packets_received, 10);
+        assert_eq!(report.release, "confirmed");
+        assert!(!report.relayed_addr.is_empty());
+        assert!(!srv_task.is_finished());
+    }
 
     stop.cancel();
     srv_task.await.unwrap().unwrap();
@@ -970,6 +1124,8 @@ async fn e2e_turn_tls_dtls_and_rfc6062_command() {
         assert_eq!(report.peer_transport, expected_peer);
         assert_eq!(report.packets_sent, 3);
         assert_eq!(report.packets_received, 3);
+        assert_eq!(report.release, "confirmed");
+        assert!(!dtls_task.is_finished() && !tls_task.is_finished());
     }
 
     stop.cancel();
@@ -2664,11 +2820,42 @@ async fn webrtc_and_moq_reports_cover_bounded_runs_user_cancellation_and_empty_i
         ..Default::default()
     };
 
-    // 1. Empty-input push over WHIP (via explicit spec) and MoQ (Raw QUIC + WebTransport): 0 frames published, >0 wire bytes.
+    // An explicit WHIP track plan can negotiate and close before media arrives.
+    // A CLI ICE restart schedule alone cannot supply such a plan.
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    drop(tx);
+    let explicit = webrtc_client::client::WhipPublishSpec {
+        video_codec: Some(rtp_formats::payload_types::RtpVideoCodec::H264),
+        audio_codec: Some(rtp_formats::payload_types::RtpAudioCodec::Opus),
+        ..Default::default()
+    };
+    let report = timeout(
+        Duration::from_secs(6),
+        webrtc_client::client::WebRtcClient::default().push_with_spec(
+            &format!("{}/webrtc/v1/whip/live/explicit_empty", srv.http_base()),
+            explicit,
+            rx,
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(report.frames_published, 0);
+    assert!(report.bytes_sent > 0);
+
+    // Empty FLV cannot identify WHIP tracks. Both MoQ transports can exchange
+    // control messages without publishing any frames.
     let dir = tempfile::tempdir().unwrap();
     let empty_flv = dir.path().join("empty.flv");
     std::fs::write(&empty_flv, b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00").unwrap();
     for (target, protocol, ice_restart_after, expected_kind) in [
+        (
+            format!("{}/webrtc/v1/whip/live/empty_probe", srv.http_base()),
+            Some(ProtocolChoice::Whip),
+            None,
+            "whip-push",
+        ),
         (
             format!("{}/webrtc/v1/whip/live/empty_whip", srv.http_base()),
             Some(ProtocolChoice::Whip),
@@ -2715,8 +2902,17 @@ async fn webrtc_and_moq_reports_cover_bounded_runs_user_cancellation_and_empty_i
             ),
         )
         .await
-        .unwrap()
         .unwrap();
+        if expected_kind == "whip-push" {
+            assert!(matches!(
+                rep,
+                Err(yam_client::errors::ClientError::WebRtc(
+                    webrtc_client::errors::WebRtcClientError::NoSupportedMediaTracks
+                ))
+            ));
+            continue;
+        }
+        let rep = rep.unwrap();
         assert_eq!(rep.source.kind, "flv");
         assert_eq!(rep.source.frames_emitted, 0);
         assert_eq!(rep.source.bytes_received, Some(13));

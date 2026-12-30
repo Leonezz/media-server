@@ -2,7 +2,7 @@
 
 use std::{
     collections::VecDeque,
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     time::{Duration, Instant},
 };
 
@@ -25,8 +25,7 @@ pub struct Gb28181DeviceConfig {
     pub server_domain: String,
     /// The configured platform address, or an explicitly trusted separate media gateway.
     pub expected_media_ip: IpAddr,
-    pub local_host: String,
-    pub local_port: u16,
+    pub local_addr: SocketAddr,
     pub transport: String,
     pub expires_secs: u32,
     pub keepalive_interval: Duration,
@@ -42,8 +41,7 @@ impl std::fmt::Debug for Gb28181DeviceConfig {
             .field("password", &"<redacted>")
             .field("server_id", &self.server_id)
             .field("server_domain", &self.server_domain)
-            .field("local_host", &self.local_host)
-            .field("local_port", &self.local_port)
+            .field("local_addr", &self.local_addr)
             .field("transport", &self.transport)
             .field("expires_secs", &self.expires_secs)
             .field("keepalive_interval", &self.keepalive_interval)
@@ -56,8 +54,7 @@ impl std::fmt::Debug for Gb28181DeviceConfig {
 #[derive(Debug, Clone)]
 pub struct ActiveDeviceMedia {
     pub call_id: String,
-    pub remote_ip: IpAddr,
-    pub remote_port: u16,
+    pub remote_addr: SocketAddr,
     pub transport: GbMediaTransport,
     pub ssrc_u32: u32,
     pub ssrc_str: String,
@@ -138,7 +135,7 @@ impl Gb28181DeviceEngine {
     pub fn new(cfg: Gb28181DeviceConfig) -> Self {
         Self {
             // RFC 3261 §10.2.4: one Call-ID across renewals, a new one after restart.
-            register_call_id: format!("reg-{:016x}@{}", rand::random::<u64>(), cfg.local_host),
+            register_call_id: format!("reg-{:016x}@{}", rand::random::<u64>(), cfg.local_addr.ip()),
             cfg,
             cseq: 1,
             sn: 1,
@@ -214,10 +211,8 @@ impl Gb28181DeviceEngine {
             .with_header(
                 "Via",
                 format!(
-                    "SIP/2.0/{} {}:{};rport;branch=z9hG4bK-reg-{cseq}",
-                    self.cfg.transport,
-                    crate::sip_host(&self.cfg.local_host),
-                    self.cfg.local_port
+                    "SIP/2.0/{} {};rport;branch=z9hG4bK-reg-{cseq}",
+                    self.cfg.transport, self.cfg.local_addr
                 ),
             )
             .with_header(
@@ -235,12 +230,7 @@ impl Gb28181DeviceEngine {
             .with_header("CSeq", format!("{cseq} REGISTER"))
             .with_header(
                 "Contact",
-                format!(
-                    "<sip:{}@{}:{}>",
-                    self.cfg.device_id,
-                    crate::sip_host(&self.cfg.local_host),
-                    self.cfg.local_port
-                ),
+                format!("<sip:{}@{}>", self.cfg.device_id, self.cfg.local_addr),
             )
             .with_header(
                 "Expires",
@@ -264,27 +254,18 @@ impl Gb28181DeviceEngine {
         self.build_manscdp_message(&body)
     }
 
-    pub fn build_bye(
-        &mut self,
-        now: Instant,
-        server: std::net::SocketAddr,
-    ) -> SipProtoResult<Option<SipMessage>> {
-        if self.dialog.is_none() {
-            return Ok(None);
-        }
-        let uri = SipUri::parse(&format!("sip:{}@{server}", self.cfg.server_id))?;
-        let Some(DeviceDialog::Answered { reply, .. }) = self.retire_dialog(now) else {
-            return Ok(None);
+    pub fn build_bye(&mut self, now: Instant, server: SocketAddr) -> Option<SipMessage> {
+        let DeviceDialog::Answered { reply, .. } = self.retire_dialog(now)? else {
+            return None;
         };
         let cseq = self.next_cseq();
+        let uri = SipUri::for_endpoint(&self.cfg.server_id, server);
         let msg = SipMessage::request(SipMethod::Bye, uri)
             .with_header(
                 "Via",
                 format!(
-                    "SIP/2.0/{} {}:{};branch=z9hG4bK-dbye-{cseq}",
-                    self.cfg.transport,
-                    crate::sip_host(&self.cfg.local_host),
-                    self.cfg.local_port
+                    "SIP/2.0/{} {};branch=z9hG4bK-dbye-{cseq}",
+                    self.cfg.transport, self.cfg.local_addr
                 ),
             )
             .with_header("From", reply.header("To").unwrap_or_default())
@@ -292,7 +273,7 @@ impl Gb28181DeviceEngine {
             .with_header("Call-ID", reply.call_id().unwrap_or_default())
             .with_header("CSeq", format!("{cseq} BYE"))
             .with_header("Max-Forwards", "70");
-        Ok(Some(msg))
+        Some(msg)
     }
 
     fn build_manscdp_message(&mut self, body: &ManscdpMessage) -> SipProtoResult<SipMessage> {
@@ -306,10 +287,8 @@ impl Gb28181DeviceEngine {
             .with_header(
                 "Via",
                 format!(
-                    "SIP/2.0/{} {}:{};rport;branch=z9hG4bK-dm-{cseq}",
-                    self.cfg.transport,
-                    crate::sip_host(&self.cfg.local_host),
-                    self.cfg.local_port
+                    "SIP/2.0/{} {};rport;branch=z9hG4bK-dm-{cseq}",
+                    self.cfg.transport, self.cfg.local_addr
                 ),
             )
             .with_header(
@@ -323,7 +302,7 @@ impl Gb28181DeviceEngine {
                 "To",
                 format!("<sip:{}@{}>", self.cfg.server_id, self.cfg.server_domain),
             )
-            .with_header("Call-ID", format!("dm-{cseq}@{}", self.cfg.local_host))
+            .with_header("Call-ID", format!("dm-{cseq}@{}", self.cfg.local_addr.ip()))
             .with_header("CSeq", format!("{cseq} MESSAGE"))
             .with_header("Max-Forwards", "70")
             .with_body("Application/MANSCDP+xml", xml))
@@ -576,11 +555,7 @@ impl Gb28181DeviceEngine {
         let offer = Gb28181Sdp::parse(&msg.body)?;
         // Decide before committing a dialog, binding a passive listener or acknowledging the offer.
         let expected = self.cfg.expected_media_ip.to_canonical();
-        let remote_ip = offer
-            .connection_ip
-            .parse::<IpAddr>()
-            .map(|ip| ip.to_canonical());
-        if remote_ip != Ok(expected)
+        if offer.connection_ip.to_canonical() != expected
             || !crate::is_unicast_media_ip(expected)
             || (offer.media_port == 0 && offer.transport != GbMediaTransport::TcpActive)
         {
@@ -606,8 +581,7 @@ impl Gb28181DeviceEngine {
         };
         let media = ActiveDeviceMedia {
             call_id: call_id.to_owned(),
-            remote_ip: expected,
-            remote_port: offer.media_port,
+            remote_addr: SocketAddr::new(expected, offer.media_port),
             transport: answer_transport,
             ssrc_u32,
             ssrc_str: ssrc_str.clone(),
@@ -623,7 +597,7 @@ impl Gb28181DeviceEngine {
         }
         let answer = Gb28181Sdp::new_live(
             self.cfg.channel_id.as_str(),
-            &self.cfg.local_host,
+            self.cfg.local_addr.ip(),
             0,
             answer_transport,
             ssrc_str,
@@ -632,12 +606,7 @@ impl Gb28181DeviceEngine {
         let ok = device_reply(msg, 200, "OK", &self.active_to_tag)
             .with_header(
                 "Contact",
-                format!(
-                    "<sip:{}@{}:{}>",
-                    self.cfg.channel_id,
-                    crate::sip_host(&self.cfg.local_host),
-                    self.cfg.local_port
-                ),
+                format!("<sip:{}@{}>", self.cfg.channel_id, self.cfg.local_addr),
             )
             .with_body("Application/SDP", answer.try_to_wire_string()?);
         self.dialog = Some(DeviceDialog::Answered {
@@ -666,7 +635,7 @@ impl Gb28181DeviceEngine {
         let ssrc_str = media.ssrc_str.clone();
         let answer = Gb28181Sdp::new_live(
             self.cfg.channel_id.as_str(),
-            &self.cfg.local_host,
+            self.cfg.local_addr.ip(),
             local_media_port,
             GbMediaTransport::TcpPassive,
             ssrc_str,
@@ -675,12 +644,7 @@ impl Gb28181DeviceEngine {
         let reply = device_reply(request, 200, "OK", &self.active_to_tag)
             .with_header(
                 "Contact",
-                format!(
-                    "<sip:{}@{}:{}>",
-                    self.cfg.channel_id,
-                    crate::sip_host(&self.cfg.local_host),
-                    self.cfg.local_port
-                ),
+                format!("<sip:{}@{}>", self.cfg.channel_id, self.cfg.local_addr),
             )
             .with_body("Application/SDP", answer.try_to_wire_string()?);
         self.dialog = Some(DeviceDialog::Answered {

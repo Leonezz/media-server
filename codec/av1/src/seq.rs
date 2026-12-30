@@ -357,10 +357,13 @@ pub struct Av1ColorConfig {
     /// Flag indicating that explicit CICP color primaries, transfer characteristics, and matrix coefficients are signaled.
     pub color_description_present: bool,
     /// Eight-bit CICP color primaries code identifying the chromaticity coordinates of the source primaries.
+    #[wire(values = CicpColorPrimaries)]
     pub color_primaries: CicpColorPrimaries,
     /// Eight-bit CICP transfer characteristics code specifying the opto-electronic transfer function.
+    #[wire(values = CicpTransferCharacteristics)]
     pub transfer_characteristics: CicpTransferCharacteristics,
     /// Eight-bit CICP matrix coefficients code defining luma and chroma derivation from RGB (Identity requires 4:4:4).
+    #[wire(values = CicpMatrixCoefficients)]
     pub matrix_coefficients: CicpMatrixCoefficients,
     /// Flag selecting full sample swing (1) over studio swing (0), omitted and inferred true for non-monochrome sRGB identity.
     pub color_range: bool,
@@ -375,19 +378,10 @@ pub struct Av1ColorConfig {
 }
 
 impl Av1ColorConfig {
-    /// The AV1 v1.0.0 §6.4.2 table ends at ICtCp. Preserve later
-    /// assignments as raw reservations when inspecting that bitstream.
-    pub(crate) fn matrix_from_code(code: u8) -> Av1CodecResult<CicpMatrixCoefficients> {
-        Ok(CicpMatrixCoefficients::try_from_u8(code)?.for_h273_2016())
-    }
-
     /// §6.4.1 and §6.4.2. These constraints also apply to configurations
     /// constructed directly, where the syntax-implied values can disagree.
     pub(crate) fn valid_for_profile(self, profile: Av1Profile) -> bool {
         let (sx, sy) = (self.subsampling_x, self.subsampling_y);
-        if self.matrix_coefficients != self.matrix_coefficients.for_h273_2016() {
-            return false;
-        }
         if self.matrix_coefficients == CicpMatrixCoefficients::Identity
             && (sx
                 || sy
@@ -887,7 +881,7 @@ impl Av1SequenceHeader {
                         Ok::<_, Av1CodecError>(CicpTransferCharacteristics::try_from_u8(v as u8)?)
                     })?,
                     b.try_map_bits(cf.matrix_coefficients, 8, |v| {
-                        Av1ColorConfig::matrix_from_code(v as u8)
+                        Ok::<_, Av1CodecError>(CicpMatrixCoefficients::try_from_u8(v as u8)?)
                     })?,
                 )
             } else {

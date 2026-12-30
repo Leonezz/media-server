@@ -84,7 +84,7 @@ pub(super) fn inspect(
     {
         crate::video::trace_av2_ivf(session, record, body)
     } else {
-        (binding.sample)(body, framing, parameters)
+        (binding.sample)(body, framing, parameters.into())
     };
     tree.mount_subtree(payload_id, offset, subtree);
     (raw, tree, error.or(codec_error))

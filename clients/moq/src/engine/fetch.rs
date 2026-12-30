@@ -8,7 +8,10 @@ use std::{
 };
 
 use client_utils::tap::{TapMoqDelivery, TapUnitId, WireTap};
-use moq_adapter::{egress::SubscriptionRange, ingest::ObjectStreamOrder};
+use moq_adapter::{
+    egress::SubscriptionRange,
+    ingest::{MoqIngestEngine, ObjectStreamOrder},
+};
 use moq_formats::{
     loc::LocProperty,
     primitives::{
@@ -20,7 +23,10 @@ use moq_formats::{
         params::{GroupOrder, LocationFilter, MessageParameter},
     },
 };
-use moq_proto::errors::{MoqProtoError, MoqProtoResult};
+use moq_proto::{
+    errors::{MoqProtoError, MoqProtoResult},
+    moqt_engine::{FetchResponseState, fetch_record_location},
+};
 use tokio_util::bytes::Bytes;
 use yams_diagnostics::{ResultExt, frame};
 
@@ -45,8 +51,13 @@ pub(super) fn fill_parameter(
 
 #[derive(Clone, Copy, PartialEq)]
 enum ReadKind {
-    History,
+    History(GroupOrder),
     Fill { subscription: RequestId },
+}
+
+enum AcceptedRead {
+    History(FetchResponseState),
+    Fill(SubscriptionRange),
 }
 
 struct Record {
@@ -91,12 +102,14 @@ struct FetchRequest {
     track: FullTrackName,
     kind: ReadKind,
     filter: LocationFilter,
-    // An accepted fill has a closed range ending no later than the snapshot.
-    accepted: Option<SubscriptionRange>,
+    accepted: Option<AcceptedRead>,
     deadline: Instant,
     early: Vec<Record>,
     bytes: usize,
     stream: StreamEnd,
+    // A REQUEST_UPDATE can request an independent historical range during
+    // live delivery. Only allocate its decoder once media actually arrives.
+    history_decoder: Option<Box<MoqIngestEngine>>,
 }
 
 impl FetchRequest {
@@ -115,6 +128,7 @@ impl FetchRequest {
             early: Vec::new(),
             bytes: 0,
             stream: StreamEnd::Receiving,
+            history_decoder: None,
         }
     }
 }
@@ -188,7 +202,7 @@ impl Fetches {
             // A confirmed Fill that has already ended is waiting only on
             // catalog repair. It no longer has a transport progress timer.
             .filter(|request| {
-                request.kind == ReadKind::History
+                matches!(request.kind, ReadKind::History(_))
                     || request.accepted.is_none()
                     || request.stream == StreamEnd::Receiving
             })
@@ -203,7 +217,8 @@ impl Fetches {
             .filter_map(|(&id, request)| {
                 if self.catalog_recovery == Some(id) {
                     Some((request.deadline, "MSF catalog recovery timeout"))
-                } else if request.accepted.is_none() || request.kind == ReadKind::History {
+                } else if request.accepted.is_none() || matches!(request.kind, ReadKind::History(_))
+                {
                     Some((request.deadline, "FETCH response timeout"))
                 } else {
                     None
@@ -257,6 +272,28 @@ impl Fetches {
             id,
             FetchRequest::new(track, ReadKind::Fill { subscription }, filter, deadline),
         );
+    }
+
+    pub(super) fn independent_decoder(
+        &mut self,
+        id: RequestId,
+        live: &MoqIngestEngine,
+    ) -> Option<&mut MoqIngestEngine> {
+        let request = self.requests.get_mut(&id)?;
+        let ReadKind::Fill { subscription } = request.kind else {
+            return None;
+        };
+        // Initial Fill and object-stream repair hand their prefix to live
+        // delivery. Other update requests have their own codec and clock.
+        if id == subscription || live.uses_object_streams(&request.track) {
+            return None;
+        }
+        Some(
+            request
+                .history_decoder
+                .get_or_insert_with(|| Box::new(live.fork_for_fetch(&request.track)))
+                .as_mut(),
+        )
     }
 
     pub(super) fn remove(&mut self, id: RequestId) -> bool {
@@ -391,7 +428,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             )?;
         self.fetches.requests.insert(
             id,
-            FetchRequest::new(track, ReadKind::History, filter, deadline),
+            FetchRequest::new(track, ReadKind::History(group_order), filter, deadline),
         );
         Ok(())
     }
@@ -549,7 +586,7 @@ impl<T: WireTap> MoqClientEngine<T> {
                 moqt.cancel_request(id);
             }
             for (id, request) in requests {
-                if request.kind == ReadKind::History {
+                if matches!(request.kind, ReadKind::History(_)) {
                     moqt.cancel_request(id);
                 }
             }
@@ -589,7 +626,7 @@ impl<T: WireTap> MoqClientEngine<T> {
                 .saturating_add(size_of_val(properties.as_slice()));
             let subgroup_id = subgroup_id.map(|s| s.0);
             let delivery = match request.kind {
-                ReadKind::History => TapMoqDelivery::Fetch { subgroup_id },
+                ReadKind::History(_) => TapMoqDelivery::Fetch { subgroup_id },
                 ReadKind::Fill { subscription } => TapMoqDelivery::Fill {
                     subscription_id: subscription.0,
                     subgroup_id,
@@ -622,10 +659,10 @@ impl<T: WireTap> MoqClientEngine<T> {
             property_bytes,
             bytes,
         };
-        if let Some((range, standalone)) = ready {
+        if ready {
             // The response and catalog have committed. Only data that really
             // has to wait competes with the live tail for the early-data budget.
-            self.decode_record(now, id, &track, range, standalone, entry);
+            self.decode_record(now, id, &track, entry);
         } else if self.fetches.can_hold(bytes) {
             let request = self.fetches.requests.get_mut(&id).expect("known read");
             request.bytes += bytes;
@@ -645,38 +682,28 @@ impl<T: WireTap> MoqClientEngine<T> {
         let Some(request) = self.fetches.requests.get(&id) else {
             return;
         };
-        if request.kind != ReadKind::History {
+        let ReadKind::History(order) = request.kind else {
             self.fail_protocol("FETCH response for a fill");
             return;
-        }
+        };
         let track = request.track.clone();
-        let range = match largest {
-            Some(_) => {
-                let Some((start, end)) = SubscriptionRange::fetch(request.filter, largest) else {
-                    self.fail_protocol("invalid FETCH response range");
-                    return;
-                };
-                SubscriptionRange::new(LocationFilter::AbsoluteRange { start, end }, None)
-            }
-            // §3.2 permits omission only when the request itself bounds the end.
-            None if matches!(
-                request.filter,
-                LocationFilter::AbsoluteRange { .. } | LocationFilter::AbsoluteGroupRange { .. }
-            ) =>
-            {
-                SubscriptionRange::new(request.filter, None)
-            }
-            None => {
-                self.fail_protocol("unbounded FETCH response omitted LARGEST_OBJECT");
-                return;
-            }
+        let response = match FetchResponseState::try_new(request.filter, order, largest) {
+            Ok(response) => response,
+            Err(error) => return self.fail_history(error),
         };
         if self
             .apply_track_properties(now, &track, id, properties)
             .is_some()
         {
-            self.confirm_read(now, id, range);
+            self.confirm_read(now, id, AcceptedRead::History(response));
         }
+    }
+
+    fn fail_history(&mut self, error: MoqProtoError) {
+        // A standalone session owns this FETCH and its catalog subscription.
+        // Never release a partially retained batch after a protocol failure.
+        self.cancel_pull_requests();
+        self.fail_protocol_error(error);
     }
 
     pub(super) fn accept_fill(
@@ -702,15 +729,18 @@ impl<T: WireTap> MoqClientEngine<T> {
         self.confirm_read(
             now,
             id,
-            SubscriptionRange::new(LocationFilter::AbsoluteRange { start, end }, None),
+            AcceptedRead::Fill(SubscriptionRange::new(
+                LocationFilter::AbsoluteRange { start, end },
+                None,
+            )),
         );
     }
 
-    fn confirm_read(&mut self, now: Instant, id: RequestId, range: SubscriptionRange) {
+    fn confirm_read(&mut self, now: Instant, id: RequestId, accepted: AcceptedRead) {
         let Some(request) = self.fetches.requests.get_mut(&id) else {
             return;
         };
-        request.accepted = Some(range);
+        request.accepted = Some(accepted);
         if let Err(error) = self.fetches.refresh_deadline(now, id, "FETCH completion") {
             self.fail_protocol_error(error);
             return;
@@ -794,21 +824,18 @@ impl<T: WireTap> MoqClientEngine<T> {
         }
     }
 
-    fn ready_read(&self, id: RequestId) -> Option<(SubscriptionRange, bool)> {
-        let request = self.fetches.requests.get(&id)?;
-        let range = request.accepted?;
-        if !self.catalog.is_catalog(&request.track)
-            && (self.ingest.catalog().is_none() || self.catalog_blocked())
-        {
-            return None;
-        }
-        Some((range, request.kind == ReadKind::History))
+    fn ready_read(&self, id: RequestId) -> bool {
+        self.fetches.requests.get(&id).is_some_and(|request| {
+            request.accepted.is_some()
+                && (self.catalog.is_catalog(&request.track)
+                    || (self.ingest.catalog().is_some() && !self.catalog_blocked()))
+        })
     }
 
     fn advance_fetch(&mut self, now: Instant, id: RequestId) {
-        let Some((range, standalone)) = self.ready_read(id) else {
+        if !self.ready_read(id) {
             return;
-        };
+        }
         let request = self.fetches.requests.get_mut(&id).expect("known read");
         let track = request.track.clone();
         // A reset preceding the reply discarded its early records. The
@@ -819,7 +846,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             if self.protocol_failure.is_some() {
                 return;
             }
-            self.decode_record(now, id, &track, range, standalone, entry);
+            self.decode_record(now, id, &track, entry);
         }
         if finished && self.protocol_failure.is_none() {
             self.complete_read(now, id);
@@ -833,7 +860,10 @@ impl<T: WireTap> MoqClientEngine<T> {
         match request.kind {
             ReadKind::Fill { subscription } => {
                 let catalog = self.catalog.is_catalog(&request.track);
-                if catalog && let Some(end) = request.accepted.and_then(|range| range.end()) {
+                if catalog
+                    && let Some(AcceptedRead::Fill(range)) = request.accepted
+                    && let Some(end) = range.end()
+                {
                     self.ingest.note_catalog_gap(end);
                 }
                 let missing = self.ingest.catalog_gap();
@@ -849,7 +879,13 @@ impl<T: WireTap> MoqClientEngine<T> {
                     self.catalog_updated(now, None);
                 }
             }
-            ReadKind::History => {
+            ReadKind::History(_) => {
+                let Some(AcceptedRead::History(response)) = request.accepted else {
+                    unreachable!("only an accepted standalone FETCH can complete");
+                };
+                if let Err(error) = response.finish() {
+                    return self.fail_history(error);
+                }
                 if let Some(batch) = self.fetches.batch.take() {
                     if let Some(moqt) = self.driver.moqt_mut() {
                         self.catalog.cancel(moqt);
@@ -861,40 +897,34 @@ impl<T: WireTap> MoqClientEngine<T> {
         }
     }
 
-    fn decode_record(
-        &mut self,
-        now: Instant,
-        id: RequestId,
-        track: &FullTrackName,
-        range: SubscriptionRange,
-        standalone: bool,
-        entry: Record,
-    ) {
+    fn decode_record(&mut self, now: Instant, id: RequestId, track: &FullTrackName, entry: Record) {
         // A decode error stops media conversion only. Every raw suffix
         // record still has to fit the admitted request before it is retained.
-        let position = match entry.record {
-            FetchObjectRecord::Object {
-                group_id,
-                object_id,
-                ..
-            } => Some(Location {
-                group: group_id,
-                object: object_id,
-            }),
-            FetchObjectRecord::EndOfRange { end, .. } => Some(end),
-            // These markers refer to the preceding, already checked object.
-            FetchObjectRecord::EndOfGroup | FetchObjectRecord::EndOfTrack => None,
-        };
-        if position.is_some_and(|at| !range.permits(at, at)) {
-            if standalone {
-                self.fail_protocol("FETCH record outside requested range");
-            }
+        let Some(accepted) = self
+            .fetches
+            .requests
+            .get_mut(&id)
+            .and_then(|r| r.accepted.as_mut())
+        else {
             return;
-        }
+        };
+        let standalone = match accepted {
+            AcceptedRead::History(response) => {
+                if let Err(error) = response.observe(&entry.record) {
+                    return self.fail_history(error);
+                }
+                true
+            }
+            AcceptedRead::Fill(range) => {
+                if fetch_record_location(&entry.record).is_some_and(|at| !range.permits(at, at)) {
+                    return;
+                }
+                false
+            }
+        };
         if standalone {
             if !self.fetches.charge_history(entry.bytes) {
-                self.fail_protocol("FETCH history limit exceeded");
-                return;
+                return self.fail_history(MoqProtoError::Protocol("FETCH history limit exceeded"));
             }
             let Some(batch) = self.fetches.batch.as_mut() else {
                 return;

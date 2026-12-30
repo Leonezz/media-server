@@ -9,8 +9,9 @@ use codec_common::{
     errors::CodecCommonResult,
     video::{VideoFrameInfo, VideoFrameUnit},
 };
+use codec_vp8::vpcc::VpLevelPolicy;
 use codec_vvc::{VvcAccessUnit, VvcConfig};
-use wire_codec::{ByteReader, WireDecode, WireEncode};
+use wire_codec::{ByteReader, WireDecode, WireEncode, WireEncodeWith};
 
 use super::*;
 use crate::ingest::{IngestDraft, elementary::VvcOrigins};
@@ -179,8 +180,14 @@ fn supplied(config: &VideoConfig) -> CodecCommonResult<Option<Bytes>> {
             .map(WireEncode::encode_to_bytes)
             .transpose()?,
         VideoConfig::Av1(c) => Some(c.av1c.encode_to_bytes()?),
-        VideoConfig::Vp8(c) => Some(c.vpcc.encode_to_bytes()?),
-        VideoConfig::Vp9(c) => Some(c.vpcc.encode_to_bytes()?),
+        VideoConfig::Vp8(c) => Some(
+            c.vpcc
+                .encode_with_to_bytes(VpLevelPolicy::AllowV1_0Undefined)?,
+        ),
+        VideoConfig::Vp9(c) => Some(
+            c.vpcc
+                .encode_with_to_bytes(VpLevelPolicy::AllowV1_0Undefined)?,
+        ),
         // Active parameter snapshots are not a serialized container record.
         VideoConfig::Vvc(_) | VideoConfig::Av2(_) => None,
     })

@@ -10,7 +10,7 @@ use std::{
     net::SocketAddr,
     num::NonZeroUsize,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use client_utils::{
@@ -49,7 +49,7 @@ impl MoqSessionMode {
 ///   `DeliveryDriver` (excludes live-backlog drops, un-flushed items on `Stop`, and
 ///   `SinkClosed`-rejected items).
 /// - `frames_published`: unique `Video` and `Audio` media objects actually submitted to outbound
-///   MOQT streams or datagrams (excludes MSF `catalog` updates, rejected input, frames dropped
+///   MOQT streams (excludes MSF `catalog` updates, rejected input, frames dropped
 ///   while paused or without an active `PublishNamespace` subscriber, and
 ///   frames still queued awaiting `REQUEST_OK` when interrupted by `Stop` or cancellation).
 /// - `bytes_received` / `bytes_sent`: actual QUIC/UDP wire datagram bytes read from or written to
@@ -57,6 +57,13 @@ impl MoqSessionMode {
 ///   and catalog streams, LOC object headers/payloads, ACKs, and terminal `CONNECTION_CLOSE`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MoqSessionReport {
+    /// Sampled before closing the transport. Byte counters also include teardown.
+    pub setup_progress: crate::engine::MoqSetupProgress,
+    /// Normal subscription objects discarded after a newer group was
+    /// committed. Ordered consumers fail explicitly on the first such gap.
+    pub late_objects: u64,
+    /// Bounded evidence for the first such object, independent of wire capture.
+    pub first_late_object: Option<crate::engine::MoqLateObject>,
     pub frames_delivered: u64,
     pub frames_published: u64,
     pub bytes_received: u64,
@@ -168,7 +175,6 @@ pub struct MoqClientConfig {
     /// An omitted GROUP_ORDER uses the publisher's preference.
     pub group_order: Option<GroupOrder>,
     pub publish_mode: MoqPublishMode,
-    pub audio_over_datagram: bool,
 }
 
 impl Default for MoqClientConfig {
@@ -190,7 +196,6 @@ impl Default for MoqClientConfig {
             fill: Some(LocationFilter::RelativeStart { groups: 1 }),
             group_order: None,
             publish_mode: MoqPublishMode::PublishTracks,
-            audio_over_datagram: false,
         }
     }
 }
@@ -437,7 +442,7 @@ impl<T: WireTap> MoqClient<T> {
         let setup_deadline = self.setup_deadline()?;
         let mode = MoqSessionMode::Push {
             publish_mode: self.config.publish_mode,
-            audio_over_datagram: self.config.audio_over_datagram,
+            started_at: SystemTime::now(),
         };
         let mut controls = PendingControls::default();
         let mut session = match await_setup_with_controls(

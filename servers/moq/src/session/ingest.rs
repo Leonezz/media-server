@@ -8,27 +8,28 @@ use std::{
 use moq_adapter::{
     egress::MoqStandardTrackKind,
     errors::MoqAdapterError,
-    ingest::{DEFAULT_MAX_EXPECTED_TRACKS, MoqIngestEngine, MoqIngestItem, ObjectStreamOrder},
+    ingest::{
+        DEFAULT_MAX_EXPECTED_TRACKS, MoqIngestEngine, MoqIngestItem, MoqIngestObject,
+        ObjectStreamOrder,
+    },
 };
 use moq_formats::{
     codec_id::WebCodecsCodec,
     loc::{LocProperty, decode_track_properties},
     primitives::{
-        FullTrackName, GroupId, Location, ObjectId, RequestId, SubscriberPriority, TrackAlias,
-        TrackNamespace,
+        FullTrackName, GroupId, Location, RequestId, SubscriberPriority, TrackAlias, TrackNamespace,
     },
     transport::{
         error_codes::RequestErrorCode,
         kvp::RawKeyValuePair,
         messages::PublishRequest,
-        params::{MessageParameter, TrackPropertySummary},
+        params::{GroupOrder, MessageParameter, TrackPropertySummary},
     },
 };
 use moq_proto::moqt_engine::MoqtSessionEngine;
 use server_utils::auth::Grant;
 use stream_center::events::Publication;
 use stream_types::PublicationId;
-use tokio_util::bytes::Bytes;
 use yams_diagnostics::{Diagnostic, FailureCount, log_failure, typed_causes};
 
 use crate::obs::MoqTrackSnapshot;
@@ -37,6 +38,7 @@ mod delivery;
 use delivery::{CatalogWait, Track};
 
 pub(super) struct TrackProperties {
+    default_group_order: GroupOrder,
     dynamic_groups: bool,
     loc: Vec<LocProperty>,
 }
@@ -186,6 +188,7 @@ impl Ingest {
         }
         let loc = decode_track_properties(pairs).map_err(|_| RequestErrorCode::MalformedTrack)?;
         Ok(TrackProperties {
+            default_group_order: properties.default_group_order,
             dynamic_groups: properties.dynamic_groups,
             loc,
         })
@@ -208,8 +211,12 @@ impl Ingest {
         {
             return Err(RequestErrorCode::NotSupported);
         }
-        if self.tracks.values().filter(|t| !t.is_subscribed()).count() >= MAX_PUBLISHED_TRACKS
-            || !self.depackager.expect_track_at(&request.track, now)
+        let order = request
+            .group_order()
+            .unwrap_or(properties.default_group_order);
+        if !self
+            .depackager
+            .begin_publish_at(request.request_id, &request.track, order, now)
         {
             return Err(RequestErrorCode::ExcessiveLoad);
         }
@@ -217,7 +224,7 @@ impl Ingest {
             .depackager
             .set_track_properties(&request.track, &properties.loc)
             .map_err(|_| {
-                self.depackager.discard_pending_track(&request.track);
+                self.depackager.end_publish(request.request_id);
                 RequestErrorCode::MalformedTrack
             })?;
         // The catalog may have arrived under a grant for the catalog alone.
@@ -255,7 +262,12 @@ impl Ingest {
         if let Some(position) = self.order.retire(request_id) {
             self.report_gap(request_id, position);
         }
-        let dropped = self.depackager.discard_pending_track(&track.name);
+        let dropped = if track.is_subscribed() {
+            self.depackager.reset_media_sequence(&track.name);
+            self.depackager.discard_pending_track(&track.name)
+        } else {
+            self.depackager.end_publish(request_id).unwrap_or_default()
+        };
         self.track_stats.remove(&track.name);
         if dropped > 0
             && let Some(count) = self.discarded_tracks.record()
@@ -409,19 +421,24 @@ impl Ingest {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn push_object(
         &mut self,
         moqt: &mut MoqtSessionEngine,
         now: Instant,
+        request_id: RequestId,
         track: FullTrackName,
         alias: TrackAlias,
-        group_id: GroupId,
-        object_id: ObjectId,
-        properties: &[LocProperty],
-        payload: Bytes,
+        object: MoqIngestObject<'_>,
     ) {
-        if moqt.is_closed() {
+        let Location {
+            group: group_id,
+            object: object_id,
+        } = object.location;
+        let Some(channel) = self.tracks.get(&request_id) else {
+            return;
+        };
+        let subscribed = channel.is_subscribed();
+        if moqt.is_closed() || channel.name != track {
             return;
         }
         if track.namespace != self.namespace || track.name_str().is_none() {
@@ -435,7 +452,7 @@ impl Ingest {
             stat.groups_rx += 1;
         }
         stat.objects_rx += 1;
-        stat.bytes_rx += payload.len() as u64;
+        stat.bytes_rx += object.payload.len() as u64;
 
         let is_catalog = track.name == FullTrackName::CATALOG_TRACK_NAME;
         if !is_catalog {
@@ -452,9 +469,14 @@ impl Ingest {
         } else {
             HashSet::new()
         };
-        let result = self
-            .depackager
-            .on_media_object_at(now, &track, group_id, object_id, properties, payload);
+        let result = if subscribed {
+            // send_server_subscribe explicitly requests ascending groups.
+            self.depackager
+                .on_transport_object_at(now, &track, GroupOrder::Ascending, object)
+        } else {
+            self.depackager
+                .on_publish_object_at(now, request_id, object)
+        };
         yams_diagnostics::log_samples!(self.depackager.take_diagnostics());
         if is_catalog {
             self.expire_pending(now);
@@ -491,7 +513,7 @@ impl Ingest {
                         "moq.ingest",
                         &error,
                         error.reason(),
-                        "invalid MoQ object dropped",
+                        "MoQ media object dropped",
                         publication_id = tracing::field::display(self.publication.id()),
                         alias = alias.0,
                         group_id = group_id.0,

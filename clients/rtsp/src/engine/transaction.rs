@@ -353,6 +353,10 @@ impl RtspClientEngine {
     ) -> RtspClientResult<()> {
         let start = self.out_buf.len();
         self.codec.encode(message, &mut self.out_buf)?;
+        if let Err(error) = self.check_output_budget(0, true) {
+            self.out_buf.truncate(start);
+            return Err(error);
+        }
         if start == 0 && !self.out_buf.is_empty() {
             self.pending_write_since = Some(now);
         }

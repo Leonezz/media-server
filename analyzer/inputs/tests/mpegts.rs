@@ -1,6 +1,8 @@
 //! Integration tests for MPEG-TS (188B) and M2TS (192B) ingestion, WireInspect,
 //! multi-packet AVC/HEVC/Opus/AAC/MP3/AC-3 indexing, RTP MP2T grafting, and lineage.
 
+#[path = "mpegts/parameters.rs"]
+mod parameters;
 #[path = "mpegts/vvc_fixture.rs"]
 mod vvc_fixture;
 #[path = "mpegts/vvc_temporal.rs"]
@@ -811,29 +813,36 @@ fn issue_439_delivered_ts_frame_errors_multipart_pes_opus_hdr_and_monotonic_epoc
 }
 
 fn packet_strides(raw: &[u8]) -> impl Iterator<Item = Bytes> {
+    [
+        TS_PACKET_LEN,
+        M2TS_PACKET_LEN,
+        mpegts_formats::TS_204_PACKET_LEN,
+    ]
+    .into_iter()
+    .map(move |stride| with_stride(raw, stride))
+}
+
+fn with_stride(raw: &[u8], stride: usize) -> Bytes {
     use mpegts_formats::{TS_204_PACKET_LEN, Ts204Packet};
-    [TS_PACKET_LEN, M2TS_PACKET_LEN, TS_204_PACKET_LEN]
-        .into_iter()
-        .map(move |stride| {
-            let mut wire = BytesMut::new();
-            for (i, bytes) in raw.as_chunks::<TS_PACKET_LEN>().0.iter().enumerate() {
-                let packet = TsPacket::decode_exact(Bytes::copy_from_slice(bytes)).unwrap();
-                match stride {
-                    M2TS_PACKET_LEN => M2tsPacket {
-                        copy_permission_indicator: 0,
-                        arrival_time_stamp: i as u32 * 1000,
-                        packet,
-                    }
-                    .encode(&mut ByteWriter::new(&mut wire))
-                    .unwrap(),
-                    TS_204_PACKET_LEN => Ts204Packet { packet }
-                        .encode(&mut ByteWriter::new(&mut wire))
-                        .unwrap(),
-                    _ => wire.extend_from_slice(bytes),
-                }
+
+    let mut wire = BytesMut::new();
+    for (i, bytes) in raw.as_chunks::<TS_PACKET_LEN>().0.iter().enumerate() {
+        let packet = TsPacket::decode_exact(Bytes::copy_from_slice(bytes)).unwrap();
+        match stride {
+            M2TS_PACKET_LEN => M2tsPacket {
+                copy_permission_indicator: 0,
+                arrival_time_stamp: i as u32 * 1000,
+                packet,
             }
-            wire.freeze()
-        })
+            .encode(&mut ByteWriter::new(&mut wire))
+            .unwrap(),
+            TS_204_PACKET_LEN => Ts204Packet { packet }
+                .encode(&mut ByteWriter::new(&mut wire))
+                .unwrap(),
+            _ => wire.extend_from_slice(bytes),
+        }
+    }
+    wire.freeze()
 }
 
 #[test]

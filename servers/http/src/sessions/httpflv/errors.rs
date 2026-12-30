@@ -1,5 +1,6 @@
 use std::io;
 
+use codec_common::audio::AudioCodecCommon;
 use flv_adapter::errors::FlvAdapterError;
 use flv_formats::errors::FLVError;
 use stream_center::errors::StreamCenterError;
@@ -15,6 +16,12 @@ pub enum HttpFlvSessionError {
     Forbidden,
     #[error("no compatible tracks for this FLV mode")]
     NoCompatibleTracks,
+    #[error("standard FLV cannot carry {0:?} audio, use flv=enhanced or tracks=video for AVC only")]
+    UnsupportedStandardAudio(AudioCodecCommon),
+    #[error(
+        "{0:?} audio arrived after the video-only FLV header, reconnect or select tracks=video"
+    )]
+    LateAudioTrack(AudioCodecCommon),
     #[context]
     #[error("timed out waiting for stream center response")]
     ControlTimeout,

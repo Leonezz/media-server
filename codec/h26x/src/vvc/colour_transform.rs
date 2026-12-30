@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use wire_codec::{
     BitCursor, WireCodecError, WireCodecResult, WireSchema,
-    cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
+    cicp::{CicpColorPrimaries, CicpMatrixCoefficientsV4, CicpTransferCharacteristics},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
@@ -60,14 +60,23 @@ pub struct VvcColourTransformSignal {
     /// Coded range of the remapped picture.
     pub colour_transform_full_range_flag: bool,
     /// Primaries of the remapped picture.
-    #[wire(reference(spec=media_standards::H273_V4,clause="Table 2",role=value_table))]
+    #[wire(
+        values = wire_codec::cicp::CicpColorPrimariesV4,
+        reference(spec = media_standards::H273_V4, clause = "Table 2", role = value_table),
+    )]
     pub colour_transform_primaries: CicpColorPrimaries,
     /// Transfer function of the remapped picture.
-    #[wire(reference(spec=media_standards::H273_V4,clause="Table 3",role=value_table))]
+    #[wire(
+        values = wire_codec::cicp::CicpTransferCharacteristicsV4,
+        reference(spec = media_standards::H273_V4, clause = "Table 3", role = value_table),
+    )]
     pub colour_transform_transfer_function: CicpTransferCharacteristics,
     /// Colour matrix of the remapped picture.
-    #[wire(reference(spec=media_standards::H273_V4,clause="Table 4",role=value_table))]
-    pub colour_transform_matrix_coefficients: CicpMatrixCoefficients,
+    #[wire(
+        values = wire_codec::cicp::CicpMatrixCoefficientsV4,
+        reference(spec = media_standards::H273_V4, clause = "Table 4", role = value_table),
+    )]
+    pub colour_transform_matrix_coefficients: CicpMatrixCoefficientsV4,
 }
 
 impl VvcColourTransformInfo {
@@ -216,9 +225,11 @@ impl VvcColourTransformSignal {
                 f.colour_transform_matrix_coefficients,
                 8,
                 |v| {
-                    CicpMatrixCoefficients::from_u8_opt(v as u8).ok_or(WireCodecError::InvalidData(
-                        "forbidden colour transform matrix coefficients",
-                    ))
+                    CicpMatrixCoefficientsV4::from_u8_opt(v as u8).ok_or(
+                        WireCodecError::InvalidData(
+                            "forbidden colour transform matrix coefficients",
+                        ),
+                    )
                 },
             )?,
         })

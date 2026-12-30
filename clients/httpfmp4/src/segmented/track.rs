@@ -153,13 +153,28 @@ impl MediaProgress {
     }
 }
 
-/// A picture buffered until timeline or stream EOF still belongs to the
-/// response that carried it. Preserve its original overlap and switch gates
-/// separately from the latest committed media positions.
+/// State that follows a TS demuxer across response boundaries. A buffered
+/// VVC picture keeps its own overlap gates. AVC and HEVC configurations
+/// stay staged until a picture names their exact publication packet.
 #[derive(Default)]
 pub struct MpegTsVideoTail {
     after: Option<VideoProgress>,
     switch_entry: Option<i128>,
+    // A configuration may be complete long before its first timed picture.
+    // Keep only the latest, with the original frame sequence for lineage.
+    configuration: Option<(u64, SequencedMediaFrame)>,
+    /// A decoder may still hold a previous rendition's configuration. Its
+    /// first accepted replacement picture must install a local one.
+    needs_configuration: bool,
+}
+
+impl MpegTsVideoTail {
+    pub fn new_rendition() -> Self {
+        Self {
+            needs_configuration: true,
+            ..Self::default()
+        }
+    }
 }
 
 /// Only compare against positions committed *before* this response. A response
@@ -222,7 +237,7 @@ impl<'a> SegmentContinuation<'a> {
     }
 
     pub(super) fn resume_video_tail(&mut self) {
-        if let Some(tail) = self.ts_tail.take() {
+        if let Some(tail) = &self.ts_tail {
             self.after.video = tail.after;
             self.switch_entered = tail.switch_entry.is_some();
             self.switch_entry_source_dts = tail.switch_entry.unwrap_or_default();
@@ -259,10 +274,22 @@ impl<'a> SegmentContinuation<'a> {
         }
     }
 
-    fn stage_inband_config(&mut self, item: SequencedMediaFrame) -> Result<(), Mp4AdapterError> {
+    fn stage_inband_config(
+        &mut self,
+        item: SequencedMediaFrame,
+        video_config_packet: Option<u64>,
+    ) -> Result<(), Mp4AdapterError> {
         match item.frame {
             MediaFrame::VideoConfig { timestamp_nano, .. } => {
                 let _ = shift_timestamp_ns(timestamp_nano, self.timestamp_shift_ns)?;
+                if let Some(tail) = &mut self.ts_tail {
+                    if let Some(packet) = video_config_packet {
+                        self.pending_inband_video_cfg = None;
+                        tail.configuration = Some((packet, item));
+                        return Ok(());
+                    }
+                    tail.configuration = None;
+                }
                 self.pending_inband_video_cfg = Some(item);
             }
             MediaFrame::AudioConfig { timestamp_nano, .. } => {
@@ -272,6 +299,29 @@ impl<'a> SegmentContinuation<'a> {
             _ => {}
         }
         Ok(())
+    }
+
+    fn take_video_config(
+        &mut self,
+        video_config_packet: Option<u64>,
+    ) -> HttpFmp4ClientResult<Option<SequencedMediaFrame>> {
+        let Some(tail) = &mut self.ts_tail else {
+            return Ok(self.pending_inband_video_cfg.take());
+        };
+        let config = if let Some((packet, config)) = tail.configuration.take() {
+            // A PMT can reassign even the same PID to a new parameter table.
+            (Some(packet) == video_config_packet).then_some(config)
+        } else {
+            self.pending_inband_video_cfg.take()
+        };
+        if tail.needs_configuration && config.is_none() {
+            return Err(mpegts_adapter::MpegTsAdapterError::MissingCodecConfig(
+                "video parameter sets for the selected rendition",
+            )
+            .into());
+        }
+        tail.needs_configuration = false;
+        Ok(config)
     }
 
     #[cfg(test)]
@@ -599,13 +649,18 @@ impl AccessPointProbe {
 
 /// Borrow the selected track for exactly one response. Track selection and
 /// recovery policy stay with its protocol engine.
-pub struct TrackInput<'a> {
+pub struct TrackResponse<'a> {
     pub primary: bool,
     pub require_complete: bool,
     pub continuation: SegmentContinuation<'a>,
     pub demux: &'a mut HttpFmp4DemuxEngine,
-    pub sequencer: &'a mut TapSequencer,
     pub awaiting_video_keyframe: &'a mut bool,
+}
+
+/// Both tracks share one transport/frame sequence and one session chunk count.
+pub struct TrackInput<'a> {
+    pub track: TrackResponse<'a>,
+    pub sequencer: &'a mut TapSequencer,
     pub chunk_counter: Option<&'a mut u64>,
 }
 
@@ -617,13 +672,26 @@ impl TrackInput<'_> {
         tap: &mut T,
         out: &mut Vec<SequencedMediaFrame>,
     ) -> HttpFmp4ClientResult<()> {
+        self.track.push(bytes, now, self.sequencer, tap, out)
+    }
+}
+
+impl TrackResponse<'_> {
+    pub(super) fn push<T: WireTap>(
+        &mut self,
+        bytes: &[u8],
+        now: Instant,
+        sequencer: &mut TapSequencer,
+        tap: &mut T,
+        out: &mut Vec<SequencedMediaFrame>,
+    ) -> HttpFmp4ClientResult<()> {
         let initial = out.len();
         let init_before = self.demux.init_boxes_received();
         self.demux.set_mpegts_strict_cc(self.require_complete);
         let decoded = self.demux.push_bytes_with_sequencer(
             bytes,
             now,
-            self.sequencer,
+            sequencer,
             self.continuation.discontinuity_sequence,
             tap,
             out,
@@ -631,20 +699,12 @@ impl TrackInput<'_> {
         self.process_decoded_batch(initial, init_before, decoded, now, out)
     }
 
-    /// Flush completed or unbounded PES packets at an HLS segment/part EOF before committing progress.
-    pub fn finish_segment<T: WireTap>(
-        &mut self,
-        now: Instant,
-        tap: &mut T,
-        out: &mut Vec<SequencedMediaFrame>,
-    ) -> HttpFmp4ClientResult<()> {
-        self.finish_mpegts(MpegTsBoundary::Segment, now, tap, out)
-    }
-
+    /// Differentiate a segment's trailing PES from a completed timeline or stream.
     pub(super) fn finish_mpegts<T: WireTap>(
         &mut self,
         boundary: MpegTsBoundary,
         now: Instant,
+        sequencer: &mut TapSequencer,
         tap: &mut T,
         out: &mut Vec<SequencedMediaFrame>,
     ) -> HttpFmp4ClientResult<()> {
@@ -657,7 +717,7 @@ impl TrackInput<'_> {
             boundary,
             self.continuation.discontinuity_sequence,
             now,
-            self.sequencer,
+            sequencer,
             tap,
             out,
         );
@@ -679,7 +739,7 @@ impl TrackInput<'_> {
         let trailing_discontinuity = self.demux.take_discontinuity() && !audio_only;
 
         let in_mdat = self.demux.last_batch_in_mdat();
-        let after_disc = self.demux.last_batch_after_discontinuity();
+        let ts_frames = self.demux.last_batch_ts_frames();
         let active = self.continuation.active();
         let saved_pending = (
             self.continuation.pending,
@@ -692,7 +752,8 @@ impl TrackInput<'_> {
         let raw_batch = out.split_off(initial);
 
         for (rel_idx, mut item) in raw_batch.into_iter().enumerate() {
-            if after_disc.get(rel_idx).copied().unwrap_or(false) && !audio_only {
+            let ts = ts_frames.get(rel_idx).copied().unwrap_or_default();
+            if ts.after_discontinuity && !audio_only {
                 *self.awaiting_video_keyframe = true;
             }
             let from_mdat = in_mdat.get(rel_idx).copied().unwrap_or(false);
@@ -702,7 +763,10 @@ impl TrackInput<'_> {
                     MediaFrame::VideoConfig { .. } | MediaFrame::AudioConfig { .. }
                 )
             {
-                if let Err(err) = self.continuation.stage_inband_config(item) {
+                if let Err(err) = self
+                    .continuation
+                    .stage_inband_config(item, ts.video_config_packet)
+                {
                     (
                         self.continuation.pending,
                         self.continuation.switch_entered,
@@ -759,7 +823,10 @@ impl TrackInput<'_> {
             }
             match &item.frame {
                 MediaFrame::Video { .. } => {
-                    if let Some(mut cfg_item) = self.continuation.pending_inband_video_cfg.take() {
+                    if let Some(mut cfg_item) = self
+                        .continuation
+                        .take_video_config(ts.video_config_packet)?
+                    {
                         cfg_item
                             .frame
                             .set_decode_timestamp_ns(item.frame.get_decode_timestamp_ns());
@@ -785,7 +852,7 @@ impl TrackInput<'_> {
                 *self.awaiting_video_keyframe = false;
             }
         }
-        if trailing_discontinuity && !after_disc.iter().any(|&flag| flag) {
+        if trailing_discontinuity && !ts_frames.iter().any(|frame| frame.after_discontinuity) {
             *self.awaiting_video_keyframe = true;
         }
         if self.continuation.active() {
@@ -970,12 +1037,12 @@ mod tests {
         cfg_item.frame.set_decode_timestamp_ns(500_000_000);
         let mut progress = MediaProgress::default();
         let mut cont = SegmentContinuation::resume_at(&mut progress, 250_000_000);
-        cont.stage_inband_config(cfg_item.clone()).unwrap();
+        cont.stage_inband_config(cfg_item.clone(), None).unwrap();
         assert!(cont.pending_inband_video_cfg.is_some());
 
         for bad_shift in [i128::MAX, i128::MIN, i128::from(u64::MAX)] {
             let mut cont = SegmentContinuation::resume_at(&mut progress, bad_shift);
-            assert!(cont.stage_inband_config(cfg_item.clone()).is_err());
+            assert!(cont.stage_inband_config(cfg_item.clone(), None).is_err());
             assert!(cont.pending_inband_video_cfg.is_none());
         }
     }
@@ -1148,12 +1215,14 @@ mod tests {
             let mut awaiting_kf = true;
             let mut out = Vec::new();
             let mut input = TrackInput {
-                primary: true,
-                require_complete: true,
-                continuation: SegmentContinuation::resume_at(&mut progress, 250_000_000),
-                demux: &mut demux,
+                track: TrackResponse {
+                    primary: true,
+                    require_complete: true,
+                    continuation: SegmentContinuation::resume_at(&mut progress, 250_000_000),
+                    demux: &mut demux,
+                    awaiting_video_keyframe: &mut awaiting_kf,
+                },
                 sequencer: &mut seq,
-                awaiting_video_keyframe: &mut awaiting_kf,
                 chunk_counter: None,
             };
             if traced {
@@ -1197,13 +1266,15 @@ mod tests {
         let mut out = vec![sentinel];
         let mut tap = NoopTap;
         let mut bad_input = TrackInput {
-            primary: true,
-            require_complete: true,
-            continuation: SegmentContinuation::resume_at(&mut progress, i128::MAX)
-                .with_access_point_probe(&mut probe),
-            demux: &mut demux,
+            track: TrackResponse {
+                primary: true,
+                require_complete: true,
+                continuation: SegmentContinuation::resume_at(&mut progress, i128::MAX)
+                    .with_access_point_probe(&mut probe),
+                demux: &mut demux,
+                awaiting_video_keyframe: &mut awaiting_kf,
+            },
             sequencer: &mut seq,
-            awaiting_video_keyframe: &mut awaiting_kf,
             chunk_counter: None,
         };
         assert!(bad_input.push(&wire, now, &mut tap, &mut out).is_err());
@@ -1632,12 +1703,14 @@ mod tests {
         demux.push_bytes(&init, now, &mut tap, &mut out).unwrap();
         out.clear();
         let mut lead_input = TrackInput {
-            primary: true,
-            require_complete: true,
-            continuation: SegmentContinuation::resume_at(&mut progress, -3_000_000_000),
-            demux: &mut demux,
+            track: TrackResponse {
+                primary: true,
+                require_complete: true,
+                continuation: SegmentContinuation::resume_at(&mut progress, -3_000_000_000),
+                demux: &mut demux,
+                awaiting_video_keyframe: &mut awaiting_kf,
+            },
             sequencer: &mut seq,
-            awaiting_video_keyframe: &mut awaiting_kf,
             chunk_counter: None,
         };
         lead_input.push(&frags[0], now, &mut tap, &mut out).unwrap();
@@ -1660,12 +1733,14 @@ mod tests {
 
         let full_seg: Vec<u8> = frags.iter().flat_map(|b| b.iter().copied()).collect();
         let mut dedup_input = TrackInput {
-            primary: true,
-            require_complete: false,
-            continuation: SegmentContinuation::resume(&mut progress),
-            demux: &mut demux,
+            track: TrackResponse {
+                primary: true,
+                require_complete: false,
+                continuation: SegmentContinuation::resume(&mut progress),
+                demux: &mut demux,
+                awaiting_video_keyframe: &mut awaiting_kf,
+            },
             sequencer: &mut seq,
-            awaiting_video_keyframe: &mut awaiting_kf,
             chunk_counter: None,
         };
         dedup_input
@@ -1717,15 +1792,18 @@ mod tests {
         out.push(p_frame);
         demux.set_batch_flags_for_test(vec![false, false], vec![false, true]);
         let mut input = TrackInput {
-            primary: true,
-            require_complete: false,
-            continuation: SegmentContinuation::resume(&mut progress),
-            demux: &mut demux,
+            track: TrackResponse {
+                primary: true,
+                require_complete: false,
+                continuation: SegmentContinuation::resume(&mut progress),
+                demux: &mut demux,
+                awaiting_video_keyframe: &mut awaiting_kf,
+            },
             sequencer: &mut seq,
-            awaiting_video_keyframe: &mut awaiting_kf,
             chunk_counter: None,
         };
         input
+            .track
             .process_decoded_batch(0, 0, Ok(()), now, &mut out)
             .unwrap();
         // IDR passes, post-loss P-frame is gated and re-arms awaiting_video_keyframe.

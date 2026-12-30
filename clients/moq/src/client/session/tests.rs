@@ -15,7 +15,7 @@ async fn bind_failure_keeps_the_os_error_but_not_the_media_target() {
     let address = occupied.local_addr().unwrap();
     let client = MoqClient::new(MoqClientConfig {
         bind_address: Some(address),
-        ..Default::default()
+        ..MoqClientConfig::default().with_pinned_sha256_hashes(vec!["01".repeat(32)])
     });
     let error = client
         .fetch(
@@ -27,7 +27,9 @@ async fn bind_failure_keeps_the_os_error_but_not_the_media_target() {
         .await
         .expect_err("address is already bound");
     assert_eq!(
-        find_source::<std::io::Error>(&error).unwrap().kind(),
+        find_source::<std::io::Error>(&error)
+            .unwrap_or_else(|| panic!("expected a UDP bind error, got {error:?}"))
+            .kind(),
         std::io::ErrorKind::AddrInUse
     );
     let report = DiagnosticReport::capture(&error);
@@ -138,6 +140,34 @@ async fn publication_timeout_closes_quic_while_waiting_for_setup() {
         client.push(url, rx, None).await.map(drop)
     })
     .await;
+}
+
+#[tokio::test]
+async fn stopping_before_quic_handshake_reports_wire_progress_without_media() {
+    use crate::engine::MoqSetupProgress;
+    use client_utils::sink::ClientControl;
+
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("moqt://{}/moq/live/stalled", socket.local_addr().unwrap());
+    let client =
+        MoqClient::new(MoqClientConfig::default().with_pinned_sha256_hashes(vec!["01".repeat(32)]));
+    let (stop, commands) = mpsc::channel(1);
+    let (frames, _rx) = mpsc::channel(1);
+    let observe_initial = async {
+        let mut buf = [0; DATAGRAM_CAPACITY];
+        let len = socket.recv(&mut buf).await.unwrap();
+        stop.send(ClientControl::Stop).await.unwrap();
+        len
+    };
+    let (len, result) = tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::join!(observe_initial, client.pull(&url, frames, Some(commands)))
+    })
+    .await
+    .unwrap();
+    let report = result.unwrap();
+    assert_eq!(report.setup_progress, MoqSetupProgress::Connecting);
+    assert!(len > 0 && report.bytes_sent >= len as u64);
+    assert_eq!((report.frames_delivered, report.bytes_received), (0, 0));
 }
 
 #[tokio::test]

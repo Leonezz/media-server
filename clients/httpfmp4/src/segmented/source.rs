@@ -41,7 +41,7 @@ pub enum ResourceResponse<B> {
 }
 
 impl<B> ResourceResponse<B> {
-    pub(super) fn into_manifest(self) -> HttpFmp4ClientResult<(Url, B)> {
+    pub(super) fn into_complete(self) -> HttpFmp4ClientResult<(Url, B)> {
         let status = match self {
             Self::Complete { final_url, body } => return Ok((final_url, body)),
             Self::Range(_) => 206,
@@ -55,18 +55,18 @@ pub trait ResourceBody: Send {
     fn next_chunk(&mut self) -> impl Future<Output = ClientUtilsResult<Option<Bytes>>> + Send;
 }
 
-/// Static HTTP playlists still use CMAF playback rules. Only an explicit
-/// recording reader may retain unsupported descriptions for inspection.
+/// Playback admits the codec profiles selected for the current protocol.
+/// Only a recording reader may retain other descriptions for inspection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SegmentPurpose {
-    CmafPlayback,
+    Playback,
     RecordingInspection,
 }
 
 impl SegmentPurpose {
-    pub fn demux(self, config: Fmp4StreamDemuxConfig) -> HttpFmp4DemuxEngine {
+    pub fn dash_demux(self, config: Fmp4StreamDemuxConfig) -> HttpFmp4DemuxEngine {
         match self {
-            Self::CmafPlayback => HttpFmp4DemuxEngine::new_cmaf(config),
+            Self::Playback => HttpFmp4DemuxEngine::new_dash(config),
             Self::RecordingInspection => HttpFmp4DemuxEngine::new_recording(config),
         }
     }
@@ -74,7 +74,7 @@ impl SegmentPurpose {
     /// Demux engine that auto-detects ISO BMFF/CMAF or MPEG-TS segments (used by HLS).
     pub fn hls_demux(self, config: Fmp4StreamDemuxConfig) -> HttpFmp4DemuxEngine {
         match self {
-            Self::CmafPlayback => HttpFmp4DemuxEngine::new_hls_auto(config, true),
+            Self::Playback => HttpFmp4DemuxEngine::new_hls_auto(config, true),
             Self::RecordingInspection => HttpFmp4DemuxEngine::new_hls_auto(config, false),
         }
     }
@@ -84,11 +84,13 @@ impl SegmentPurpose {
     }
 }
 
-pub trait SegmentSource<T: WireTap>: Send {
+/// A source can open two independent resources for active DASH tracks.
+/// A response body owns its read cursor after the headers have been accepted.
+pub trait SegmentSource<T: WireTap>: Send + Sync {
     type Body: ResourceBody;
 
     fn fetch(
-        &mut self,
+        &self,
         request: ResourceRequest<'_>,
         tap: Arc<Mutex<T>>,
     ) -> impl Future<Output = ClientUtilsResult<ResourceResponse<Self::Body>>> + Send;
@@ -98,7 +100,7 @@ pub trait SegmentSource<T: WireTap>: Send {
     }
 
     fn purpose(&self) -> SegmentPurpose {
-        SegmentPurpose::CmafPlayback
+        SegmentPurpose::Playback
     }
 }
 
@@ -116,7 +118,7 @@ impl<B: HttpClientBackend, T: WireTap> SegmentSource<T> for HttpClient<B> {
     }
 
     async fn fetch(
-        &mut self,
+        &self,
         request: ResourceRequest<'_>,
         tap: Arc<Mutex<T>>,
     ) -> ClientUtilsResult<ResourceResponse<Self::Body>> {

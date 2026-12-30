@@ -11,18 +11,18 @@ use std::{
     time::Instant,
 };
 
-use moq_adapter::egress::{SubscriptionRange, SubscriptionSettings};
+use moq_adapter::egress::{FillSettings, SubscriptionRange, SubscriptionSettings};
 use moq_formats::{
     primitives::{FullTrackName, Location, PublisherPriority, RequestId, TrackAlias},
     transport::{
-        error_codes::{PublishDoneCode, RequestErrorCode},
+        error_codes::{PublishDoneCode, RequestErrorCode, StreamResetErrorCode},
         messages::{PublishStateNotifyMessage, RequestUpdateMessage},
-        params::{LocationFilter, MessageParameter, TrackPropertySummary},
+        params::{GroupOrder, LocationFilter, MessageParameter, TrackPropertySummary},
     },
 };
 use moq_quinn_proto::StreamId;
 
-use super::{MAX_PENDING_STREAMS, MoqtSessionEngine};
+use super::{MAX_PENDING_STREAMS, MoqtSessionEngine, MoqtSessionEvent, ObjectEvent, ObjectMode};
 use crate::errors::{MoqProtoError, MoqProtoResult};
 pub(super) use delivery::OutboundDelivery;
 pub(super) use inbound::{LiveObject, SubgroupRecipients};
@@ -62,13 +62,15 @@ pub(super) struct Subscription {
     role: Role,
     phase: Phase,
     settings: SubscriptionSettings,
+    // An explicit Ascending must still win over a Descending track default.
+    uses_publisher_order: bool,
     // Resolve relative filters against the acceptance snapshot once. A
     // later status notification or a fill must not move the live boundary.
     live: SubscriptionRange,
     dynamic_groups: bool,
     default_priority: PublisherPriority,
     largest: Option<Location>,
-    initial_fill: Option<LocationFilter>,
+    initial_fill: Option<FillSettings>,
     sent: VecDeque<SentUpdate>,
     received: VecDeque<(RequestUpdateMessage, Option<RequestErrorCode>)>,
     // Stream IDs are retained only while their owner is still processing them.
@@ -84,6 +86,22 @@ struct SentUpdate {
 }
 
 impl Subscription {
+    fn apply_track_properties(&mut self, properties: &TrackPropertySummary) {
+        if self.uses_publisher_order {
+            self.settings.order = properties.default_group_order;
+        }
+        self.dynamic_groups = properties.dynamic_groups;
+        self.default_priority = properties.default_publisher_priority;
+    }
+
+    pub(super) fn alias(&self) -> Option<TrackAlias> {
+        self.phase.alias()
+    }
+
+    pub(super) fn group_order(&self) -> GroupOrder {
+        self.settings.order
+    }
+
     pub(super) fn deadline(&self) -> Option<Instant> {
         match self.phase {
             Phase::Draining(_, _, _, deadline) if self.open.is_empty() => Some(deadline),
@@ -104,15 +122,23 @@ impl MoqtSessionEngine {
             return Err(MoqProtoError::RequestUnavailable);
         }
         let settings = SubscriptionSettings::from_parameters(params);
-        let fill = settings.fill(params.iter().find_map(|p| match p {
+        let explicit_order = |scope: &[MessageParameter]| {
+            scope
+                .iter()
+                .any(|p| matches!(p, MessageParameter::GroupOrder(_)))
+        };
+        let uses_publisher_order = !explicit_order(params);
+        let nested = params.iter().find_map(|p| match p {
             MessageParameter::FillParameters(inner) => Some(inner.as_slice()),
             _ => None,
-        }));
-        let initial_fill = fill.map(|fill| fill.filter);
+        });
+        let fill = settings.fill(nested);
         if let Some(fill) = fill
             && role == Role::Subscriber
         {
-            self.register_fetch(id, track.clone(), Some(id), fill.order)?;
+            // §9.19.15: an explicit Fill order applies only to this request.
+            let known = !uses_publisher_order || nested.is_some_and(explicit_order);
+            self.register_fetch(id, track.clone(), Some(id), known.then_some(fill.order))?;
         }
         self.subscriptions.insert(
             id,
@@ -121,11 +147,12 @@ impl MoqtSessionEngine {
                 role,
                 phase: Phase::Pending,
                 settings,
+                uses_publisher_order,
                 live: SubscriptionRange::new(settings.filter, None),
                 dynamic_groups: false,
                 default_priority: PublisherPriority::default(),
                 largest: None,
-                initial_fill,
+                initial_fill: fill,
                 sent: VecDeque::new(),
                 received: VecDeque::new(),
                 seen: 0,
@@ -148,13 +175,12 @@ impl MoqtSessionEngine {
         sub.phase = Phase::Active(alias);
         sub.largest = largest;
         sub.live = SubscriptionRange::new(sub.settings.filter, largest);
-        sub.dynamic_groups = properties.dynamic_groups;
-        sub.default_priority = properties.default_publisher_priority;
-        if let Some(filter) = sub.initial_fill.take() {
-            if SubscriptionRange::fill(filter, largest).is_none() {
+        sub.apply_track_properties(properties);
+        if let Some(fill) = sub.initial_fill.take() {
+            if SubscriptionRange::fill(fill.filter, largest).is_none() {
                 self.cancel_fill(id);
             } else if sub.role == Role::Publisher {
-                self.expect_outbound_fill(id, id);
+                self.expect_outbound_fill(id, id, fill.priority);
             }
         }
         self.dispatch_update(id);
@@ -169,7 +195,7 @@ impl MoqtSessionEngine {
         if sub
             .initial_fill
             .take()
-            .is_some_and(|filter| SubscriptionRange::fill(filter, sub.largest).is_none())
+            .is_some_and(|fill| SubscriptionRange::fill(fill.filter, sub.largest).is_none())
         {
             self.cancel_fill(id);
         }
@@ -182,12 +208,10 @@ impl MoqtSessionEngine {
         };
         sub.phase = Phase::Active(alias);
         sub.live = SubscriptionRange::new(sub.settings.filter, sub.largest);
-        if sub
-            .initial_fill
-            .take()
-            .is_some_and(|f| SubscriptionRange::fill(f, sub.largest).is_some())
+        if let Some(fill) = sub.initial_fill.take()
+            && SubscriptionRange::fill(fill.filter, sub.largest).is_some()
         {
-            self.expect_outbound_fill(id, id);
+            self.expect_outbound_fill(id, id, fill.priority);
         }
         self.dispatch_update(id);
     }
@@ -200,8 +224,9 @@ impl MoqtSessionEngine {
     ) {
         if let Some(sub) = self.subscriptions.get_mut(&id) {
             sub.largest = largest;
-            sub.dynamic_groups = properties.dynamic_groups;
-            sub.default_priority = properties.default_publisher_priority;
+            sub.apply_track_properties(properties);
+            // A PUBLISH carries its own properties, unlike a SUBSCRIBE.
+            self.resolve_inbound_fill_order(id, properties.default_group_order);
         }
     }
 
@@ -223,6 +248,45 @@ impl MoqtSessionEngine {
                     request_id: id,
                     state: msg,
                 });
+        }
+    }
+
+    /// §12.1 scopes the failure to the sending publisher and full track
+    /// name. Include pending subscriptions, all aliases and standalone
+    /// FETCHes. Retiring a parent already stops its associated Fills.
+    pub(super) fn cancel_malformed_track(&mut self, track: &FullTrackName) {
+        let affected: Vec<_> = self
+            .subscriptions
+            .iter()
+            .filter_map(|(&id, sub)| {
+                (sub.role == Role::Subscriber && sub.track == *track)
+                    .then_some((id, sub.phase.alias().is_some()))
+            })
+            .chain(self.inbound_fetches.iter().filter_map(|(&id, fetch)| {
+                (fetch.subscription.is_none() && fetch.track == *track).then_some((id, false))
+            }))
+            .collect();
+        for (request_id, established) in affected {
+            let peer = self.peer_req_id_to_stream.contains_key(&request_id);
+            self.cancel_upstream(request_id, StreamResetErrorCode::MalformedTrack);
+            let event = if established && self.cfg.object_mode == ObjectMode::Opaque {
+                // The relay also has to withdraw the cache and terminate
+                // downstream readers. Preserve the offending source ID.
+                MoqtSessionEvent::Object {
+                    request_id,
+                    event: ObjectEvent::MalformedTrack,
+                }
+            } else if peer {
+                MoqtSessionEvent::RequestCancelled { request_id }
+            } else {
+                MoqtSessionEvent::RequestRejected {
+                    request_id,
+                    error_code: RequestErrorCode::MalformedTrack,
+                    retry_after: None,
+                    reason_bytes: 0,
+                }
+            };
+            self.pending_events.push(event);
         }
     }
 

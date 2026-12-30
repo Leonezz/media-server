@@ -227,7 +227,7 @@ impl PendingAllocations {
                 );
                 match bind(next) {
                     Ok(second) => return Ok((first, Some(second))),
-                    Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+                    Err(error) if utils::net::random_udp_port_unavailable(&error) => {
                         collision = Some(error);
                     }
                     Err(error) => {
@@ -344,14 +344,39 @@ impl PendingAllocations {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use iana_formats::protocol_numbers::ProtocolNumberStatic;
+
+    // When the OS hands out sequential ephemeral ports, an explicit N+1
+    // can be the next :0 candidate of a parallel test. Select a random pair
+    // up front. Only initial allocation can retry, never the rebind check.
+    pub(crate) async fn prepare_for_rebind(
+        plan: TurnAllocatePlan,
+        addresses: RelayAddresses,
+        pool: &Reservations,
+    ) -> PendingAllocations {
+        let any = addresses.for_family(IPv4::ADDRESS_FAMILY);
+        let (even, next) = utils::net::bind_udp_pair(0, |port| async move {
+            Relay::bind(SocketAddr::new(any.ip(), port))
+        })
+        .await
+        .unwrap();
+        let mut bound = [(any, even), (next.addr, next)].into_iter();
+        let pending = PendingAllocations::prepare(plan, addresses, pool, |addr| {
+            let (expected, socket) = bound.next().expect("unexpected third relay");
+            assert_eq!(addr, expected);
+            Ok(socket)
+        })
+        .unwrap();
+        assert_eq!(bound.len(), 0);
+        pending
+    }
 
     #[tokio::test]
     async fn abort_before_commit_releases_both_ports_and_publishes_no_token() {
         let pool = Reservations::default();
-        let pending = PendingAllocations::prepare(
+        let pending = prepare_for_rebind(
             TurnAllocatePlan {
                 transport: iana_formats::protocol_numbers::UDP::PROTOCOL,
                 target: AllocationTarget::Single(IPv4::ADDRESS_FAMILY, PortPolicy::EvenAndNext),
@@ -362,13 +387,21 @@ mod tests {
                 ipv6: "[::1]:0".parse().unwrap(),
             },
             &pool,
-            Relay::bind,
         )
-        .unwrap();
+        .await;
         let Relays::WithNext(relay, _, next) = &pending.relays else {
             panic!("an adjacent relay was not prepared");
         };
-        let addresses = [relay.addr, next.addr];
+        let addresses = [
+            relay.udp.local_addr().unwrap(),
+            next.udp.local_addr().unwrap(),
+        ];
+        assert_eq!(addresses, [relay.addr, next.addr]);
+        assert!(relay.addr.port().is_multiple_of(2));
+        assert_eq!(
+            next.addr,
+            SocketAddr::new(relay.addr.ip(), relay.addr.port() + 1)
+        );
         assert!(pool.0.lock().unwrap().is_empty());
         let task = tokio::spawn(async move {
             std::future::pending::<()>().await;
@@ -377,8 +410,62 @@ mod tests {
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert!(pool.0.lock().unwrap().is_empty());
-        for addr in addresses {
-            std::net::UdpSocket::bind(addr).unwrap();
+        // The completed cancellation must allow both ports to be owned again
+        // at the same time, without waiting for another turn of the reactor.
+        let _rebound = addresses.map(|addr| std::net::UdpSocket::bind(addr).unwrap());
+    }
+
+    #[tokio::test]
+    async fn next_port_selection_retries_collisions_but_preserves_permission_errors() {
+        // Model a fixed even port and inject the error on N+1. No test
+        // traffic or real ephemeral port is needed for the synthetic relay.
+        let socket: std::net::UdpSocket =
+            Socket::new(Domain::IPV4, Type::DGRAM, Some(socket2::Protocol::UDP))
+                .unwrap()
+                .into();
+        socket.set_nonblocking(true).unwrap();
+        const EVEN_PORT: u16 = 20_000;
+        const WSAEACCES: i32 = 10013;
+        for (error, expected) in [
+            (io::Error::from(io::ErrorKind::AddrInUse), 64),
+            (io::Error::from(io::ErrorKind::PermissionDenied), 1),
+            (
+                io::Error::from_raw_os_error(WSAEACCES),
+                if cfg!(windows) { 64 } else { 1 },
+            ),
+        ] {
+            let mut attempts = 0;
+            let pool = Reservations::default();
+            let result = PendingAllocations::prepare(
+                TurnAllocatePlan {
+                    transport: iana_formats::protocol_numbers::UDP::PROTOCOL,
+                    target: AllocationTarget::Single(IPv4::ADDRESS_FAMILY, PortPolicy::EvenAndNext),
+                    lifetime: Duration::from_secs(600),
+                },
+                RelayAddresses {
+                    ipv4: "127.0.0.1:0".parse().unwrap(),
+                    ipv6: "[::1]:0".parse().unwrap(),
+                },
+                &pool,
+                |addr| {
+                    if addr.port() == 0 {
+                        return Ok(Relay {
+                            addr: SocketAddr::new(addr.ip(), EVEN_PORT),
+                            udp: UdpSocket::from_std(socket.try_clone()?)?,
+                            icmp: None,
+                        });
+                    }
+                    assert_eq!(addr.port(), EVEN_PORT + 1);
+                    attempts += 1;
+                    Err(error.raw_os_error().map_or_else(
+                        || io::Error::from(error.kind()),
+                        io::Error::from_raw_os_error,
+                    ))
+                },
+            );
+            assert!(matches!(result, Err(TurnSessionError::BindRelay(_))));
+            assert_eq!(attempts, expected);
+            assert!(pool.0.lock().unwrap().is_empty());
         }
     }
 
@@ -386,7 +473,11 @@ mod tests {
     async fn cancelled_lease_cannot_revive_a_token_that_expired_during_checkout() {
         let pool = Reservations::default();
         let token = ReservationToken::generate();
-        let relay = Relay::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let relay = utils::net::bind_random_even_udp(|port| async move {
+            Relay::bind((std::net::Ipv4Addr::LOCALHOST, port).into())
+        })
+        .await
+        .unwrap();
         let addr = relay.addr;
         pool.issue(token, relay).unwrap();
         let lease = pool.claim(token).unwrap();

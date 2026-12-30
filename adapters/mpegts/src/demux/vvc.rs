@@ -1108,11 +1108,11 @@ impl VvcStream {
             }
         }
         let mode = match boundary {
-            Boundary::Segment => Drain::Live,
+            Boundary::Part | Boundary::Segment => Drain::Live,
             Boundary::Timeline | Boundary::Eof => Drain::End,
         };
         self.drain(mode, &mut out)?;
-        if boundary != Boundary::Segment {
+        if !matches!(boundary, Boundary::Part | Boundary::Segment) {
             // Only after every temporal PID has drained can we decide
             // whether the last CVS inherited its predecessor's OPI.
             let pid = self.pid().get();
@@ -1416,6 +1416,7 @@ impl VvcStream {
                 vvc_config_generation: Some(*out.generation),
                 pts_ticks_rel,
                 dts_ticks_rel,
+                video_config_packet: None,
                 is_inband_config: true,
                 packet_seqs: raw.packet_seqs.clone(),
                 pes_header_ref: pes_header_ref.clone(),
@@ -1462,6 +1463,7 @@ impl VvcStream {
             vvc_config_generation: Some(*out.generation),
             pts_ticks_rel,
             dts_ticks_rel,
+            video_config_packet: None,
             is_inband_config: false,
             packet_seqs: raw.packet_seqs,
             pes_header_ref,

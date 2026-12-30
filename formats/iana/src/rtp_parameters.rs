@@ -29,7 +29,15 @@ pub const fn is_dynamic_payload_type(pt: u8) -> bool {
 
 #[inline]
 pub const fn is_rfc5761_rtcp_packet_type(byte1: u8) -> bool {
-    byte1 >= 192 && byte1 <= 223
+    byte1 >= *RFC5761_RTCP_DEMUX_RANGE.start() && byte1 <= *RFC5761_RTCP_DEMUX_RANGE.end()
+}
+
+/// RFC 5761 §4 excludes PT 64–95: with M set their second octet
+/// falls in the RTCP demultiplexing range.
+#[inline]
+pub const fn is_rfc5761_mux_payload_type(pt: u8) -> bool {
+    const RTP_MARKER: u8 = 1 << 7;
+    pt <= DYNAMIC_PAYLOAD_TYPE_MAX && !is_rfc5761_rtcp_packet_type(pt | RTP_MARKER)
 }
 
 /// Entry from IANA `RTP Payload types (PT) for standard audio and video encodings - Closed`
@@ -655,6 +663,12 @@ mod tests {
         assert!(is_rfc5761_rtcp_packet_type(200));
         assert!(is_rfc5761_rtcp_packet_type(223));
         assert!(!is_rfc5761_rtcp_packet_type(224));
+        for pt in u8::MIN..=u8::MAX {
+            assert_eq!(
+                is_rfc5761_mux_payload_type(pt),
+                matches!(pt, 0..=63 | 96..=127)
+            );
+        }
 
         assert_eq!(RtcpPacketType::new(200).unwrap(), RtcpPacketType::SR);
         assert_eq!(RtcpPacketType::new(205).unwrap(), RtcpPacketType::RTPFB);

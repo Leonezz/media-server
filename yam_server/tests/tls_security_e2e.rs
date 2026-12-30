@@ -870,7 +870,8 @@ async fn https_h1_h2_and_http3_live_delivery() {
     });
 
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = tcp.local_addr().unwrap().port();
+    let https_addr = tcp.local_addr().unwrap();
+    let port = https_addr.port();
     let udp = UdpSocket::bind(("127.0.0.1", port)).await.unwrap();
     let acceptor = pki
         .acceptor(vec![b"h2".to_vec(), b"http/1.1".to_vec()])
@@ -985,14 +986,16 @@ async fn https_h1_h2_and_http3_live_delivery() {
     assert_eq!(json["http"]["enabled"], false);
     assert_eq!(
         json["http_media"]["playback"],
-        serde_json::json!(["httpflv", "httpfmp4", "hls", "dash"])
+        serde_json::json!(["httpflv", "httpfmp4", "hls", "dash", "hls-ts", "dash-isoff"])
     );
     assert_eq!(json["http_media"]["publish"], serde_json::json!(["cmaf"]));
 
-    // 3. HTTP-FLV & HLS live playback over HTTPS/H2.
+    // 3. HTTP-FLV & HLS live playback over HTTPS/H2. The requests above
+    // exercise the DNS SAN. Use the listener's IP SAN here so each manifest,
+    // init and part fetch need not first connect to an unbound ::1 on Windows.
     let (mut flv_sink, mut flv_rx) = frame_channel(64);
     let flv_url = url::Url::parse(&format!(
-        "https://localhost:{port}/live_stream/v1/live/https_e2e.flv?flv=enhanced"
+        "https://{https_addr}/live_stream/v1/live/https_e2e.flv?flv=enhanced"
     ))
     .unwrap();
     let flv_cfg = HttpFlvClientConfig {
@@ -1018,7 +1021,7 @@ async fn https_h1_h2_and_http3_live_delivery() {
 
     let (mut hls_sink, mut hls_rx) = frame_channel(64);
     let hls_url = url::Url::parse(&format!(
-        "https://localhost:{port}/hls/v1/live/https_e2e/master.m3u8"
+        "https://{https_addr}/hls/v1/live/https_e2e/master.m3u8"
     ))
     .unwrap();
     let hls_cfg = HlsClientConfig {

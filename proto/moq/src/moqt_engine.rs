@@ -9,8 +9,8 @@ use moq_formats::{
     errors::MoqFormatError,
     loc::LocProperty,
     primitives::{
-        FullTrackName, GroupId, Location, MoqtVersion, ObjectId, RequestId, SubgroupId, TrackAlias,
-        TrackNamespace,
+        FullTrackName, GroupId, Location, MoqtVersion, ObjectId, PublisherPriority, RequestId,
+        SubgroupId, SubscriberPriority, TrackAlias, TrackNamespace,
     },
     transport::{
         data_streams::{FetchObjectRecord, FetchStreamState, ObjectStatus, UniStreamHeader},
@@ -35,12 +35,14 @@ pub use auth::TokenScope;
 use control::SessionControl;
 mod data_streams;
 mod deadlines;
-pub use deadlines::DeliveryTimeouts;
+pub use deadlines::{DeliveryTimeouts, ForwardingDeadlines};
 mod debug;
 mod discovery;
 pub use discovery::DiscoveryEvent;
 mod fetch;
+pub use fetch::{FetchDeadlines, FetchResponseState, fetch_record_location};
 mod forwarding;
+mod group_order;
 pub use forwarding::{
     DatagramSource, ForwardedObject, ObjectDelivery, ObjectEvent, ObjectMode, SubgroupSource,
 };
@@ -73,17 +75,35 @@ pub struct OutboundSubgroupKey {
     pub subgroup_id: SubgroupId,
 }
 
+/// Scheduling inputs from MOQT §5.1.2. Only the transport knows which
+/// previously opened streams still compete with this one for transmission.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct StreamPriority {
+    pub subscriber: SubscriberPriority,
+    pub publisher: PublisherPriority,
+    pub order: GroupOrder,
+}
+
+/// The leading object of an accepted Fill competes with live streams
+/// belonging to the same subscription. Standalone FETCHes have no alias.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FillPosition {
+    pub track_alias: TrackAlias,
+    pub group_id: GroupId,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutboundUniContext {
     Control,
     Subgroup {
         key: OutboundSubgroupKey,
         source: SubgroupSource,
-        priority: i32,
+        priority: StreamPriority,
     },
     Fetch {
         request_id: RequestId,
-        priority: i32,
+        priority: StreamPriority,
+        fill: Option<FillPosition>,
     },
 }
 
@@ -111,6 +131,12 @@ pub enum MoqtTransportAction {
         stream_id: StreamId,
         priority: i32,
     },
+    /// Apply an accepted update to live subgroups still waiting for a QUIC
+    /// stream. Previously accepted Fills keep their own request priority.
+    SetPendingSubgroupPriority {
+        track_alias: TrackAlias,
+        subscriber: SubscriberPriority,
+    },
     /// Abruptly reset an outbound stream (e.g. dropping stale video GOP under congestion).
     ResetStream {
         stream_id: StreamId,
@@ -121,6 +147,11 @@ pub enum MoqtTransportAction {
         key: OutboundSubgroupKey,
     },
     CancelFetch {
+        request_id: RequestId,
+    },
+    /// A relay must abort a malformed track's FETCH or Fill even if stream
+    /// credit has not yet been granted. Preserve its identifying header.
+    FailFetch {
         request_id: RequestId,
     },
     /// Send STOP_SENDING on an inbound stream.
@@ -140,6 +171,21 @@ pub enum MoqtTransportAction {
         code: SessionErrorCode,
         reason: String,
     },
+}
+
+fn initiated_locally(role: MoqEndpointRole, id: StreamId) -> bool {
+    matches!(
+        (role, id.initiator()),
+        (MoqEndpointRole::Client, moq_quinn_proto::Side::Client)
+            | (MoqEndpointRole::Server, moq_quinn_proto::Side::Server)
+    )
+}
+
+/// A responder's FIN can follow the reply in a separate write (FETCH).
+/// A bare FIN acknowledging the peer's completed response can drain lazily.
+pub(crate) fn terminal_reply(role: MoqEndpointRole, id: StreamId, bytes: &[u8], fin: bool) -> bool {
+    fin && id.dir() == moq_quinn_proto::Dir::Bi
+        && (!bytes.is_empty() || !initiated_locally(role, id))
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -304,12 +350,16 @@ impl InboundTrack {
 struct InboundFetch {
     track: FullTrackName,
     subscription: Option<RequestId>,
-    state: FetchStreamState,
+    // Only an initial Fill can depend on properties still in flight.
+    state: Option<FetchStreamState>,
+    // End offsets of reads before SUBSCRIBE_OK, for opaque relay timestamps.
+    deferred_reads: Vec<(usize, Instant)>,
     stream_id: Option<StreamId>,
 }
 
 #[derive(Debug)]
 struct InboundUniState {
+    read_order: group_order::ReadOrder,
     // A split stream header must not attach to a request issued after its
     // first bytes were received. Local request IDs increase monotonically.
     local_request_end: RequestId,
@@ -335,7 +385,7 @@ struct InboundUniEnd {
 
 #[derive(Debug)]
 struct ActiveOutboundSubgroup {
-    deadlines: deadlines::SubgroupDeadlines,
+    deadlines: deadlines::StreamDeadlines,
     source: SubgroupSource,
     stream_id: Option<StreamId>,
     pending_buf: BytesMut,
@@ -571,8 +621,8 @@ impl MoqtSessionEngine {
             MoqtTransportAction::WriteStream {
                 stream_id,
                 bytes,
-                fin: true,
-            } => stream_id.dir() == moq_quinn_proto::Dir::Bi && !bytes.is_empty(),
+                fin,
+            } => terminal_reply(self.role, *stream_id, bytes, *fin),
             _ => false,
         }) || self
             .outbound_subgroups
@@ -595,6 +645,7 @@ impl MoqtSessionEngine {
         self.control
             .deadline()
             .into_iter()
+            .chain(self.order_deadline())
             .chain(
                 self.subscriptions
                     .values()
@@ -604,6 +655,11 @@ impl MoqtSessionEngine {
                 self.outbound_subgroups
                     .values()
                     .filter_map(|s| s.deadlines.next()),
+            )
+            .chain(
+                self.outbound_fetches
+                    .values()
+                    .filter_map(|f| f.deadlines.next()),
             )
             .min()
     }
@@ -619,6 +675,13 @@ impl MoqtSessionEngine {
 
     /// Advance timers (e.g. `ControlMessageTimeout` if peer fails to complete `SETUP` in time).
     pub fn handle_timeout(&mut self, now: Instant) {
+        self.begin_turn(now);
+        self.finish_turn();
+    }
+
+    // Absolute control and delivery deadlines run before new reads. A group
+    // tail already readable in this turn may still satisfy a media hold.
+    pub(crate) fn begin_turn(&mut self, now: Instant) {
         if self.closed {
             return;
         }
@@ -635,6 +698,12 @@ impl MoqtSessionEngine {
         }
     }
 
+    pub(crate) fn finish_turn(&mut self) {
+        if !self.closed && self.order_deadline().is_some_and(|t| t <= self.now) {
+            self.release_groups(group_order::Release::Deadline);
+        }
+    }
+
     /// Feed incoming application bidirectional stream bytes.
     pub fn handle_bi_stream_data(&mut self, stream_id: StreamId, data: &[u8], fin: bool) {
         if self.closed {
@@ -643,11 +712,7 @@ impl MoqtSessionEngine {
 
         // A late FIN or response after cancellation still belongs to a local
         // stream. Never register it as a new peer request.
-        let local = matches!(
-            (self.role, stream_id.initiator()),
-            (MoqEndpointRole::Client, moq_quinn_proto::Side::Client)
-                | (MoqEndpointRole::Server, moq_quinn_proto::Side::Server)
-        );
+        let local = initiated_locally(self.role, stream_id);
         if !self.control.established() {
             self.defer_stream(stream_id, data, fin);
             return;

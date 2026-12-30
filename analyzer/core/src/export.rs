@@ -420,8 +420,13 @@ impl<'a> DoctorReport<'a> {
         let _ = writeln!(out, "# YAMS Stream Doctor Report: `{}`\n", self.session);
         let _ = writeln!(
             out,
-            "- **Format**: {}\n- **Size**: {} bytes\n- **Duration**: {} ms\n- **Frames**: {} ({} keyframes)\n- **Diagnostics**: {} errors, {} warnings, {} observations ({total_events} total events across {} {group_word})\n",
-            self.summary.format.short_label(),
+            "- **{}**: {}\n- **Size**: {} bytes\n- **Duration**: {} ms\n- **Frames**: {} ({} keyframes)\n- **Diagnostics**: {} errors, {} warnings, {} observations ({total_events} total events across {} {group_word})\n",
+            if self.summary.live_source.is_some() {
+                "Source"
+            } else {
+                "Format"
+            },
+            self.summary.source_label(),
             self.summary.total_bytes,
             self.summary.duration_ms,
             self.summary.frame_count,

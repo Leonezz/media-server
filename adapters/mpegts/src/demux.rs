@@ -17,19 +17,19 @@ use codec_common::{
         AudioCodecCommon, AudioConfig, AudioFrameInfo, ChannelLayout, OpusConfig, SampleFormat,
         SampleRate,
     },
-    video::{HevcVideoConfig, VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit},
+    video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit},
 };
+use codec_h26x::{ParameterKey, ParameterKind};
 use codec_h264::{
-    avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
     nalu::NalUnit,
     nalu_type::NALUType,
     pps::Pps,
+    slice::pps_sps_id,
     sps::{Sps, chroma_format_idc::ChromaFormatIdc},
 };
 use codec_hevc::{
-    hvcc::HevcDecoderConfigurationRecord,
-    nalu::{HevcNalUnit, HevcNaluType},
-    params::{HevcPps, HevcSps, HevcVps},
+    nalu::{HevcLayerId, HevcNalUnit, HevcNaluType},
+    params::{HevcPps, HevcSps, HevcSpsId, HevcVps, HevcVpsId},
 };
 use codec_mp3::{Mp3Frame, Mp3Header};
 use codec_opus::{
@@ -53,12 +53,16 @@ use crate::{
     errors::{MpegTsAdapterError, MpegTsAdapterResult},
 };
 
+mod parameters;
+use parameters::{PublishedConfig, StoredNal, TableUpdate, VideoChanges};
+pub use parameters::{VideoPes, VideoPesOutput};
 mod vvc;
 pub use mpegts_formats::{PacketSliceRef, VvcAccessUnitSource, VvcNalSource, VvcPesSource};
 use vvc::{VvcOutput, VvcStream};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Boundary {
+    Part,
     Segment,
     Timeline,
     Eof,
@@ -261,6 +265,10 @@ pub struct DemuxedFrame {
     /// Monotonic within this demuxer. A new VVC configuration and its first
     /// picture share a generation, including after loss or a changed mapping.
     pub vvc_config_generation: Option<u64>,
+    /// First TS packet of the PES that published this AVC/HEVC configuration.
+    /// Following pictures name the same packet until the selected table changes
+    /// configuration. This identity is local to the demuxer.
+    pub video_config_packet: Option<u64>,
     pub pts_ticks_rel: u64,
     pub dts_ticks_rel: u64,
     pub is_inband_config: bool,
@@ -447,11 +455,48 @@ struct PesBuffer {
     header_slices: Vec<PacketSliceRef>,
     payload_slices: Vec<PacketSliceRef>,
     packets: usize,
-    random_access: bool,
     after_discontinuity: bool,
 }
 
 impl PesBuffer {
+    fn video_frame(
+        &self,
+        pid: Pid,
+        video_config_packet: Option<u64>,
+        payload: VideoFrameUnit,
+        timestamp: MediaFrameTimestamp,
+        pts_ticks_rel: u64,
+        dts_ticks_rel: u64,
+    ) -> DemuxedFrame {
+        // random_access_indicator remains visible on the traced TS packet.
+        // Only the reassembled picture can establish a decoder restart point.
+        let frame_type = if payload.is_random_access() {
+            FrameType::KeyFrame
+        } else {
+            FrameType::CodedFrames
+        };
+        DemuxedFrame {
+            frame: MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(payload.codec_id(), frame_type, timestamp),
+                payload,
+            },
+            pid,
+            physical_pid: pid,
+            vvc_config_generation: None,
+            video_config_packet,
+            pts_ticks_rel,
+            dts_ticks_rel,
+            is_inband_config: false,
+            packet_seqs: self.packet_seqs.clone(),
+            pes_header_ref: self.header_slices.first().cloned(),
+            payload_slices: self.payload_slices.clone(),
+            framed_slices: self.payload_slices.clone(),
+            after_discontinuity: self.after_discontinuity,
+            vvc_source: None,
+            is_synthesized_config: false,
+        }
+    }
+
     fn push_packet_ref(&mut self, seq: u64) {
         if self.packet_seqs.last() != Some(&seq) {
             self.packet_seqs.push(seq);
@@ -619,15 +664,19 @@ impl AudioStreamState {
 
 #[derive(Debug, Default)]
 struct VideoParamState {
+    // Packet numbers are monotone across PID reassignments in this demuxer.
+    first_packet: Option<u64>,
+    previous_update: Option<u64>,
+    configuration: Option<PublishedConfig>,
+    last_accepted_parameters: Option<u64>,
+    // A loss may be detected on a continuation packet of a discarded PES.
+    // Keep the reference boundary until this table emits its next record.
+    pending_after_disc: bool,
     h264_sps: BTreeMap<u8, Bytes>,
-    h264_pps: BTreeMap<u8, Bytes>,
-    active_h264_sps_id: Option<u8>,
-    last_h264_avcc: Option<Bytes>,
+    h264_pps: BTreeMap<u8, StoredNal<u8>>,
     hevc_vps: BTreeMap<u8, Bytes>,
-    hevc_sps: BTreeMap<u8, Bytes>,
-    hevc_pps: BTreeMap<u8, Bytes>,
-    active_hevc_sps_id: Option<u8>,
-    last_hevc_hvcc: Option<Bytes>,
+    hevc_sps: BTreeMap<u8, StoredNal<HevcVpsId>>,
+    hevc_pps: BTreeMap<u8, StoredNal<HevcSpsId>>,
 }
 
 /// Incremental Sans-I/O MPEG-2 TS stream demuxer.
@@ -654,8 +703,11 @@ pub struct MpegTsStreamDemuxEngine {
     pes_buffers: HashMap<u16, PesBuffer>,
     audio_states: HashMap<u16, AudioStreamState>,
     video_params: HashMap<u16, VideoParamState>,
+    // A PMT change drops old parameter tables, but cannot unconsume a picture.
+    last_video_picture: Option<u64>,
     vvc: Option<Box<VvcStream>>,
     vvc_config_generation: u64,
+    trace_parameters: bool,
     clock: TsClockUnwrapper,
 }
 
@@ -663,6 +715,8 @@ pub struct MpegTsStreamDemuxEngine {
 pub enum DemuxTraceEvent<'a> {
     Packet(&'a DemuxedTsPacket),
     Psi(&'a PsiEvent),
+    /// Precedes the configuration and/or sample, if any, from this PES.
+    VideoPes(VideoPes<'a>),
     Frame(Box<DemuxedFrame>),
 }
 
@@ -691,10 +745,18 @@ impl MpegTsStreamDemuxEngine {
             pes_buffers: HashMap::new(),
             audio_states: HashMap::new(),
             video_params: HashMap::new(),
+            last_video_picture: None,
             vvc: None,
             vvc_config_generation: 0,
+            trace_parameters: false,
             clock: TsClockUnwrapper::new(),
         }
+    }
+
+    /// Include AVC/HEVC parameter decisions, even when a PES does not
+    /// produce any media. The plain demux path stores no observation list.
+    pub fn set_parameter_tracing(&mut self, enabled: bool) {
+        self.trace_parameters = enabled;
     }
 
     pub fn stream_info(&self) -> Option<&MpegTsStreamInfo> {
@@ -731,6 +793,22 @@ impl MpegTsStreamDemuxEngine {
         self.next_packet_seq
     }
 
+    /// A response can advance the selected decoder without producing a
+    /// sample, by accepting parameter sets or contributing to retained
+    /// reassembly. A complete untimed picture is neither. Its presence
+    /// survives a PMT change even when its old parameter table does not.
+    pub fn video_continues_since(&self, first_packet: u64) -> bool {
+        self.last_video_picture.is_none_or(|seq| seq < first_packet)
+            && (self
+                .pending_video_packet_seqs()
+                .any(|seq| seq >= first_packet)
+                || self.video_params.values().any(|table| {
+                    table
+                        .last_accepted_parameters
+                        .is_some_and(|seq| seq >= first_packet)
+                }))
+    }
+
     /// Original packets still needed for VVC lineage, in ascending order.
     /// Includes header-only packets, open PESs, pending AUs and complete AUs
     /// awaiting decoding order on every associated PID. Query after draining events.
@@ -760,6 +838,22 @@ impl MpegTsStreamDemuxEngine {
         self.vvc
             .as_ref()?
             .pending_dts_ns(&self.pes_buffers, self.clock)
+    }
+
+    /// Keep capture identities until the corresponding video PES or access
+    /// unit is emitted. Audio packet history is independent of these tables.
+    pub fn pending_video_packet_seqs(&self) -> impl Iterator<Item = u64> + '_ {
+        self.pending_vvc_packet_seqs().chain(
+            self.pes_buffers
+                .iter()
+                .filter(|(pid, _)| {
+                    matches!(
+                        self.streams.get(pid),
+                        Some(StreamCodec::H264 | StreamCodec::Hevc)
+                    )
+                })
+                .flat_map(|(_, pes)| pes.packet_seqs.iter().copied()),
+        )
     }
 
     pub fn total_buffered_bytes(&self) -> usize {
@@ -842,8 +936,22 @@ impl MpegTsStreamDemuxEngine {
         self.clock.align_with(&other.clock);
     }
 
-    /// Clear transport-layer reassembly and continuity state at a segment or variant switch
-    /// boundary while preserving the unwrapped media clock epoch (`origin_ticks`).
+    /// Replace a rendition without transferring its program, PIDs or decoder
+    /// state. Only the presentation clock and session counters are shared.
+    pub fn reset_rendition(&mut self) {
+        *self = Self {
+            clock: self.clock,
+            next_packet_seq: self.next_packet_seq,
+            input_offset: self.input_offset,
+            cc_discontinuities: self.cc_discontinuities,
+            sync_losses: self.sync_losses,
+            trace_parameters: self.trace_parameters,
+            ..Self::new(self.config)
+        };
+    }
+
+    /// Discard transport reassembly within the same rendition, retaining its
+    /// decoder configuration and unwrapped media clock.
     pub fn reset_transport(&mut self) {
         self.stride = None;
         self.in_sync = true;
@@ -864,6 +972,9 @@ impl MpegTsStreamDemuxEngine {
     pub fn reset_timeline(&mut self) {
         self.clock.reset();
         self.reset_transport();
+        for video in self.video_params.values_mut() {
+            video.pending_after_disc = true;
+        }
     }
 
     /// Commit complete TS packets before an external loss boundary. A gap is
@@ -899,6 +1010,9 @@ impl MpegTsStreamDemuxEngine {
     // timeline. Leave packet staging, CC and program selection to the caller.
     fn discard_pending_media(&mut self) {
         self.pes_buffers.clear();
+        for video in self.video_params.values_mut() {
+            video.pending_after_disc = true;
+        }
         if let Some(vvc) = &mut self.vvc {
             vvc.discard();
         }
@@ -1174,8 +1288,11 @@ impl MpegTsStreamDemuxEngine {
         }
         for (&pid, pes) in &self.pes_buffers {
             if pes.is_incomplete()
-                && !(boundary == Boundary::Segment
-                    && self.streams.get(&pid) == Some(&StreamCodec::Vvc))
+                && !self.streams.get(&pid).is_some_and(|&codec| match boundary {
+                    Boundary::Part => codec.is_video(),
+                    Boundary::Segment => codec == StreamCodec::Vvc,
+                    Boundary::Timeline | Boundary::Eof => false,
+                })
             {
                 return Err(MpegTsAdapterError::TruncatedAtEof {
                     pid,
@@ -1194,7 +1311,7 @@ impl MpegTsStreamDemuxEngine {
         Ok(())
     }
 
-    /// Finish an HLS segment or part. VVC PES packets and pictures may continue
+    /// Finish an HLS segment. VVC PES packets and pictures may continue
     /// across this boundary unless a complete, bounded PES ends with EOS/EOB.
     /// Call [Self::finish_eof_traced] at actual stream EOF
     /// to deliver the last picture before releasing the transport packet map.
@@ -1203,6 +1320,15 @@ impl MpegTsStreamDemuxEngine {
         F: FnMut(DemuxTraceEvent<'_>),
     {
         self.finish_boundary(Boundary::Segment, on_event)
+    }
+
+    /// A partial segment can end inside a bounded video PES. Preserve that
+    /// reassembly until the next part, with strict checks at the full boundary.
+    pub fn finish_part_traced<F>(&mut self, on_event: F) -> MpegTsAdapterResult<()>
+    where
+        F: FnMut(DemuxTraceEvent<'_>),
+    {
+        self.finish_boundary(Boundary::Part, on_event)
     }
 
     /// Close an explicitly ending timeline before [Self::reset_timeline].
@@ -1238,12 +1364,13 @@ impl MpegTsStreamDemuxEngine {
         if self.stride.is_none() && !self.input.is_empty() {
             self.drain_input_packets(true, &mut on_event)?;
         }
-        if boundary != Boundary::Segment {
+        let resource = matches!(boundary, Boundary::Part | Boundary::Segment);
+        if !resource {
             self.check_eof_complete()?;
         }
         let pids: SmallVec<[u16; 4]> = self.pes_buffers.keys().copied().collect();
         for pid in pids {
-            if boundary == Boundary::Segment
+            if resource
                 && (self.streams.get(&pid) == Some(&StreamCodec::Vvc)
                     || !self
                         .pes_buffers
@@ -1258,14 +1385,26 @@ impl MpegTsStreamDemuxEngine {
                     continue;
                 }
                 if !pes.bytes.is_empty() {
-                    self.emit_pes(Pid::from_masked(pid), pes, &mut |df| {
-                        on_event(DemuxTraceEvent::Frame(Box::new(df)));
-                    })?;
+                    self.emit_pes(Pid::from_masked(pid), pes, &mut on_event)?;
                 }
             }
         }
-        if boundary == Boundary::Segment {
+        if resource {
+            let video = self.stream_info.as_ref().and_then(|info| info.video_pid);
             self.check_strict_incomplete_state(boundary)?;
+            // A live reader can drop the truncated suffix of a complete
+            // segment. It cannot count that suffix as progress or join it
+            // to the next segment. This is not a continuity-counter loss.
+            if let Some(pid) = video
+                && boundary == Boundary::Segment
+                && self.streams.get(&pid.get()) != Some(&StreamCodec::Vvc)
+                && self
+                    .pes_buffers
+                    .get(&pid.get())
+                    .is_some_and(PesBuffer::is_incomplete)
+            {
+                self.discard_pid_state(pid);
+            }
         }
         if let Some(stream) = &mut self.vvc {
             let root_pid = stream.pid();
@@ -1314,20 +1453,7 @@ impl MpegTsStreamDemuxEngine {
         if self.config.strict_eof || self.config.cc_policy == CcDiscontinuityPolicy::Fail {
             return Err(MpegTsAdapterError::TransportError { pid: pid.get() });
         }
-        self.cc_discontinuities += 1;
-        self.discontinuity_pending = true;
-        self.pes_buffers.remove(&pid.get());
-        if let Some(audio) = self.audio_states.get_mut(&pid.get()) {
-            audio.clear();
-            audio.pending_after_disc = true;
-        }
-        if self.pmt_pid == Some(pid) {
-            self.pmt_asm.clear();
-        }
-        if pid == Pid::PAT {
-            self.pat_asm.clear();
-            self.pat_coverage = PatCoverage::default();
-        }
+        self.discard_disrupted_pid(pid);
         Ok(())
     }
 
@@ -1344,12 +1470,38 @@ impl MpegTsStreamDemuxEngine {
             .is_some_and(|af| af.discontinuity_indicator);
         if explicit {
             self.discontinuity_pending = true;
+            // A new PUSI can first flush an *earlier* lengthless PES. Its
+            // successor already carries the marker in the new PES header.
+            if !(pkt.payload_unit_start_indicator && pkt.adaptation_field_control.has_payload())
+                && let Some(video) = self.video_params.get_mut(&pid.get())
+            {
+                video.pending_after_disc = true;
+            }
             return Ok(());
         }
+        self.discard_disrupted_pid(pid);
+        if self.config.cc_policy == CcDiscontinuityPolicy::Fail {
+            return Err(MpegTsAdapterError::ContinuityDiscontinuity {
+                pid: pid.get(),
+                expected,
+                actual: pkt.continuity_counter,
+            });
+        }
+        Ok(())
+    }
+
+    fn discard_disrupted_pid(&mut self, pid: Pid) {
         self.cc_discontinuities += 1;
+        self.discard_pid_state(pid);
+    }
+
+    fn discard_pid_state(&mut self, pid: Pid) {
         self.discontinuity_pending = true;
         // Never emit a half-assembled PES spanning lost packets.
         self.pes_buffers.remove(&pid.get());
+        if let Some(video) = self.video_params.get_mut(&pid.get()) {
+            video.pending_after_disc = true;
+        }
         if let Some(audio) = self.audio_states.get_mut(&pid.get()) {
             audio.clear();
             audio.pending_after_disc = true;
@@ -1361,14 +1513,6 @@ impl MpegTsStreamDemuxEngine {
             self.pat_asm.clear();
             self.pat_coverage = PatCoverage::default();
         }
-        if self.config.cc_policy == CcDiscontinuityPolicy::Fail {
-            return Err(MpegTsAdapterError::ContinuityDiscontinuity {
-                pid: pid.get(),
-                expected,
-                actual: pkt.continuity_counter,
-            });
-        }
-        Ok(())
     }
 
     fn process_packet<F>(
@@ -1426,10 +1570,8 @@ impl MpegTsStreamDemuxEngine {
         if !self.streams.contains_key(&pkt.pid.get()) {
             return Ok(());
         }
-        self.feed_pes(demuxed, payload_base, &mut |df| {
-            on_event(DemuxTraceEvent::Frame(Box::new(df)));
-        })
-        .inspect_err(|_| self.discard_vvc(pkt.pid))
+        self.feed_pes(demuxed, payload_base, on_event)
+            .inspect_err(|_| self.discard_vvc(pkt.pid))
     }
 
     fn handle_pat<FPS>(
@@ -1631,10 +1773,10 @@ impl MpegTsStreamDemuxEngine {
         &mut self,
         demuxed: &DemuxedTsPacket,
         payload_base: usize,
-        on_frame: &mut FF,
+        on_event: &mut FF,
     ) -> MpegTsAdapterResult<()>
     where
-        FF: FnMut(DemuxedFrame),
+        FF: FnMut(DemuxTraceEvent<'_>),
     {
         let pkt = &demuxed.packet;
         let pid_u16 = pkt.pid.get();
@@ -1652,7 +1794,7 @@ impl MpegTsStreamDemuxEngine {
                     }
                     prior_incomplete = true;
                 } else if !prev.bytes.is_empty() {
-                    self.emit_pes(pkt.pid, prev, on_frame)?;
+                    self.emit_pes(pkt.pid, prev, on_event)?;
                 }
             }
             self.check_total_budget(pkt.payload.len())?;
@@ -1679,13 +1821,9 @@ impl MpegTsStreamDemuxEngine {
                 header_slices: Vec::new(),
                 payload_slices: Vec::new(),
                 packets: 1,
-                random_access: pkt
-                    .adaptation_field
-                    .as_ref()
-                    .is_some_and(|af| af.random_access_indicator),
                 after_discontinuity: demuxed.discontinuity || prior_incomplete,
             };
-            return self.try_advance_pes(pkt.pid, demuxed.packet_seq, pes, on_frame);
+            return self.try_advance_pes(pkt.pid, demuxed.packet_seq, pes, on_event);
         }
 
         let Some(mut pes) = self.pes_buffers.remove(&pid_u16) else {
@@ -1724,7 +1862,7 @@ impl MpegTsStreamDemuxEngine {
                         byte_range: payload_base..(payload_base + pkt.payload.len()),
                     });
                 }
-                self.try_advance_pes(pkt.pid, demuxed.packet_seq, pes, on_frame)
+                self.try_advance_pes(pkt.pid, demuxed.packet_seq, pes, on_event)
             }
             PesState::Body {
                 declared_payload_len,
@@ -1753,7 +1891,7 @@ impl MpegTsStreamDemuxEngine {
                     });
                 }
                 if declared_payload_len.is_some_and(|declared| pes.bytes.len() >= declared) {
-                    self.emit_pes(pkt.pid, pes, on_frame)
+                    self.emit_pes(pkt.pid, pes, on_event)
                 } else {
                     self.pes_buffers.insert(pid_u16, pes);
                     Ok(())
@@ -1767,10 +1905,10 @@ impl MpegTsStreamDemuxEngine {
         pid: Pid,
         packet_seq: u64,
         mut pes: PesBuffer,
-        on_frame: &mut FF,
+        on_event: &mut FF,
     ) -> MpegTsAdapterResult<()>
     where
-        FF: FnMut(DemuxedFrame),
+        FF: FnMut(DemuxTraceEvent<'_>),
     {
         let pid_u16 = pid.get();
         let (buf, slices) = match &mut pes.state {
@@ -1828,7 +1966,7 @@ impl MpegTsStreamDemuxEngine {
             declared_payload_len,
         };
         if declared_payload_len.is_some_and(|declared| pes.bytes.len() >= declared) {
-            self.emit_pes(pid, pes, on_frame)
+            self.emit_pes(pid, pes, on_event)
         } else {
             self.pes_buffers.insert(pid_u16, pes);
             Ok(())
@@ -1839,10 +1977,10 @@ impl MpegTsStreamDemuxEngine {
         &mut self,
         pid: Pid,
         mut pes: PesBuffer,
-        on_frame: &mut FF,
+        on_event: &mut FF,
     ) -> MpegTsAdapterResult<()>
     where
-        FF: FnMut(DemuxedFrame),
+        FF: FnMut(DemuxTraceEvent<'_>),
     {
         let Some(&codec) = self.streams.get(&pid.get()) else {
             return Ok(());
@@ -1864,7 +2002,7 @@ impl MpegTsStreamDemuxEngine {
                             clock: &mut self.clock,
                             generation: &mut self.vvc_config_generation,
                             active_pes: &mut self.pes_buffers,
-                            emit: on_frame,
+                            emit: &mut |df| on_event(DemuxTraceEvent::Frame(Box::new(df))),
                         },
                     )
                     .inspect_err(|_| self.discard_vvc(pid))
@@ -1885,31 +2023,89 @@ impl MpegTsStreamDemuxEngine {
                     },
                     None => (false, 0, 0, 0, 0),
                 };
-                match codec {
-                    StreamCodec::H264 => self.emit_h264(
-                        pid,
-                        &pes,
-                        raw_payload,
-                        allow_vcl,
-                        dts_ns,
-                        pts_ns,
-                        dts_ticks_rel,
-                        pts_ticks_rel,
-                        on_frame,
-                    ),
-                    StreamCodec::Hevc => self.emit_hevc(
-                        pid,
-                        &pes,
-                        raw_payload,
-                        allow_vcl,
-                        dts_ns,
-                        pts_ns,
-                        dts_ticks_rel,
-                        pts_ticks_rel,
-                        on_frame,
-                    ),
+                let params = self.video_params.entry(pid.get()).or_default();
+                let mut changes = VideoChanges::new(self.trace_parameters);
+                let (picture_pps, picture) = match codec {
+                    StreamCodec::H264 => Self::emit_h264(params, raw_payload, &mut changes),
+                    StreamCodec::Hevc => Self::emit_hevc(params, raw_payload, &mut changes),
                     _ => unreachable!(),
+                };
+                let packet = pes.packet_seqs[0];
+                // A bounded PES may span responses. Its identity is the
+                // first packet, but only the final contribution commits it.
+                let committed = *pes.packet_seqs.last().expect("PES has a packet");
+                if changes.update != TableUpdate::None {
+                    params.last_accepted_parameters = Some(committed);
                 }
+                if picture.is_some() {
+                    self.last_video_picture = self.last_video_picture.max(Some(committed));
+                }
+                let config = params.publish(codec, packet, picture_pps, changes.update)?;
+                let config_packet = params.configuration.as_ref().map(|c| c.packet);
+                let picture = picture.filter(|_| allow_vcl);
+                params.pending_after_disc |= pes.after_discontinuity;
+                let previous = params.previous_update;
+                if changes.observed() {
+                    params.previous_update = Some(packet);
+                }
+                if changes.observed() || config.is_some() || picture.is_some() {
+                    let after_discontinuity = std::mem::take(&mut params.pending_after_disc);
+                    let first_packet = *params.first_packet.get_or_insert(packet);
+                    let output = match (&config, &picture) {
+                        (Some(_), Some(_)) => VideoPesOutput::ConfigurationAndSample,
+                        (None, Some(_)) => VideoPesOutput::Sample,
+                        (Some(_), None) => VideoPesOutput::Configuration,
+                        (None, None) => VideoPesOutput::ParametersOnly,
+                    };
+                    if self.trace_parameters {
+                        on_event(DemuxTraceEvent::VideoPes(VideoPes {
+                            pid,
+                            codec,
+                            first_packet,
+                            previous_update: previous,
+                            packet_seqs: &pes.packet_seqs,
+                            payload_slices: &pes.payload_slices,
+                            after_discontinuity,
+                            output,
+                            changes: changes.entries,
+                            omitted: changes.omitted,
+                        }));
+                    }
+                }
+                if let Some(config) = config {
+                    on_event(DemuxTraceEvent::Frame(Box::new(DemuxedFrame {
+                        frame: MediaFrame::VideoConfig {
+                            timestamp_nano: dts_ns,
+                            config: Box::new(config),
+                            layer_id: None,
+                        },
+                        pid,
+                        physical_pid: pid,
+                        vvc_config_generation: None,
+                        video_config_packet: config_packet,
+                        pts_ticks_rel,
+                        dts_ticks_rel,
+                        is_inband_config: true,
+                        packet_seqs: pes.packet_seqs.clone(),
+                        pes_header_ref: pes.header_slices.first().cloned(),
+                        payload_slices: Vec::new(),
+                        framed_slices: Vec::new(),
+                        after_discontinuity: pes.after_discontinuity,
+                        vvc_source: None,
+                        is_synthesized_config: true,
+                    })));
+                }
+                if let Some(payload) = picture {
+                    on_event(DemuxTraceEvent::Frame(Box::new(pes.video_frame(
+                        pid,
+                        config_packet,
+                        payload,
+                        MediaFrameTimestamp::new(pts_ns, dts_ns),
+                        pts_ticks_rel,
+                        dts_ticks_rel,
+                    ))));
+                }
+                Ok(())
             }
             StreamCodec::Aac | StreamCodec::Mp3 | StreamCodec::Ac3 | StreamCodec::Opus { .. } => {
                 let raw_payload = std::mem::take(&mut pes.bytes).freeze();
@@ -1923,80 +2119,72 @@ impl MpegTsStreamDemuxEngine {
                 {
                     return Ok(());
                 }
-                self.emit_audio(pid, codec, pes, raw_payload, pes_pts_abs, on_frame)
+                self.emit_audio(pid, codec, pes, raw_payload, pes_pts_abs, &mut |frame| {
+                    on_event(DemuxTraceEvent::Frame(Box::new(frame)));
+                })
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn emit_h264<FF>(
-        &mut self,
-        pid: Pid,
-        pes: &PesBuffer,
+    fn emit_h264(
+        params: &mut VideoParamState,
         raw: Bytes,
-        allow_vcl: bool,
-        dts_ns: u64,
-        pts_ns: u64,
-        dts_ticks_rel: u64,
-        pts_ticks_rel: u64,
-        on_frame: &mut FF,
-    ) -> MpegTsAdapterResult<()>
-    where
-        FF: FnMut(DemuxedFrame),
-    {
+        changes: &mut VideoChanges,
+    ) -> (Option<u8>, Option<VideoFrameUnit>) {
         let ranges = find_annexb_nalu_ranges(&raw);
         let mut nal_units = Vec::new();
-        let mut is_keyframe = pes.random_access;
         let mut saw_vcl = false;
-        let mut sps_updated = false;
-        let mut pps_updated = false;
-        let mut latest_sps_id = None;
         let mut slice_pps_id = None;
 
-        let params = self.video_params.entry(pid.get()).or_default();
-        for (_, nal_range) in ranges {
-            if nal_range.is_empty() {
-                continue;
-            }
-            let slice = raw.slice(nal_range);
+        for (ordinal, (_, range)) in ranges.filter(|(_, range)| !range.is_empty()).enumerate() {
+            let slice = raw.slice(range.clone());
             let nal = match NalUnit::decode_exact(slice.clone()) {
                 Ok(n) => n,
-                Err(_) => continue,
+                Err(_) => {
+                    if let Some(kind) = NALUType::from_header_byte(slice[0]).parameter_kind() {
+                        changes.reject(ordinal, range, kind);
+                    }
+                    continue;
+                }
             };
             match nal.header.nal_unit_type {
                 NALUType::SPS => {
                     if let Ok(sps) = Sps::try_from(&nal) {
                         let id = sps.seq_parameter_set_id;
-                        latest_sps_id = Some(id);
-                        if params.h264_sps.get(&id).map(Bytes::as_ref) != Some(slice.as_ref()) {
-                            params.h264_sps.insert(id, slice);
-                            sps_updated = true;
-                        }
+                        changes.install(
+                            &mut params.h264_sps,
+                            ParameterKey::new(ParameterKind::Sps, id),
+                            slice,
+                            ordinal,
+                            range,
+                        );
+                    } else {
+                        changes.reject(ordinal, range, ParameterKind::Sps);
                     }
                 }
                 NALUType::PPS => {
-                    let pps_chroma = peek_h264_pps_sps_id(&nal.body)
+                    let pps_chroma = pps_sps_id(&nal.body)
+                        .ok()
                         .and_then(|sps_id| params.h264_sps.get(&sps_id))
                         .and_then(|sps_bytes| NalUnit::decode_exact(sps_bytes.clone()).ok())
                         .and_then(|sps_nal| Sps::try_from(&sps_nal).ok())
-                        .map(|sps| sps.chroma_format_idc_or_default())
+                        .map(|sps| sps.effective_chroma_format())
                         .unwrap_or(ChromaFormatIdc::Chroma420);
                     if let Ok(pps) = Pps::try_from((pps_chroma, &nal)) {
                         let id = pps.pic_parameter_set_id;
-                        if params.h264_pps.get(&id).map(Bytes::as_ref) != Some(slice.as_ref()) {
-                            params.h264_pps.insert(id, slice);
-                            pps_updated = true;
-                        }
+                        changes.install(
+                            &mut params.h264_pps,
+                            ParameterKey::new(ParameterKind::Pps, id),
+                            StoredNal::new(slice, pps.seq_parameter_set_id),
+                            ordinal,
+                            range,
+                        );
+                    } else {
+                        changes.reject(ordinal, range, ParameterKind::Pps);
                     }
                 }
-                NALUType::IDRSlice => {
-                    if slice_pps_id.is_none() {
-                        slice_pps_id = peek_h264_slice_pps_id(&nal.body);
-                    }
-                    is_keyframe = true;
-                    saw_vcl = true;
-                }
-                NALUType::NonIDRSlice
+                NALUType::IDRSlice
+                | NALUType::NonIDRSlice
                 | NALUType::DataPartitionASlice
                 | NALUType::DataPartitionBSlice
                 | NALUType::DataPartitionCSlice => {
@@ -2010,211 +2198,87 @@ impl MpegTsStreamDemuxEngine {
             nal_units.push(nal);
         }
 
-        let slice_sps_id = slice_pps_id
-            .and_then(|pps_id| params.h264_pps.get(&pps_id))
-            .and_then(|pps_bytes| NalUnit::decode_exact(pps_bytes.clone()).ok())
-            .and_then(|pps_nal| peek_h264_pps_sps_id(&pps_nal.body))
-            .filter(|id| params.h264_sps.contains_key(id));
-        let target_sps_id = slice_sps_id.or(latest_sps_id).or(params.active_h264_sps_id);
-        let active_changed = target_sps_id.is_some() && params.active_h264_sps_id != target_sps_id;
-
-        if (sps_updated || pps_updated || active_changed || params.last_h264_avcc.is_none())
-            && !params.h264_sps.is_empty()
-            && !params.h264_pps.is_empty()
-        {
-            let mut sps_list = Vec::with_capacity(params.h264_sps.len());
-            let mut sps_chroma_by_id = HashMap::with_capacity(params.h264_sps.len());
-            for (&sps_id, sps_bytes) in &params.h264_sps {
-                if let Ok(sps_nal) = NalUnit::decode_exact(sps_bytes.clone())
-                    && let Ok(sps) = Sps::try_from(&sps_nal)
-                {
-                    sps_chroma_by_id.insert(sps_id, sps.chroma_format_idc_or_default());
-                    sps_list.push(sps);
-                }
-            }
-            let mut pps_list = Vec::with_capacity(params.h264_pps.len());
-            for pps_bytes in params.h264_pps.values() {
-                if let Ok(pps_nal) = NalUnit::decode_exact(pps_bytes.clone())
-                    && let Some(ref_sps_id) = peek_h264_pps_sps_id(&pps_nal.body)
-                    && let Some(&chroma) = sps_chroma_by_id.get(&ref_sps_id)
-                    && let Ok(pps) = Pps::try_from((chroma, &pps_nal))
-                {
-                    pps_list.push(pps);
-                }
-            }
-            let active_sps = target_sps_id
-                .and_then(|id| sps_list.iter().find(|s| s.seq_parameter_set_id == id))
-                .or_else(|| sps_list.first());
-            if let Some(active_sps) = active_sps
-                && !pps_list.is_empty()
-            {
-                let active_sps_id = active_sps.seq_parameter_set_id;
-                let compat = (u8::from(active_sps.constraint_set0_flag) << 7)
-                    | (u8::from(active_sps.constraint_set1_flag) << 6)
-                    | (u8::from(active_sps.constraint_set2_flag) << 5)
-                    | (u8::from(active_sps.constraint_set3_flag) << 4)
-                    | (u8::from(active_sps.constraint_set4_flag) << 3)
-                    | (u8::from(active_sps.constraint_set5_flag) << 2);
-                if let Ok(avcc) = AvcDecoderConfigurationRecord::try_from_parameter_sets(
-                    [active_sps.profile_idc, compat, active_sps.level_idc],
-                    &sps_list,
-                    &pps_list,
-                ) && let Ok(avcc_bytes) = wire_codec::WireEncode::encode_to_bytes(&avcc)
-                    && (params.last_h264_avcc.as_ref() != Some(&avcc_bytes)
-                        || params.active_h264_sps_id != Some(active_sps_id))
-                {
-                    params.last_h264_avcc = Some(avcc_bytes);
-                    params.active_h264_sps_id = Some(active_sps_id);
-                    let active_sps_cloned = active_sps.clone();
-                    let active_pps_cloned = slice_pps_id
-                        .and_then(|pps_id| {
-                            pps_list.iter().find(|p| p.pic_parameter_set_id == pps_id)
-                        })
-                        .cloned();
-                    let mut video_cfg = VideoConfig::from(avcc);
-                    if let VideoConfig::H264(ref mut h264) = video_cfg {
-                        h264.sps = Some(active_sps_cloned);
-                        if let Some(pps) = active_pps_cloned {
-                            h264.pps = Some(pps);
-                        }
-                        if let Some(ref avcc_rec) = h264.avc_decoder_configuration_record {
-                            h264.sps_ext = avcc_rec.sps_ext_related.as_ref().and_then(|ext| {
-                                ext.extensions()
-                                    .iter()
-                                    .find(|e| e.seq_parameter_set_id == u64::from(active_sps_id))
-                                    .cloned()
-                            });
-                        }
-                    }
-                    on_frame(DemuxedFrame {
-                        frame: MediaFrame::VideoConfig {
-                            timestamp_nano: dts_ns,
-                            config: Box::new(video_cfg),
-                            layer_id: None,
-                        },
-                        pid,
-                        physical_pid: pid,
-                        vvc_config_generation: None,
-                        pts_ticks_rel,
-                        dts_ticks_rel,
-                        is_inband_config: true,
-                        packet_seqs: pes.packet_seqs.clone(),
-                        pes_header_ref: pes.header_slices.first().cloned(),
-                        payload_slices: Vec::new(),
-                        framed_slices: Vec::new(),
-                        after_discontinuity: pes.after_discontinuity,
-                        vvc_source: None,
-                        is_synthesized_config: true,
-                    });
-                }
-            }
-        }
-
-        if !allow_vcl || !saw_vcl || nal_units.is_empty() {
-            return Ok(());
-        }
-        on_frame(DemuxedFrame {
-            frame: MediaFrame::Video {
-                frame_info: VideoFrameInfo::new(
-                    VideoCodecCommon::AVC,
-                    if is_keyframe {
-                        FrameType::KeyFrame
-                    } else {
-                        FrameType::CodedFrames
-                    },
-                    MediaFrameTimestamp::new(pts_ns, dts_ns),
-                ),
-                payload: VideoFrameUnit::H264 { nal_units },
-            },
-            pid,
-            physical_pid: pid,
-            vvc_config_generation: None,
-            pts_ticks_rel,
-            dts_ticks_rel,
-            is_inband_config: false,
-            packet_seqs: pes.packet_seqs.clone(),
-            pes_header_ref: pes.header_slices.first().cloned(),
-            payload_slices: pes.payload_slices.clone(),
-            framed_slices: pes.payload_slices.clone(),
-            after_discontinuity: pes.after_discontinuity,
-            vvc_source: None,
-            is_synthesized_config: false,
-        });
-        Ok(())
+        (
+            slice_pps_id,
+            saw_vcl.then_some(VideoFrameUnit::H264 { nal_units }),
+        )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn emit_hevc<FF>(
-        &mut self,
-        pid: Pid,
-        pes: &PesBuffer,
+    fn emit_hevc(
+        params: &mut VideoParamState,
         raw: Bytes,
-        allow_vcl: bool,
-        dts_ns: u64,
-        pts_ns: u64,
-        dts_ticks_rel: u64,
-        pts_ticks_rel: u64,
-        on_frame: &mut FF,
-    ) -> MpegTsAdapterResult<()>
-    where
-        FF: FnMut(DemuxedFrame),
-    {
+        changes: &mut VideoChanges,
+    ) -> (Option<u8>, Option<VideoFrameUnit>) {
         let ranges = find_annexb_nalu_ranges(&raw);
         let mut nal_units = Vec::new();
-        let mut is_keyframe = pes.random_access;
         let mut saw_vcl = false;
-        let mut ps_updated = false;
-        let mut latest_sps_id = None;
         let mut slice_pps_id = None;
 
-        let params = self.video_params.entry(pid.get()).or_default();
-        for (_, nal_range) in ranges {
-            if nal_range.is_empty() {
-                continue;
-            }
-            let slice = raw.slice(nal_range);
+        for (ordinal, (_, range)) in ranges.filter(|(_, range)| !range.is_empty()).enumerate() {
+            let slice = raw.slice(range.clone());
             let nal = match HevcNalUnit::decode_exact(slice.clone()) {
                 Ok(n) => n,
-                Err(_) => continue,
+                Err(_) => {
+                    if let Some(kind) = HevcNaluType::from_header_byte(slice[0]).parameter_kind() {
+                        changes.reject(ordinal, range, kind);
+                    }
+                    continue;
+                }
             };
+            // As in HevcParameterSets, other layers have separate ID spaces.
+            // Keep their physical NALs without changing the base-layer table.
+            if nal.header.layer_id != HevcLayerId::BASE
+                && let Some(kind) = nal.header.nal_unit_type.parameter_kind()
+            {
+                changes.ignore(ordinal, range, kind);
+                nal_units.push(nal);
+                continue;
+            }
             match nal.header.nal_unit_type {
                 HevcNaluType::VpsNut => {
                     if let Ok(vps) = HevcVps::try_from(&nal) {
                         let id = vps.vps_id.get();
-                        if params.hevc_vps.get(&id).map(Bytes::as_ref) != Some(slice.as_ref()) {
-                            params.hevc_vps.insert(id, slice);
-                            ps_updated = true;
-                        }
+                        changes.install(
+                            &mut params.hevc_vps,
+                            ParameterKey::new(ParameterKind::Vps, id),
+                            slice,
+                            ordinal,
+                            range,
+                        );
+                    } else {
+                        changes.reject(ordinal, range, ParameterKind::Vps);
                     }
                 }
                 HevcNaluType::SpsNut => {
                     if let Ok(sps) = HevcSps::try_from(&nal) {
                         let id = sps.sps_id.get();
-                        latest_sps_id = Some(id);
-                        if params.hevc_sps.get(&id).map(Bytes::as_ref) != Some(slice.as_ref()) {
-                            params.hevc_sps.insert(id, slice);
-                            ps_updated = true;
-                        }
+                        changes.install(
+                            &mut params.hevc_sps,
+                            ParameterKey::new(ParameterKind::Sps, id),
+                            StoredNal::new(slice, sps.vps_id),
+                            ordinal,
+                            range,
+                        );
+                    } else {
+                        changes.reject(ordinal, range, ParameterKind::Sps);
                     }
                 }
                 HevcNaluType::PpsNut => {
                     if let Ok(pps) = HevcPps::try_from(&nal) {
                         let id = pps.pps_id.get();
-                        if params.hevc_pps.get(&id).map(Bytes::as_ref) != Some(slice.as_ref()) {
-                            params.hevc_pps.insert(id, slice);
-                            ps_updated = true;
-                        }
+                        changes.install(
+                            &mut params.hevc_pps,
+                            ParameterKey::new(ParameterKind::Pps, id),
+                            StoredNal::new(slice, pps.sps_id),
+                            ordinal,
+                            range,
+                        );
+                    } else {
+                        changes.reject(ordinal, range, ParameterKind::Pps);
                     }
-                }
-                t if t.is_irap() => {
-                    if slice_pps_id.is_none() {
-                        slice_pps_id = peek_hevc_slice_pps_id(t, &nal.payload);
-                    }
-                    is_keyframe = true;
-                    saw_vcl = true;
                 }
                 t if t.is_vcl() => {
-                    if slice_pps_id.is_none() {
+                    if nal.header.is_base_vcl() && slice_pps_id.is_none() {
                         slice_pps_id = peek_hevc_slice_pps_id(t, &nal.payload);
                     }
                     saw_vcl = true;
@@ -2224,102 +2288,10 @@ impl MpegTsStreamDemuxEngine {
             nal_units.push(nal);
         }
 
-        let slice_sps_id = slice_pps_id
-            .and_then(|pps_id| params.hevc_pps.get(&pps_id))
-            .and_then(|pps_bytes| HevcNalUnit::decode_exact(pps_bytes.clone()).ok())
-            .and_then(|pps_nal| HevcPps::try_from(&pps_nal).ok())
-            .map(|pps| pps.sps_id.get())
-            .filter(|id| params.hevc_sps.contains_key(id));
-        let target_sps_id = slice_sps_id.or(latest_sps_id).or(params.active_hevc_sps_id);
-        let active_changed = target_sps_id.is_some() && params.active_hevc_sps_id != target_sps_id;
-
-        if (ps_updated || active_changed || params.last_hevc_hvcc.is_none())
-            && !params.hevc_vps.is_empty()
-            && !params.hevc_sps.is_empty()
-            && !params.hevc_pps.is_empty()
-        {
-            let vps_list: Vec<Bytes> = params.hevc_vps.values().cloned().collect();
-            let sps_list: Vec<Bytes> = params.hevc_sps.values().cloned().collect();
-            let pps_list: Vec<Bytes> = params.hevc_pps.values().cloned().collect();
-            let active_sps_bytes = target_sps_id
-                .and_then(|id| params.hevc_sps.get(&id))
-                .or_else(|| sps_list.first());
-            if let Some(active_sps_bytes) = active_sps_bytes
-                && let Ok(sps_nal) = HevcNalUnit::decode_exact(active_sps_bytes.clone())
-                && let Ok(parsed_sps) = HevcSps::try_from(&sps_nal)
-                && let Ok(hvcc) = HevcDecoderConfigurationRecord::try_from_parameter_sets(
-                    vps_list,
-                    sps_list,
-                    pps_list,
-                    &parsed_sps,
-                )
-                && let Ok(hvcc_bytes) = wire_codec::WireEncode::encode_to_bytes(&hvcc)
-                && (params.last_hevc_hvcc.as_ref() != Some(&hvcc_bytes)
-                    || params.active_hevc_sps_id != Some(parsed_sps.sps_id.get()))
-            {
-                let active_sps_id = parsed_sps.sps_id.get();
-                params.last_hevc_hvcc = Some(hvcc_bytes);
-                params.active_hevc_sps_id = Some(active_sps_id);
-                let config = HevcVideoConfig {
-                    vps: None,
-                    sps: Some(parsed_sps),
-                    pps: None,
-                    hvcc: Some(hvcc),
-                };
-                on_frame(DemuxedFrame {
-                    frame: MediaFrame::VideoConfig {
-                        timestamp_nano: dts_ns,
-                        config: Box::new(VideoConfig::Hevc(Box::new(config))),
-                        layer_id: None,
-                    },
-                    pid,
-                    physical_pid: pid,
-                    vvc_config_generation: None,
-                    pts_ticks_rel,
-                    dts_ticks_rel,
-                    is_inband_config: true,
-                    packet_seqs: pes.packet_seqs.clone(),
-                    pes_header_ref: pes.header_slices.first().cloned(),
-                    payload_slices: Vec::new(),
-                    framed_slices: Vec::new(),
-                    after_discontinuity: pes.after_discontinuity,
-                    vvc_source: None,
-                    is_synthesized_config: true,
-                });
-            }
-        }
-
-        if !allow_vcl || !saw_vcl || nal_units.is_empty() {
-            return Ok(());
-        }
-        on_frame(DemuxedFrame {
-            frame: MediaFrame::Video {
-                frame_info: VideoFrameInfo::new(
-                    VideoCodecCommon::HEVC,
-                    if is_keyframe {
-                        FrameType::KeyFrame
-                    } else {
-                        FrameType::CodedFrames
-                    },
-                    MediaFrameTimestamp::new(pts_ns, dts_ns),
-                ),
-                payload: VideoFrameUnit::Hevc { nal_units },
-            },
-            pid,
-            physical_pid: pid,
-            vvc_config_generation: None,
-            pts_ticks_rel,
-            dts_ticks_rel,
-            is_inband_config: false,
-            packet_seqs: pes.packet_seqs.clone(),
-            pes_header_ref: pes.header_slices.first().cloned(),
-            payload_slices: pes.payload_slices.clone(),
-            framed_slices: pes.payload_slices.clone(),
-            after_discontinuity: pes.after_discontinuity,
-            vvc_source: None,
-            is_synthesized_config: false,
-        });
-        Ok(())
+        (
+            slice_pps_id,
+            saw_vcl.then_some(VideoFrameUnit::Hevc { nal_units }),
+        )
     }
 
     fn emit_audio<FF>(
@@ -2504,6 +2476,7 @@ impl MpegTsStreamDemuxEngine {
                                     vvc_config_generation: None,
                                     pts_ticks_rel: ticks_rel,
                                     dts_ticks_rel: ticks_rel,
+                                    video_config_packet: None,
                                     is_inband_config: true,
                                     packet_seqs: packet_seqs.clone(),
                                     pes_header_ref: pes.header_slices.first().cloned(),
@@ -2534,6 +2507,7 @@ impl MpegTsStreamDemuxEngine {
                         vvc_config_generation: None,
                         pts_ticks_rel: ticks_rel,
                         dts_ticks_rel: ticks_rel,
+                        video_config_packet: None,
                         is_inband_config: false,
                         packet_seqs,
                         pes_header_ref: pes.header_slices.first().cloned(),
@@ -2599,6 +2573,7 @@ impl MpegTsStreamDemuxEngine {
                                 vvc_config_generation: None,
                                 pts_ticks_rel: ticks_rel,
                                 dts_ticks_rel: ticks_rel,
+                                video_config_packet: None,
                                 is_inband_config: true,
                                 packet_seqs: packet_seqs.clone(),
                                 pes_header_ref: pes.header_slices.first().cloned(),
@@ -2628,6 +2603,7 @@ impl MpegTsStreamDemuxEngine {
                         vvc_config_generation: None,
                         pts_ticks_rel: ticks_rel,
                         dts_ticks_rel: ticks_rel,
+                        video_config_packet: None,
                         is_inband_config: false,
                         packet_seqs,
                         pes_header_ref: pes.header_slices.first().cloned(),
@@ -2694,6 +2670,7 @@ impl MpegTsStreamDemuxEngine {
                                 vvc_config_generation: None,
                                 pts_ticks_rel: ticks_rel,
                                 dts_ticks_rel: ticks_rel,
+                                video_config_packet: None,
                                 is_inband_config: true,
                                 packet_seqs: packet_seqs.clone(),
                                 pes_header_ref: pes.header_slices.first().cloned(),
@@ -2723,6 +2700,7 @@ impl MpegTsStreamDemuxEngine {
                         vvc_config_generation: None,
                         pts_ticks_rel: ticks_rel,
                         dts_ticks_rel: ticks_rel,
+                        video_config_packet: None,
                         is_inband_config: false,
                         packet_seqs,
                         pes_header_ref: pes.header_slices.first().cloned(),
@@ -2797,6 +2775,7 @@ impl MpegTsStreamDemuxEngine {
                                 vvc_config_generation: None,
                                 pts_ticks_rel: ticks_rel,
                                 dts_ticks_rel: ticks_rel,
+                                video_config_packet: None,
                                 is_inband_config: true,
                                 packet_seqs: packet_seqs.clone(),
                                 pes_header_ref: pes.header_slices.first().cloned(),
@@ -2826,6 +2805,7 @@ impl MpegTsStreamDemuxEngine {
                         vvc_config_generation: None,
                         pts_ticks_rel: ticks_rel,
                         dts_ticks_rel: ticks_rel,
+                        video_config_packet: None,
                         is_inband_config: false,
                         packet_seqs,
                         pes_header_ref: pes.header_slices.first().cloned(),
@@ -2865,12 +2845,6 @@ fn opus_config_from_pmt(channel_config_code: u8, start_trim: Option<u16>) -> Opu
         _ => OpusHead::stereo_48k(pre_skip),
     };
     OpusConfig::from_opus_head(&head)
-}
-
-fn peek_h264_pps_sps_id(rbsp_payload: &[u8]) -> Option<u8> {
-    let mut br = RbspBitReader::new(rbsp_payload);
-    let _pps_id = br.read_ue().ok()?;
-    u8::try_from(br.read_ue().ok()?).ok()
 }
 
 fn peek_h264_slice_pps_id(rbsp_payload: &[u8]) -> Option<u8> {
@@ -3032,15 +3006,4 @@ fn feed_psi(
         completed.push((sec, slices));
     }
     Ok(completed)
-}
-
-trait SpsChromaFallback {
-    fn chroma_format_idc_or_default(&self) -> ChromaFormatIdc;
-}
-
-impl SpsChromaFallback for Sps {
-    fn chroma_format_idc_or_default(&self) -> ChromaFormatIdc {
-        self.get_chroma_format_idc()
-            .unwrap_or(ChromaFormatIdc::Chroma420)
-    }
 }

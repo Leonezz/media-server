@@ -46,7 +46,10 @@ impl VvcParameterSetsInclusion {
 #[wire(name = "alternative_transfer_characteristics", spec = media_standards::H274_V4, syntax = "8.12.1", semantics = "8.12.2")]
 pub struct VvcAlternativeTransfer {
     /// Preferred transfer function in place of the VUI transfer characteristics.
-    #[wire(reference(spec = media_standards::H273_V4, clause = "Table 3", role = value_table))]
+    #[wire(
+        values = wire_codec::cicp::CicpTransferCharacteristicsV4,
+        reference(spec = media_standards::H273_V4, clause = "Table 3", role = value_table),
+    )]
     pub preferred_transfer_characteristics: CicpTransferCharacteristics,
 }
 

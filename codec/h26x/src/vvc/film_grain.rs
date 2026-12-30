@@ -2,7 +2,7 @@
 //! independently of the decoded picture's chroma format and dimensions.
 use wire_codec::{
     BitCursor, FieldSpec, InspectLabel, WireCodecError, WireCodecResult, WireSchema,
-    cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
+    cicp::{CicpColorPrimaries, CicpMatrixCoefficientsV4, CicpTransferCharacteristics},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, InspectLabel)]
@@ -73,14 +73,23 @@ pub struct VvcFilmGrainColour {
     /// Full-range signal.
     pub fg_full_range_flag: bool,
     /// Primaries of the grain model.
-    #[wire(reference(spec = media_standards::H273_V4, clause = "Table 2", role = value_table))]
+    #[wire(
+        values = wire_codec::cicp::CicpColorPrimariesV4,
+        reference(spec = media_standards::H273_V4, clause = "Table 2", role = value_table),
+    )]
     pub fg_colour_primaries: CicpColorPrimaries,
     /// Transfer function of the grain model.
-    #[wire(reference(spec = media_standards::H273_V4, clause = "Table 3", role = value_table))]
+    #[wire(
+        values = wire_codec::cicp::CicpTransferCharacteristicsV4,
+        reference(spec = media_standards::H273_V4, clause = "Table 3", role = value_table),
+    )]
     pub fg_transfer_characteristics: CicpTransferCharacteristics,
     /// Matrix of the grain model, independent of decoded chroma subsampling.
-    #[wire(reference(spec = media_standards::H273_V4, clause = "Table 4", role = value_table))]
-    pub fg_matrix_coeffs: CicpMatrixCoefficients,
+    #[wire(
+        values = wire_codec::cicp::CicpMatrixCoefficientsV4,
+        reference(spec = media_standards::H273_V4, clause = "Table 4", role = value_table),
+    )]
+    pub fg_matrix_coeffs: CicpMatrixCoefficientsV4,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
@@ -147,8 +156,8 @@ impl VvcFilmGrainColour {
                 )
             })?;
         let fg_matrix_coeffs = b.try_map_bits(f.fg_matrix_coeffs, 8, |v| {
-            use CicpMatrixCoefficients::{Identity, YCgCo, YCgCoRe, YCgCoRo};
-            match CicpMatrixCoefficients::from_u8_opt(v as u8) {
+            use CicpMatrixCoefficientsV4::{Identity, YCgCo, YCgCoRe, YCgCoRo};
+            match CicpMatrixCoefficientsV4::from_u8_opt(v as u8) {
                 Some(Identity | YCgCoRe | YCgCoRo) if y != c => Err(WireCodecError::InvalidData(
                     "grain matrix requires equal bit depths",
                 )),

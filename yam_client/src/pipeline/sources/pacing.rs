@@ -138,22 +138,29 @@ pub(super) fn spawn_reader(
         let started = Instant::now();
         let mut pacer = LoopPacer::new();
         let (raw_tx, mut raw_rx) = mpsc::channel(read_ahead);
-        let reader_cancel = cancel.clone();
+        let reader_cancel = cancel.child_token();
+        let stop_reader = reader_cancel.clone().drop_guard();
         let reader = tokio::task::spawn_blocking(move || read(raw_tx, reader_cancel));
         // The reader supplies one continuous timeline. Keep one wall-clock
         // anchor so the final sample of each pass is paced too.
-        while let Some(frame) = tokio::select! {
+        tokio::select! {
             biased;
-            _ = cancel.cancelled() => None,
-            recv = raw_rx.recv() => recv,
-        } {
-            if !pacer.send(frame, pace, &cancel, &tx).await {
-                break;
-            }
+            _ = cancel.cancelled() => {}
+            _ = tx.closed() => {}
+            _ = async {
+                while let Some(frame) = raw_rx.recv().await {
+                    if !pacer.send(frame, pace, &cancel, &tx).await {
+                        break;
+                    }
+                }
+            } => {}
         }
         // Closing the receiver releases a blocked producer. Only the join
         // tells us whether it reached EOF, failed to demux or panicked.
         drop(raw_rx);
+        // A stdin pipe can stay open with no more data. Stop its blocking
+        // read before joining even when the output receiver was dropped.
+        drop(stop_reader);
         let summary = join_result(reader.await)?;
         Ok(SourceReport {
             kind: summary.kind.into(),
@@ -267,5 +274,37 @@ impl LoopPacer {
             shift_frame_timestamp(frame, self.base_offset_ns);
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn closing_the_receiver_interrupts_an_idle_reader_before_join() {
+        let cancel = CancellationToken::new();
+        let source = spawn_reader(
+            "-".into(),
+            PaceMode::Asap,
+            cancel.clone(),
+            1,
+            |_frames, stop| {
+                // Keep the producer open, like a pipe waiting for more data.
+                tokio::runtime::Handle::current().block_on(async {
+                    tokio::time::timeout(Duration::from_secs(3), stop.cancelled())
+                        .await
+                        .expect("reader did not receive its stop signal");
+                });
+                Ok(FileSummary {
+                    kind: "mp4",
+                    bytes_received: 0,
+                    detail: serde_json::Value::Null,
+                })
+            },
+        );
+        drop(source.rx);
+        assert_eq!(source.task.await.unwrap().unwrap().frames_emitted, 0);
+        assert!(!cancel.is_cancelled());
     }
 }

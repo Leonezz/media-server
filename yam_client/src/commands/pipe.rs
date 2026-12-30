@@ -16,7 +16,7 @@ use crate::{
         sources::{
             FileSource, IvfInput,
             mp4::is_mp4_file_path,
-            protocol::{ProtocolPullConfig, spawn_protocol_pull_source},
+            protocol::{ProtocolPullConfig, PullPurpose, spawn_pull_with_selection},
             synthetic::spawn_synthetic_source,
         },
         validate_timeout,
@@ -132,6 +132,25 @@ async fn execute_inner(
     }
     let input =
         (args.input != "synthetic" && pull_target.is_none()).then(|| Path::new(&args.input));
+    let format = args.in_format.unwrap_or_else(|| {
+        if Path::new(&args.input)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("ts"))
+        {
+            FileInputFormat::Ts
+        } else if input.is_some() && args.input != "-" && is_mp4_file_path(&args.input) {
+            FileInputFormat::Mp4
+        } else {
+            FileInputFormat::Flv
+        }
+    });
+    let use_mp4 = input.is_some() && format == FileInputFormat::Mp4;
+    if !use_mp4 && (args.video_track.is_some() || args.audio_track.is_some()) {
+        return Err(ClientError::InvalidArgument(
+            "--video-track and --audio-track require MP4 input (use --in-format mp4 for stdin)"
+                .into(),
+        ));
+    }
     let tap = prepare_outputs(
         input,
         outputs.iter().filter_map(|output| match output {
@@ -142,9 +161,15 @@ async fn execute_inner(
     )?;
 
     let setup_guard = cancel.clone().drop_guard();
+    let needs_selection = outputs
+        .iter()
+        .any(|o| matches!(o, Output::Recording(file) if file.needs_track_selection()));
 
-    let source = if args.input == "synthetic" {
-        spawn_synthetic_source(args.synthetic.clone(), cancel.clone())?
+    let (source, track_selection) = if args.input == "synthetic" {
+        (
+            spawn_synthetic_source(args.synthetic.clone(), cancel.clone())?,
+            None,
+        )
     } else if let Some(target) = pull_target {
         let cfg = ProtocolPullConfig {
             target,
@@ -163,20 +188,13 @@ async fn execute_inner(
             moq: Default::default(),
             ordered: outputs.iter().any(|o| matches!(o, Output::Recording(_))),
         };
-        spawn_protocol_pull_source(cfg, tap.producer(), cancel.clone())?
+        let purpose = if needs_selection {
+            PullPurpose::RecordWithSelection
+        } else {
+            PullPurpose::Playback
+        };
+        spawn_pull_with_selection(cfg, tap.producer(), cancel.clone(), purpose)?
     } else {
-        let format = args.in_format.unwrap_or_else(|| {
-            if Path::new(&args.input)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("ts"))
-            {
-                FileInputFormat::Ts
-            } else if args.input != "-" && is_mp4_file_path(&args.input) {
-                FileInputFormat::Mp4
-            } else {
-                FileInputFormat::Flv
-            }
-        });
         FileSource {
             format,
             input: args.input,
@@ -186,7 +204,7 @@ async fn execute_inner(
             video_track: args.video_track,
             audio_track: args.audio_track,
         }
-        .spawn(&global, cancel.clone())
+        .spawn(&global, cancel.clone(), needs_selection)
         .await?
     };
 
@@ -194,7 +212,9 @@ async fn execute_inner(
         .into_iter()
         .map(|output| match output {
             Output::Stats(kind) => Ok(spawn_stats_sink(kind)),
-            Output::Recording(file) => Ok(file.spawn(args.flv_mode, cancel.clone())),
+            Output::Recording(file) => {
+                Ok(file.spawn(args.flv_mode, cancel.clone(), track_selection.clone()))
+            }
             Output::Push(target) => {
                 let push_cfg = ProtocolPushConfig {
                     target,
@@ -234,6 +254,8 @@ pub async fn run(global: GlobalOpts, args: PipeArgs) -> ClientResult<()> {
             report.frames_forwarded,
             report.elapsed_ms,
         )?;
+        super::write_track_selection(out, &report.source)?;
+        super::write_protocol_detail(out, report.source.detail.as_ref())?;
         for (idx, sink) in report.sinks.iter().enumerate() {
             writeln!(
                 out,
@@ -243,6 +265,7 @@ pub async fn run(global: GlobalOpts, args: PipeArgs) -> ClientResult<()> {
                 sink.frames_consumed,
                 sink.bytes_sent,
             )?;
+            super::write_protocol_detail(out, sink.detail.as_ref())?;
         }
         Ok(())
     })

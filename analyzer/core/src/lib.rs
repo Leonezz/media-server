@@ -8,13 +8,13 @@ mod session;
 pub use session::*;
 mod context;
 pub use context::{
-    BoundState, FramingIndex, LengthFailure, LengthFailures, StateBinding, StateChange,
-    StateDecision, StateHistory, StateOrigin, StateVersion,
+    BoundState, DescriptionId, FramingIndex, LengthFailure, LengthFailures, StateBinding,
+    StateChange, StateDecision, StateHistory, StateOrigin, StateVersion, WidthDeclaration,
 };
 mod capture;
 pub use capture::{
     CaptureBoundary, CaptureEnd, CaptureInput, CaptureLimit, CaptureLimits, CaptureRejection,
-    CaptureUsage,
+    CaptureTransport, CaptureUsage, LiveSource,
 };
 mod identity;
 pub use identity::{CodecId, InvalidKey, Key};
@@ -60,7 +60,7 @@ pub use export::{
 pub use filter::{FilterExpr, FilterMode, QuickFilter};
 pub use inspect::{
     CompositionClock, CoverageSummary, DecodeState, Expansion, ExpansionError, FieldExplanation,
-    FieldMeasurement, InspectView, RecordRole, SyntaxProfile, UnitProfile, UnitRole,
+    FieldMeasurement, InspectView, LengthRead, RecordRole, SyntaxProfile, UnitProfile, UnitRole,
     format_syntax_tree_text, format_view_text, inspect_lineage_node,
 };
 pub use lineage::{

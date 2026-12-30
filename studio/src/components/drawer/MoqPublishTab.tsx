@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { MediaFailure } from '@/core/media/media-error';
+import { MediaFailure, mediaHint } from '@/core/media/media-error';
+import { moqTransportIssue } from '@/core/media/moq-session';
 import { Button } from '@/components/ui/primitives';
 import {
   probeSupportedMoqCodecs,
@@ -11,7 +12,9 @@ import {
 } from '@/core/media-clients';
 import { cn } from '@/lib/utils';
 import {
+  browserPublishTarget,
   parseWhipPreset,
+  publishConflictHint,
   publishFromBrowser,
   useBrowserPublishStore,
   type WhipResPreset,
@@ -32,7 +35,7 @@ export function MoqPublishTab({
   certHashPreview?: string;
   onOpenStream: () => void;
 }) {
-  const pubState = useBrowserPublishStore();
+  const { publisher, blockedBy } = browserPublishTarget(useBrowserPublishStore(), 'moq', app, stream);
   const [sourceKind, setSourceKind] = useState<'test' | 'camera' | 'screen' | 'file'>('test');
   const [resPreset, setResPreset] = useState<WhipResPreset>('720p30');
   const [maxKbps, setMaxKbps] = useState<number>(1500);
@@ -43,36 +46,40 @@ export function MoqPublishTab({
     return { width, height, fps, maxBitrateKbps: maxKbps };
   }, [resPreset, maxKbps]);
   const [probe, setProbe] = useState<{ settings: MoqVideoSettings; support: MoqCodecSupport }>();
-  const codecSupport = probe?.settings === settings ? probe.support : undefined;
+  const transportIssue = moqTransportIssue();
+  const codecSupport = !transportIssue && probe?.settings === settings ? probe.support : undefined;
   const videoCodec = selectedVideo ?? (['h264', 'vp8', 'vp9', 'av1', 'hevc'] as const)
     .find(kind => codecSupport?.video[kind]) ?? 'h264';
   const unavailable = codecSupport && (!codecSupport.video[videoCodec]
     || (audioCodec !== 'none' && !codecSupport.audio[audioCodec]));
   const [localFile, setLocalFile] = useState<File | null>(null);
   const [moqError, setMoqError] = useState<string | null>(null);
+  const error = mediaHint(transportIssue) ?? moqError;
   const [moqBusy, setMoqBusy] = useState(false);
-  const settingsLocked = pubState.active || moqBusy;
+  const settingsLocked = !!publisher || moqBusy;
 
+  const previewStream = publisher?.previewStream;
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
 
   useEffect(() => {
+    if (transportIssue) return;
     const abort = new AbortController();
     void probeSupportedMoqCodecs(settings, abort.signal).then((support) => {
       if (!abort.signal.aborted) setProbe({ settings, support });
     });
     return () => abort.abort();
-  }, [settings]);
+  }, [settings, transportIssue]);
 
   useEffect(() => {
     const el = previewVideoRef.current;
     if (!el) return;
-    if (pubState.previewStream) {
-      el.srcObject = pubState.previewStream;
+    if (previewStream) {
+      el.srcObject = previewStream;
       void el.play().catch(() => {});
     } else {
       el.srcObject = null;
     }
-  }, [pubState.previewStream]);
+  }, [previewStream]);
 
   const handleStartMoq = async () => {
     setMoqError(null);
@@ -80,7 +87,8 @@ export function MoqPublishTab({
     const { width, height, fps } = settings;
     try {
       await publishFromBrowser({
-        app, stream, width, height, fps, sourceKind, localFile, label: 'MoQ 推流中',
+        protocol: 'moq', app, stream, width, height, fps, sourceKind, localFile,
+        label: 'MoQ 推流中', preflight: moqTransportIssue,
       }, (mediaStream, onStateChange, signal, fail) => startMoqPublish({
         signal, onError: (error) => {
           if (signal.aborted) return;
@@ -138,9 +146,9 @@ export function MoqPublishTab({
           ref={previewVideoRef}
           muted
           playsInline
-          className={cn('w-full h-full object-contain', !pubState.previewStream && 'hidden')}
+          className={cn('w-full h-full object-contain', !previewStream && 'hidden')}
         />
-        {!pubState.previewStream && (
+        {!previewStream && (
           <div className="text-center space-y-1 p-4">
             <div className="text-zinc-300 font-medium">
               WebTransport + WebCodecs ({videoCodec.toUpperCase()}
@@ -157,7 +165,7 @@ export function MoqPublishTab({
           </div>
         )}
         <div className="absolute top-2 right-2 px-2 py-0.5 rounded bg-zinc-950/85 border border-zinc-800 text-[11px] mono-num text-zinc-200">
-          {pubState.active ? `● ${pubState.stateLabel}` : '待命'}
+          {publisher ? `● ${publisher.stateLabel}` : '待命'}
         </div>
       </div>
 
@@ -240,36 +248,41 @@ export function MoqPublishTab({
         </div>
       </div>
 
-      {moqError && (
-        <div className="p-2.5 rounded bg-rose-500/15 border border-rose-500/40 text-rose-300 mono-num">
-          {moqError}
+      {error && (
+        <div role="status" className="p-2.5 rounded bg-rose-500/15 border border-rose-500/40 text-rose-300 mono-num">
+          {error}
         </div>
       )}
 
+      {blockedBy && <p role="status" className="text-amber-300">{publishConflictHint(blockedBy)}</p>}
+
       <div className="flex gap-2">
-        {pubState.active && pubState.app === app && pubState.stream === stream ? (
+        {publisher ? (
           <>
             <Button
+              key={publisher.attemptId}
               className="flex-1"
               variant="danger"
-              onClick={() => void pubState.finishCurrent()}
+              onClick={() => void publisher.finishCurrent()}
             >
-              停止 MoQ 推流
+              {publisher.active ? '停止 MoQ 推流' : '取消 MoQ 推流'}
             </Button>
-            <Button variant="primary" onClick={onOpenStream}>
-              查看流详情 →
-            </Button>
+            {publisher.active && (
+              <Button variant="primary" onClick={onOpenStream}>
+                查看流详情 →
+              </Button>
+            )}
           </>
         ) : (
           <Button
             className="w-full"
             size="md"
             variant="primary"
-            disabled={moqBusy || !stream || !codecSupport || !!unavailable}
+            disabled={!!blockedBy || !!transportIssue || moqBusy || !stream || !codecSupport || !!unavailable}
             onClick={() => void handleStartMoq()}
           >
-            {moqBusy ? '正在建立 WebTransport + MOQT SETUP…'
-              : !codecSupport ? '正在检查编码器…'
+            {blockedBy ? '开始 MoQ 推流' : moqBusy ? '正在建立 WebTransport + MOQT SETUP…'
+              : !transportIssue && !codecSupport ? '正在检查编码器…'
               : unavailable ? '请改选可用的编解码器' : '开始 MoQ 推流'}
           </Button>
         )}

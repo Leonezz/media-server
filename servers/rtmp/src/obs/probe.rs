@@ -254,8 +254,10 @@ impl RtmpSessionObs {
             MediaFrame::AudioConfig { config, .. } => {
                 let c: AudioCodecCommon = config.as_ref().into();
                 obs.audio_codec.set(c.get_codec_name().to_owned());
-                if matches!(c, AudioCodecCommon::OPUS | AudioCodecCommon::AC3)
-                    || (enhanced_audio && c == AudioCodecCommon::MP3)
+                if matches!(
+                    c,
+                    AudioCodecCommon::OPUS | AudioCodecCommon::AC3 | AudioCodecCommon::EAC3
+                ) || (enhanced_audio && c == AudioCodecCommon::MP3)
                 {
                     obs.enhanced_flv.store(true, Ordering::Relaxed);
                 }
@@ -267,8 +269,10 @@ impl RtmpSessionObs {
                 {
                     obs.audio_codec.set(c.get_codec_name().to_owned());
                 }
-                if matches!(c, AudioCodecCommon::OPUS | AudioCodecCommon::AC3)
-                    || (enhanced_audio && c == AudioCodecCommon::MP3)
+                if matches!(
+                    c,
+                    AudioCodecCommon::OPUS | AudioCodecCommon::AC3 | AudioCodecCommon::EAC3
+                ) || (enhanced_audio && c == AudioCodecCommon::MP3)
                 {
                     obs.enhanced_flv.store(true, Ordering::Relaxed);
                 }

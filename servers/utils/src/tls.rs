@@ -1174,6 +1174,10 @@ pub fn sha256_lower_hex(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/rsa_fixture.rs"]
+pub(crate) mod rsa_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use tokio::{
@@ -1511,34 +1515,10 @@ mod tests {
 
     #[tokio::test]
     async fn reload_pem_enforces_dtls_compatibility_without_replacing_active_cert() {
-        let dir =
-            std::env::temp_dir().join(format!("yams-tls-dtls-reload-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let rsa = rsa_fixture::RsaFixture::new();
+        let dir = &rsa.dir;
         let (ec_cert, ec_key, _) =
-            write_test_cert(&dir, -time::Duration::hours(1), time::Duration::days(2));
-        let rsa_cert_path = dir.join("rsa-cert.pem");
-        let rsa_key_path = dir.join("rsa-key.pem");
-        let status = std::process::Command::new("openssl")
-            .args([
-                "req",
-                "-x509",
-                "-newkey",
-                "rsa:2048",
-                "-nodes",
-                "-keyout",
-                rsa_key_path.to_str().unwrap(),
-                "-out",
-                rsa_cert_path.to_str().unwrap(),
-                "-subj",
-                "/CN=localhost",
-                "-days",
-                "1",
-            ])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .expect("openssl required for RSA-2048 reload test");
-        assert!(status.success());
+            write_test_cert(dir, -time::Duration::hours(1), time::Duration::days(2));
 
         // Plain TLS resolver (not bound to DTLS) continues to allow RSA-2048 reload.
         let tls_only_cert = dir.join("tls-cert.pem");
@@ -1552,8 +1532,8 @@ mod tests {
         .prepare()
         .await
         .unwrap();
-        std::fs::copy(&rsa_cert_path, &tls_only_cert).unwrap();
-        std::fs::copy(&rsa_key_path, &tls_only_key).unwrap();
+        std::fs::copy(&rsa.cert, &tls_only_cert).unwrap();
+        std::fs::copy(&rsa.key, &tls_only_key).unwrap();
         tls_only.resolver().reload_pem().await.unwrap();
 
         // DTLS-bound resolver rejects RSA-2048 reload and keeps the active ECDSA cert.
@@ -1569,8 +1549,8 @@ mod tests {
             .resolver()
             .require_dtls_compatibility()
             .unwrap();
-        std::fs::copy(&rsa_cert_path, &ec_cert).unwrap();
-        std::fs::copy(&rsa_key_path, &ec_key).unwrap();
+        std::fs::copy(&rsa.cert, &ec_cert).unwrap();
+        std::fs::copy(&rsa.key, &ec_key).unwrap();
         let err = dtls_acceptor.resolver().reload_pem().await.unwrap_err();
         assert!(matches!(err, ServerTlsError::UnsupportedDtlsKey));
         assert_eq!(dtls_acceptor.resolver().leaf_sha256_hex(), initial_fp);
@@ -1582,8 +1562,6 @@ mod tests {
             .err()
             .unwrap();
         assert!(matches!(err, ServerTlsError::UnsupportedDtlsKey));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[allow(deprecated)]

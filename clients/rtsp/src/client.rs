@@ -1,18 +1,22 @@
 //! Thin single-loop Tokio driver (`RtspClient`) driving [`RtspClientEngine`](crate::engine::RtspClientEngine) over TCP (`rtsp://`),
-//! TLS (`rtsps://`), and per-track even/odd UDP RTP/RTCP unicast socket pairs.
+//! TLS (`rtsps://`), and per-track UDP unicast with optional negotiated RTP/RTCP multiplexing.
 
-use std::{net::SocketAddr, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use client_utils::{
-    sink::{ClientControl, FrameSink},
+    sink::{ClientControl, DeliveryDriver, FrameSink, PlaybackTracks},
     tap::{NoopTap, WireTap},
     tls::ClientTlsConfig,
 };
 use media_core::MediaFrame;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::{
-    engine::{RtspClientEngineConfig, RtspNegotiatedTransport},
+    engine::{RtspClientEngineConfig, RtspTrackReport},
     errors::RtspClientResult,
     sdp::RtspPublishTracks,
     url::RtspTargetUrl,
@@ -27,8 +31,8 @@ use publication::Publication;
 pub struct RtspClientConfig {
     pub session: client_utils::sink::SessionOptions,
     pub connect_timeout: Duration,
-    /// When `engine.transport == UdpWithTcpFallback`, maximum wait after `PLAY` with zero inbound
-    /// UDP RTP packets before reconnecting over TCP Interleaved.
+    /// Under `UdpWithTcpFallback`, maximum wait after `PLAY` with no
+    /// accepted RTP packets before reconnecting over TCP Interleaved.
     pub udp_media_fallback_timeout: Duration,
     /// After discovering one track, wait this long for evidence of a second.
     /// Known tracks must provide configuration within the five-second probe budget.
@@ -53,6 +57,19 @@ impl Default for RtspClientConfig {
     }
 }
 
+/// Why the client used the explicitly enabled UDP-to-TCP fallback.
+#[derive(Debug, Clone)]
+pub enum RtspUdpFallback {
+    SetupRejected {
+        track_index: usize,
+    },
+    /// The TCP retry uses a fresh connection and its own time origin.
+    MediaTimeout {
+        play_started_ms: u64,
+        tracks: Vec<RtspTrackReport>,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct RtspSessionReport {
     pub target: RtspTargetUrl,
@@ -60,8 +77,11 @@ pub struct RtspSessionReport {
     pub peer_addr: SocketAddr,
     /// The peer assigned a Session token. Its value stays in the dialog.
     pub session_established: bool,
-    pub negotiated_transports: Vec<RtspNegotiatedTransport>,
-    pub udp_fell_back_to_tcp: bool,
+    /// A successful PLAY response, measured from control connection setup.
+    /// SETUP alone never sets this value.
+    pub play_started_ms: Option<u64>,
+    pub tracks: Vec<RtspTrackReport>,
+    pub udp_fallback: Option<RtspUdpFallback>,
     pub frames_received: u64,
     pub frames_published: u64,
     pub rtp_packets_received: u64,
@@ -147,10 +167,37 @@ impl<T: WireTap> RtspClient<T> {
         sink: &mut S,
         control_rx: Option<&mut mpsc::Receiver<ClientControl>>,
     ) -> RtspClientResult<RtspSessionReport> {
+        self.pull_target_with_selection(target, sink, control_rx, None)
+            .await
+    }
+
+    /// Report the tracks selected by SETUP and PLAY before delivering media.
+    pub async fn pull_target_with_selection<S: FrameSink>(
+        self,
+        target: RtspTargetUrl,
+        sink: &mut S,
+        control_rx: Option<&mut mpsc::Receiver<ClientControl>>,
+        track_selection: Option<watch::Sender<Option<PlaybackTracks>>>,
+    ) -> RtspClientResult<RtspSessionReport> {
         self.validate_target(&target)?;
-        let delivery =
-            client_utils::sink::DeliveryDriver::new(sink, self.config.session.delivery, true)?;
-        self.run_session(target, delivery, control_rx).await
+        let policy = self.config.session.delivery;
+        if T::ENABLED {
+            // The protocol and sink must publish to the same session even
+            // for taps which cannot be cloned. No shared allocation for NoopTap.
+            let tap = Arc::new(Mutex::new(self.tap));
+            let delivery = DeliveryDriver::new_with_tap(sink, policy, true, &tap)?
+                .with_track_selection(track_selection);
+            RtspClient {
+                config: self.config,
+                tap,
+            }
+            .run_session(target, delivery, control_rx)
+            .await
+        } else {
+            let delivery =
+                DeliveryDriver::new(sink, policy, true)?.with_track_selection(track_selection);
+            self.run_session(target, delivery, control_rx).await
+        }
     }
 
     /// Push (`ANNOUNCE -> SETUP;mode=RECORD -> RECORD`) live [`MediaFrame`]s from `frames_rx`,

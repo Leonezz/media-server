@@ -10,8 +10,9 @@ use moq_formats::{
     primitives::{GroupId, Location, ObjectId, RequestId, SubgroupId, TrackAlias},
     transport::{
         data_streams::{
-            DATAGRAM_TYPE_PADDING, ObjectDatagram, ObjectStatus, STREAM_TYPE_FETCH_HEADER,
-            SubgroupHeader, SubgroupIdMode, SubgroupObjectRecord, UniStreamHeader,
+            DATAGRAM_TYPE_PADDING, FetchStreamState, ObjectDatagram, ObjectStatus,
+            STREAM_TYPE_FETCH_HEADER, SubgroupHeader, SubgroupIdMode, SubgroupObjectRecord,
+            UniStreamHeader,
         },
         error_codes::{SessionErrorCode, StreamResetErrorCode},
         params::GroupOrder,
@@ -23,7 +24,8 @@ use yams_diagnostics::{ContextFrame, Diagnostic, ResultExt, frame};
 use super::{
     ActiveOutboundSubgroup, InboundTrack, InboundUniEnd, InboundUniState, MoqtSessionEngine,
     MoqtSessionEvent, MoqtTransportAction, ObjectDelivery, ObjectEvent, ObjectMode,
-    OutboundSubgroupKey, OutboundUniContext, SubgroupSource, subscriptions::LiveObject,
+    OutboundSubgroupKey, OutboundUniContext, StreamPriority, SubgroupSource,
+    subscriptions::LiveObject,
 };
 
 fn object_failure(
@@ -67,7 +69,8 @@ pub(super) fn predates_request(id: RequestId, local_request_end: RequestId) -> b
 
 enum Delivery {
     Reading,
-    WaitingForAlias,
+    WaitingForBinding,
+    WaitingForGroup(TrackAlias),
     Discard,
 }
 
@@ -77,6 +80,7 @@ enum Delivery {
 #[derive(Debug, Default)]
 pub(super) struct SubgroupTimes {
     scanned: usize,
+    announced: bool,
     headers: VecDeque<HeaderRun>,
 }
 
@@ -120,6 +124,7 @@ impl InboundUniState {
 
     fn take_subgroup_times(&mut self, len: usize, now: Instant) -> (Instant, Instant) {
         let times = &mut self.subgroup_times;
+        times.announced = false;
         let Some(run) = times.headers.front_mut() else {
             return (self.record_start.take().unwrap_or(now), now);
         };
@@ -159,7 +164,7 @@ impl MoqtSessionEngine {
             if self.ignored_inbound_uni.remove(&id) {
                 return;
             }
-            // A terminal stream may still be awaiting alias resolution.
+            // A terminal stream may still be awaiting an alias or Fill order.
             // A later RESET cannot replace its first FIN or RESET.
             if self
                 .inbound_uni
@@ -175,15 +180,22 @@ impl MoqtSessionEngine {
                 if let Some(fetch) = self.inbound_fetches.get(&request_id)
                     && fetch.stream_id == Some(id)
                 {
-                    if let Some(subscription) = fetch.subscription {
-                        // A fill can fail independently, including the initial
-                        // fill whose ID also identifies the live subscription.
-                        self.inbound_fetches.remove(&request_id);
-                        self.pending_events.push(MoqtSessionEvent::FillAborted {
-                            request_id,
-                            subscription,
+                    let mut state = removed.expect("bound FETCH header");
+                    if fetch.state.is_none() && !state.buf.is_empty() {
+                        // Keep complete records preceding the RESET. Only the
+                        // pending response can tell us how to decode them.
+                        state.end = Some(InboundUniEnd {
+                            received_at: self.now,
+                            reset: Some(code),
                         });
-                        self.end_inbound_stream(subscription, id);
+                        self.inbound_uni.insert(id, state);
+                    } else if fetch.subscription.is_some() {
+                        self.finish_inbound_fetch(request_id, id, Some(code));
+                    } else if code == StreamResetErrorCode::MalformedTrack {
+                        // §12.1 applies to every request for this name from
+                        // the same publisher, even before FETCH receives OK.
+                        let track = fetch.track.clone();
+                        self.cancel_malformed_track(&track);
                     } else {
                         self.reject_reset_request(request_id);
                     }
@@ -215,7 +227,11 @@ impl MoqtSessionEngine {
                     }
                     return;
                 }
-                self.finish_inbound_subgroup(id, header, state, end);
+                // Keep the first terminal signal on the same parser as the
+                // prefix. A waiting RESET must not overtake an older group.
+                state.end = Some(end);
+                self.inbound_uni.insert(id, state);
+                self.handle_object_stream(id, &[], false, self.local.next, self.now);
             } else if report_unknown {
                 self.pending_events
                     .push(MoqtSessionEvent::InboundDataReset {
@@ -315,6 +331,25 @@ impl MoqtSessionEngine {
         first_request_end: RequestId,
         received_at: Instant,
     ) {
+        let terminal = fin
+            || self
+                .inbound_uni
+                .get(&stream_id)
+                .is_some_and(|s| s.end.is_some());
+        self.parse_object_stream(stream_id, data, fin, first_request_end, received_at);
+        if terminal && !self.closed && !self.inbound_uni.contains_key(&stream_id) {
+            self.release_groups(super::group_order::Release::Progress);
+        }
+    }
+
+    pub(super) fn parse_object_stream(
+        &mut self,
+        stream_id: StreamId,
+        data: &[u8],
+        fin: bool,
+        first_request_end: RequestId,
+        received_at: Instant,
+    ) {
         if self.ignored_inbound_uni.contains(&stream_id) {
             if fin {
                 self.ignored_inbound_uni.remove(&stream_id);
@@ -331,6 +366,7 @@ impl MoqtSessionEngine {
                 return;
             }
             None => InboundUniState {
+                read_order: Default::default(),
                 local_request_end: first_request_end,
                 buf: BytesMut::new(),
                 header: None,
@@ -381,20 +417,29 @@ impl MoqtSessionEngine {
             }
         };
         match delivery {
-            Err(error)
-                if error.is_malformed_track() && self.cfg.object_mode == ObjectMode::Opaque =>
-            {
-                match header {
-                    UniStreamHeader::Subgroup(_) => {
-                        self.malformed_objects(state.recipients.affected());
-                    }
-                    UniStreamHeader::Fetch(header) => self.malformed_objects(&[header.request_id]),
+            Err(error) if error.is_malformed_track() => {
+                let track = match header {
+                    UniStreamHeader::Subgroup(header) => self
+                        .inbound_alias_to_track
+                        .get(&header.track_alias)
+                        .map(|binding| &binding.track),
+                    UniStreamHeader::Fetch(header) => self
+                        .inbound_fetches
+                        .get(&header.request_id)
+                        .map(|fetch| &fetch.track),
+                };
+                if let Some(track) = track.cloned() {
+                    self.cancel_malformed_track(&track);
                 }
                 self.evict_inbound_uni_stream(stream_id, state.end.is_some());
             }
             Err(error) => self.fail_decode(error, "moq.uni_stream"),
             Ok(Delivery::Discard) => self.evict_inbound_uni_stream(stream_id, state.end.is_some()),
-            Ok(Delivery::WaitingForAlias) => {
+            Ok(Delivery::WaitingForGroup(alias)) => {
+                self.inbound_uni.insert(stream_id, state);
+                self.check_group_budget(alias);
+            }
+            Ok(Delivery::WaitingForBinding) => {
                 self.inbound_uni.insert(stream_id, state);
                 let (streams, bytes) = self.unresolved_inbound_uni_usage();
                 if streams > super::MAX_UNRESOLVED_ALIAS_STREAMS
@@ -402,7 +447,7 @@ impl MoqtSessionEngine {
                 {
                     self.fail_decode(
                         MoqFormatError::ProtocolViolation(
-                            "unresolved track alias buffer limit exceeded".into(),
+                            "unresolved object stream buffer limit exceeded".into(),
                         ),
                         "moq.uni_stream",
                     );
@@ -423,17 +468,7 @@ impl MoqtSessionEngine {
                         self.finish_inbound_subgroup(stream_id, header, state, end);
                     }
                     UniStreamHeader::Fetch(header) => {
-                        let subscription = self
-                            .inbound_fetches
-                            .remove(&header.request_id)
-                            .and_then(|fetch| fetch.subscription);
-                        self.pending_events
-                            .push(MoqtSessionEvent::FetchStreamFinished {
-                                request_id: header.request_id,
-                            });
-                        if let Some(subscription) = subscription {
-                            self.end_inbound_stream(subscription, stream_id);
-                        }
+                        self.finish_inbound_fetch(header.request_id, stream_id, end.reset);
                     }
                 }
             }
@@ -496,15 +531,6 @@ impl MoqtSessionEngine {
         self.end_inbound_subgroup(stream_id, state.recipients);
     }
 
-    fn malformed_objects(&mut self, requests: &[RequestId]) {
-        for &request_id in requests {
-            self.pending_events.push(MoqtSessionEvent::Object {
-                request_id,
-                event: ObjectEvent::MalformedTrack,
-            });
-        }
-    }
-
     fn receive_subgroup(
         &mut self,
         stream_id: StreamId,
@@ -529,7 +555,7 @@ impl MoqtSessionEngine {
                 if self.cfg.object_mode == ObjectMode::Opaque {
                     state.note_subgroup_times(header.has_properties, read_at);
                 }
-                return Ok(Delivery::WaitingForAlias);
+                return Ok(Delivery::WaitingForBinding);
             }
             state.recipients = self.begin_inbound_subgroup(
                 stream_id,
@@ -540,6 +566,9 @@ impl MoqtSessionEngine {
             if state.recipients.unresolved() {
                 return Ok(Delivery::Discard);
             }
+        }
+        if self.hold_newer_group(state) {
+            return Ok(Delivery::WaitingForGroup(header.track_alias));
         }
         while !state.buf.is_empty() {
             if state.subgroup_ended {
@@ -560,6 +589,23 @@ impl MoqtSessionEngine {
             let Some((record, raw_properties)) = record else {
                 if self.cfg.object_mode == ObjectMode::Opaque {
                     state.note_subgroup_times(header.has_properties, read_at);
+                    if !state.subgroup_times.announced
+                        && !state.subgroup_times.headers.is_empty()
+                        && let Some(object) = SubgroupObjectRecord::pending_object_id(
+                            header.has_properties,
+                            &state.buf,
+                            state.previous_object,
+                        )?
+                    {
+                        state.subgroup_times.announced = true;
+                        self.note_live_start(
+                            &state.recipients,
+                            Location {
+                                group: header.group_id,
+                                object,
+                            },
+                        );
+                    }
                 }
                 break;
             };
@@ -607,6 +653,39 @@ impl MoqtSessionEngine {
         Ok(Delivery::Reading)
     }
 
+    pub(super) fn resolve_inbound_fill_order(&mut self, id: RequestId, order: GroupOrder) {
+        if let Some(fetch) = self.inbound_fetches.get_mut(&id)
+            && fetch.state.is_none()
+        {
+            fetch.state = Some(FetchStreamState::new(order));
+            if let Some(stream_id) = fetch.stream_id {
+                self.handle_uni_stream_data(stream_id, &[], false);
+            }
+        }
+    }
+
+    fn finish_inbound_fetch(
+        &mut self,
+        request_id: RequestId,
+        stream_id: StreamId,
+        reset: Option<StreamResetErrorCode>,
+    ) {
+        let Some(fetch) = self.inbound_fetches.remove(&request_id) else {
+            return;
+        };
+        let event = match (fetch.subscription, reset) {
+            (Some(subscription), Some(_)) => MoqtSessionEvent::FillAborted {
+                request_id,
+                subscription,
+            },
+            _ => MoqtSessionEvent::FetchStreamFinished { request_id },
+        };
+        self.pending_events.push(event);
+        if let Some(subscription) = fetch.subscription {
+            self.end_inbound_stream(subscription, stream_id);
+        }
+    }
+
     fn receive_fetch(
         &mut self,
         stream_id: StreamId,
@@ -641,21 +720,49 @@ impl MoqtSessionEngine {
                 }
             }
         }
-        if !state.buf.is_empty() {
-            state.record_start.get_or_insert(read_at);
-        }
-        loop {
+        let Some(decoder) = &mut fetch.state else {
+            // A complete FETCH_HEADER with no records has no group deltas.
+            // Its FIN, like a failed Fill's RESET, can precede SUBSCRIBE_OK.
+            if state.end.is_some() && state.buf.is_empty() {
+                return Ok(Delivery::Reading);
+            }
+            if state.buf.len() > super::MAX_UNRESOLVED_ALIAS_STREAM_BYTES {
+                return Err(MoqFormatError::ProtocolViolation(
+                    "unresolved Fill buffer full".into(),
+                ));
+            }
+            if self.cfg.object_mode == ObjectMode::Opaque && !state.buf.is_empty() {
+                let end = state.buf.len();
+                match fetch.deferred_reads.last_mut() {
+                    Some((previous, _)) if *previous == end => {}
+                    Some((previous, at)) if *at == read_at => *previous = end,
+                    _ => fetch.deferred_reads.push((end, read_at)),
+                }
+            }
+            return Ok(Delivery::WaitingForBinding);
+        };
+        // Delta records cannot even be skipped safely in the wrong order.
+        // Use their actual offsets once decoded, keeping the first-byte time
+        // of a partial final record across subsequent reads.
+        let mut reads = std::mem::take(&mut fetch.deferred_reads)
+            .into_iter()
+            .peekable();
+        let initial = state.buf.len();
+        while !state.buf.is_empty() {
+            let consumed = initial - state.buf.len();
+            while reads.peek().is_some_and(|&(end, _)| end <= consumed) {
+                reads.next();
+            }
+            let first = reads.peek().map_or(read_at, |&(_, at)| at);
+            let received_at = *state.record_start.get_or_insert(first);
             let record = match self.cfg.object_mode {
-                ObjectMode::Media => fetch.state.try_decode_with_raw_properties(&mut state.buf),
-                ObjectMode::Opaque => fetch.state.try_decode_opaque(&mut state.buf),
+                ObjectMode::Media => decoder.try_decode_with_raw_properties(&mut state.buf),
+                ObjectMode::Opaque => decoder.try_decode_opaque(&mut state.buf),
             }?;
             let Some((record, raw_properties)) = record else {
                 break;
             };
-            let received_at = state.record_start.take().unwrap_or(read_at);
-            if !state.buf.is_empty() {
-                state.record_start = Some(read_at);
-            }
+            state.record_start = None;
             let event = match self.cfg.object_mode {
                 ObjectMode::Opaque => MoqtSessionEvent::Object {
                     request_id,
@@ -701,7 +808,8 @@ impl MoqtSessionEngine {
                 ..
             }) => {
                 if let Some(binding) = self.inbound_alias_to_track.get(&alias) {
-                    self.malformed_objects(&binding.requests.clone());
+                    let track = binding.track.clone();
+                    self.cancel_malformed_track(&track);
                 }
             }
             Ok((dgram, raw_properties)) => {
@@ -745,7 +853,7 @@ impl MoqtSessionEngine {
         track_alias: TrackAlias,
         obj: &PackagedMoqObject,
     ) -> MoqProtoResult<bool> {
-        if self.closed || self.active_egress_priority(track_alias).is_none() {
+        if self.closed || self.active_egress_priorities(track_alias).is_none() {
             return Ok(false);
         }
         let dgram = ObjectDatagram {
@@ -801,10 +909,14 @@ impl MoqtSessionEngine {
         if !self.outbound_subgroups.contains_key(&key) {
             // A finishing alias still accounts for existing streams, but is
             // no longer eligible to open a new one.
-            if self.active_egress_priority(track_alias).is_none() {
+            let Some((subscriber, _)) = self.active_egress_priorities(track_alias) else {
                 return Ok(false);
-            }
-            let prio = compute_quic_stream_priority(obj.track, obj.group_id, group_order);
+            };
+            let prio = StreamPriority {
+                subscriber,
+                publisher: obj.publisher_priority,
+                order: group_order,
+            };
             let hdr = SubgroupHeader {
                 track_alias,
                 group_id: obj.group_id,
@@ -899,7 +1011,7 @@ impl MoqtSessionEngine {
         &mut self,
         key: OutboundSubgroupKey,
         source: SubgroupSource,
-        priority: i32,
+        priority: StreamPriority,
         object_id: ObjectId,
         initial_bytes: Bytes,
         fin: bool,
@@ -1026,19 +1138,40 @@ impl MoqtSessionEngine {
     }
 
     pub(super) fn replay_pending_uni_streams_for_alias(&mut self, alias: TrackAlias) {
-        let waiting: Vec<StreamId> = self
+        let mut waiting: Vec<_> = self
             .inbound_uni
             .iter()
             .filter_map(|(&sid, st)| match st.header {
                 Some(UniStreamHeader::Subgroup(sh))
                     if sh.track_alias == alias && st.recipients.unresolved() =>
                 {
-                    Some(sid)
+                    Some((sh.group_id, sid))
                 }
                 _ => None,
             })
             .collect();
-        for sid in waiting {
+        // Use the request's resolved GROUP_ORDER for early media. The alias
+        // may be shared, so never use an unrelated request's order.
+        let order = self
+            .inbound_alias_to_track
+            .get(&alias)
+            .and_then(|b| match b.requests.as_slice() {
+                [id] if self.cfg.object_mode == ObjectMode::Media => self.subscriptions.get(id),
+                _ => None,
+            })
+            .map(super::Subscription::group_order);
+        waiting.sort_unstable_by(|(a, sa), (b, sb)| {
+            match order {
+                Some(GroupOrder::Ascending) => a.cmp(b),
+                Some(GroupOrder::Descending) => b.cmp(a),
+                None => std::cmp::Ordering::Equal,
+            }
+            .then_with(|| sa.index().cmp(&sb.index()))
+        });
+        for (_, sid) in waiting {
+            if self.closed {
+                break;
+            }
             // Feed no new bytes or terminal signal. Both are stored in the stream.
             self.handle_uni_stream_data(sid, &[], false);
             if let Some(state) = self.inbound_uni.get_mut(&sid) {
@@ -1126,16 +1259,25 @@ impl MoqtSessionEngine {
         let mut streams = 0usize;
         let mut bytes = 0usize;
         for st in self.inbound_uni.values() {
-            if matches!(
-                st.header,
+            let metadata = match st.header {
                 Some(UniStreamHeader::Subgroup(sh))
-                    if !self.inbound_alias_to_track.get(&sh.track_alias).is_some_and(InboundTrack::active)
-            ) {
-                streams += 1;
-                bytes = bytes.saturating_add(st.buf.len()).saturating_add(
-                    st.subgroup_times.headers.capacity() * std::mem::size_of::<HeaderRun>(),
-                );
-            }
+                    if !self
+                        .inbound_alias_to_track
+                        .get(&sh.track_alias)
+                        .is_some_and(InboundTrack::active) =>
+                {
+                    st.subgroup_times.headers.capacity() * std::mem::size_of::<HeaderRun>()
+                }
+                Some(UniStreamHeader::Fetch(header))
+                    if let Some(fetch) = self.inbound_fetches.get(&header.request_id)
+                        && fetch.state.is_none() =>
+                {
+                    fetch.deferred_reads.capacity() * std::mem::size_of::<(usize, Instant)>()
+                }
+                _ => continue,
+            };
+            streams += 1;
+            bytes = bytes.saturating_add(st.buf.len()).saturating_add(metadata);
         }
         (streams, bytes)
     }
@@ -1212,24 +1354,6 @@ impl MoqtSessionEngine {
             groups.retain(|k| k != key);
             if groups.is_empty() {
                 self.active_video_groups.remove(&key.track_alias);
-            }
-        }
-    }
-}
-
-fn compute_quic_stream_priority(
-    track: MoqStandardTrackKind,
-    group_id: GroupId,
-    group_order: GroupOrder,
-) -> i32 {
-    match track {
-        MoqStandardTrackKind::Catalog => super::SUBSCRIBE_REPLY_PRIORITY - 1,
-        MoqStandardTrackKind::Audio => 1_000_000,
-        MoqStandardTrackKind::Video => {
-            let capped = group_id.0.min(500_000) as i32;
-            match group_order {
-                GroupOrder::Ascending => 500_000 - capped,
-                GroupOrder::Descending => capped,
             }
         }
     }
@@ -1369,6 +1493,53 @@ mod tests {
         assert!(client.inbound_fetches.is_empty());
         assert!(client.inbound_uni.is_empty());
         assert!(client.ignored_inbound_uni.is_empty());
+        assert!(!client.is_closed());
+    }
+
+    #[test]
+    fn malformed_fetch_reset_cancels_only_the_same_publishers_full_track_name() {
+        use moq_formats::{
+            primitives::{FullTrackName, TrackNamespace},
+            transport::error_codes::RequestErrorCode,
+        };
+
+        let (mut client, _) = pair();
+        client.cfg.object_mode = ObjectMode::Opaque;
+        let subscription = subscribe_with_fill(&mut client);
+        let first = fetch(&mut client);
+        let second = fetch(&mut client);
+        let unrelated = client
+            .send_fetch(
+                FullTrackName::new(TrackNamespace::from_yams_stream("other", "camera"), "video"),
+                LocationFilter::None,
+                Default::default(),
+                GroupOrder::Ascending,
+                vec![],
+            )
+            .unwrap();
+        bind(&mut client, unrelated);
+        // FETCH_HEADER can arrive before the corresponding REQUEST_OK.
+        client.handle_uni_stream_data(data(0), &[5, first.0 as u8], false);
+        client.handle_stream_reset(data(0), StreamResetErrorCode::MalformedTrack);
+        let poll = client.poll();
+        assert_eq!(poll.events.len(), 3, "{poll:?}");
+        assert!(poll.events.contains(&MoqtSessionEvent::Object {
+            request_id: subscription,
+            event: ObjectEvent::MalformedTrack,
+        }));
+        for id in [first, second] {
+            assert!(poll.events.iter().any(|event| matches!(event,
+                MoqtSessionEvent::RequestRejected {
+                    request_id, error_code: RequestErrorCode::MalformedTrack, ..
+                } if *request_id == id
+            )));
+            assert!(poll.actions.contains(&MoqtTransportAction::StopSending {
+                stream_id: StreamId::new(Side::Client, Dir::Bi, id.0 / 2),
+                code: StreamResetErrorCode::MalformedTrack,
+            }));
+        }
+        assert_eq!(client.inbound_fetches.len(), 1);
+        assert!(client.inbound_fetches.contains_key(&unrelated));
         assert!(!client.is_closed());
     }
 

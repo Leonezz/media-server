@@ -295,7 +295,20 @@ pub(crate) async fn run_with_tap(
         }
     }
     drop(workers);
-    let (source, completed) = match outcomes.finish() {
+    let result = outcomes.finish().and_then(|finished| {
+        // A duration limit is a normal stop for a probe. A requested recording
+        // needs media. An explicit zero frame limit requests no output at all.
+        if limit_stopped
+            && max_frames != Some(0)
+            && frames_forwarded == 0
+            && !limit_stop_tokens.is_empty()
+            && !cancel.is_cancelled()
+        {
+            return Err(ClientError::EmptyRecording);
+        }
+        Ok(finished)
+    });
+    let (source, completed) = match result {
         Ok(result) => result,
         Err(primary) => {
             // A tap can fail during drain, after another worker has failed.

@@ -54,10 +54,10 @@ impl RtspTrackTransportSnapshot {
             }
         } else {
             Self::Udp {
-                client_rtp_port: th.client_port.map(|(r, _)| r),
-                client_rtcp_port: th.client_port.map(|(_, c)| c),
-                server_rtp_port: th.server_port.map(|(r, _)| r),
-                server_rtcp_port: th.server_port.map(|(_, c)| c),
+                client_rtp_port: th.client_port.map(|ports| ports.rtp()),
+                client_rtcp_port: th.client_port.and_then(|ports| ports.rtcp(th.rtcp_mux)),
+                server_rtp_port: th.server_port.map(|ports| ports.rtp()),
+                server_rtcp_port: th.server_port.and_then(|ports| ports.rtcp(th.rtcp_mux)),
             }
         }
     }

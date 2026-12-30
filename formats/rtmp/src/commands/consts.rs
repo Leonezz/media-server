@@ -34,12 +34,13 @@ pub mod four_cc {
     pub const AAC: &str = "mp4a";
     pub const OPUS: &str = "Opus";
     pub const AC3: &str = "ac-3";
+    pub const EAC3: &str = "ec-3";
     pub const MP3: &str = ".mp3";
 
     pub fn is_known(value: &str) -> bool {
         matches!(
             value,
-            AVC | HEVC | HEVC_IN_BAND | AV1 | VP8 | VP9 | AAC | OPUS | AC3 | MP3
+            AVC | HEVC | HEVC_IN_BAND | AV1 | VP8 | VP9 | AAC | OPUS | AC3 | EAC3 | MP3
         )
     }
 }

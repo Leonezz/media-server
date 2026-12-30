@@ -433,7 +433,7 @@ fn segment_prefix_and_error_are_independent_of_http_chunk_boundaries() {
     use httpfmp4_client::{
         engine::HttpFmp4DemuxEngine,
         errors::HttpFmp4ClientError,
-        segmented::{MediaProgress, SegmentContinuation, TrackInput},
+        segmented::{MediaProgress, SegmentContinuation, TrackInput, TrackResponse},
     };
     use mp4_adapter::errors::Mp4AdapterError;
 
@@ -445,12 +445,14 @@ fn segment_prefix_and_error_are_independent_of_http_chunk_boundaries() {
         let mut demux = HttpFmp4DemuxEngine::new(Default::default());
         let mut progress = MediaProgress::default();
         let mut input = TrackInput {
-            primary: true,
-            require_complete: true,
-            continuation: SegmentContinuation::resume(&mut progress),
-            demux: &mut demux,
+            track: TrackResponse {
+                primary: true,
+                require_complete: true,
+                continuation: SegmentContinuation::resume(&mut progress),
+                demux: &mut demux,
+                awaiting_video_keyframe: &mut true,
+            },
             sequencer: &mut TapSequencer::new(),
-            awaiting_video_keyframe: &mut true,
             chunk_counter: None,
         };
         let mut out = Vec::new();

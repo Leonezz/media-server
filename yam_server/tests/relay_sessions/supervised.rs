@@ -234,7 +234,7 @@ async fn wrong_moq_pins_stop_both_underlays_without_claiming_a_publication() {
 }
 
 #[tokio::test]
-async fn whip_rejects_aac_before_signaling_and_releases_the_subscription() {
+async fn whip_rejects_unrepresentable_aac_before_signaling_and_releases_the_subscription() {
     let node = Node::new();
     let publisher = node.publish("in").await;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -255,11 +255,13 @@ async fn whip_rejects_aac_before_signaling_and_releases_the_subscription() {
     let service = RelayService::new(node.center.clone(), plan);
     let mut status = service.watch("out").unwrap();
     let stop = CancellationToken::new();
-    feed_until(&publisher, async {
+    // AAC-LC at 96 kHz is outside the negotiated AAC Profile Level 2.
+    let unsupported = AudioSpecificConfig::parse(&[0x10, 0x10]).unwrap().into();
+    feed_audio_until(&publisher, unsupported, async {
         node.ready("in").await;
         let check = async {
             let state = wait(&mut status, JobPhase::Failed).await;
-            assert_eq!(state.last_error, Some("webrtc.unsupported_whip_audio"));
+            assert_eq!(state.last_error, Some("rtp.mapping"));
             assert_eq!((state.attempts, state.retries), (1, 0));
             assert_eq!(node.ready("in").await.subscriber_count, 0);
             assert!(
@@ -784,8 +786,77 @@ async fn cmaf_skips_empty_uploads_and_can_publish_a_delayed_generation() {
     silent_generations_then_live("cmaf", cmaf_options()).await;
 }
 
+async fn accept_client_hello(listener: &TcpListener, protocol: Protocol) -> tokio::net::TcpStream {
+    let (mut socket, _) = listener.accept().await.unwrap();
+    let mut acceptor = rustls::server::Acceptor::default();
+    let mut buf = [0; 4096];
+    loop {
+        let len = socket.read(&mut buf).await.unwrap();
+        assert!(len > 0, "{protocol:?} closed before ClientHello");
+        let mut input = &buf[..len];
+        while !input.is_empty() {
+            assert!(acceptor.read_tls(&mut input).unwrap() > 0);
+            match acceptor.accept() {
+                Ok(Some(_)) => return socket,
+                Ok(None) => {}
+                Err((err, _)) => panic!("{protocol:?} invalid ClientHello: {err}"),
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn interrupted_tls_handshakes_back_off_for_each_http_reader() {
+    use client_utils::errors::NetworkError;
+
+    const CASE: &str = "YAMS_TEST_RELAY_TLS_ROOTS";
+    const TEST: &str = "supervised::interrupted_tls_handshakes_back_off_for_each_http_reader";
+    const DONE: &str = "checked all four relay HTTP readers";
+
+    // The relay uses the process-wide native trust store, cached on first success.
+    // Run the same test in a fresh process for each store without changing sibling tests.
+    let Some(case) = std::env::var_os(CASE) else {
+        for mode in ["fixture", "empty"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", TEST, "--nocapture"])
+                .kill_on_drop(true)
+                .env(CASE, mode)
+                .env_remove("SSL_CERT_FILE")
+                .env_remove("SSL_CERT_DIR");
+            if mode == "fixture" {
+                let pem = dir.path().join("root.pem");
+                std::fs::write(
+                    &pem,
+                    include_bytes!("../../../servers/utils/tests/support/test-rsa-2048-cert.pem"),
+                )
+                .unwrap();
+                child.env("SSL_CERT_FILE", pem);
+            } else {
+                child.env("SSL_CERT_DIR", dir.path());
+            }
+            let output = timeout(LIMIT * 5, child.output())
+                .await
+                .unwrap_or_else(|_| panic!("{mode} relay TLS child timed out"))
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stderr.lines().any(|line| line == DONE),
+                "{mode} relay TLS child {}\n{}\n{stderr}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+            );
+        }
+        return;
+    };
+
+    let roots = client_utils::tls::try_system_root_store().map(|roots| roots.len());
+    let with_roots = match (case.to_str(), roots) {
+        (Some("fixture"), Ok(1)) => true,
+        (Some("empty"), Err(NetworkError::EmptySystemRootStore { .. })) => false,
+        (_, actual) => panic!("unexpected {case:?} root store: {actual:?}"),
+    };
     for protocol in [
         Protocol::HttpFmp4,
         Protocol::HttpFlv,
@@ -811,24 +882,51 @@ async fn interrupted_tls_handshakes_back_off_for_each_http_reader() {
         let mut status = service.watch("tls").unwrap();
         let stop = CancellationToken::new();
         let check = async {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut hello = [0; 512];
-            assert!(socket.read(&mut hello).await.unwrap() > 0);
-            socket.shutdown().await.unwrap();
-            let state = wait(&mut status, JobPhase::Backoff).await;
-            assert_eq!(state.retries, 1);
-            assert_eq!(state.last_error, Some("tls.eof"));
-            assert!(state.publication.is_none());
+            let outcome =
+                status.wait_for(|s| matches!(s.phase, JobPhase::Backoff | JobPhase::Failed));
+            tokio::pin!(outcome);
+            let state = if with_roots {
+                let mut socket = tokio::select! {
+                    socket = accept_client_hello(&listener, protocol) => socket,
+                    state = &mut outcome => panic!("{protocol:?} ended before ClientHello: {state:?}"),
+                };
+                socket.shutdown().await.unwrap();
+                outcome.await.unwrap()
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = listener.accept() => panic!("{protocol:?} dialed with no trust roots"),
+                    state = outcome => state.unwrap(),
+                }
+            };
             stop.cancel();
+            let expected = if with_roots {
+                (JobPhase::Backoff, 1, Some("tls.eof"))
+            } else {
+                (JobPhase::Failed, 0, Some("client.system_roots_empty"))
+            };
+            assert_eq!(
+                (state.phase, state.retries, state.last_error),
+                expected,
+                "{protocol:?} {state:?}"
+            );
+            assert_eq!((state.attempts, state.samples), (1, 0));
+            assert_eq!(state.retry_at.is_some(), with_roots);
+            assert!(state.publication.is_none());
+            assert!(matches!(
+                node.center.describe(&stream("copy")).await,
+                Err(StreamCenterError::StreamNotFound(_))
+            ));
         };
         let (result, ()) = timeout(LIMIT, async {
             tokio::join!(service.run_until(stop.clone()), check)
         })
         .await
-        .unwrap();
+        .unwrap_or_else(|_| panic!("{protocol:?} stalled: {:?}", status.snapshot()));
         result.unwrap();
         node.tasks.shutdown().await;
     }
+    eprintln!("{DONE}");
 }
 
 fn cmaf_options() -> EndpointOptions {
@@ -1108,6 +1206,37 @@ async fn whep_reoffers_when_a_companion_track_arrives_late() {
             Box::pin(follow_webrtc_tracks(Some(mode), Some(first))).await;
         }
     }
+}
+
+#[tokio::test]
+async fn whip_relays_negotiated_aac_with_video_and_releases_the_subscription() {
+    let origin = Node::new();
+    let publisher = origin.publish("in").await;
+    let mut edge = Node::new();
+    let url = edge.serve("whip", "out").await;
+    let push = Push::try_with_options(
+        stream("in"),
+        &url,
+        EndpointOptions {
+            protocol: Some(Protocol::Whip),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let stop = CancellationToken::new();
+    feed_until(&publisher, async {
+        origin.ready("in").await;
+        let verify = async {
+            edge.verify_tracks(AudioCodecCommon::AAC).await;
+            stop.cancel();
+        };
+        let (result, ()) = tokio::join!(Box::pin(push.run(&origin.center, stop.clone())), verify);
+        assert_eq!(result.unwrap().end, SessionEnd::Stopped);
+        assert_eq!(origin.ready("in").await.subscriber_count, 0);
+    })
+    .await;
+    publisher.close().await.unwrap();
+    tokio::join!(origin.tasks.shutdown(), edge.tasks.shutdown());
 }
 
 #[tokio::test]

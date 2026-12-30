@@ -28,6 +28,7 @@ fn frame_slices_keep_full_height_crop_and_reordering_in_both_entropy_modes() {
         for (i, unit) in stream(Bytes::from_static(bytes)).iter().enumerate() {
             let slices = unit.slices();
             assert_eq!(slices.len(), 2);
+            assert!(check_picture_configuration(slices.iter().copied()).unwrap());
             for &slice in &slices {
                 let (h, s) = slice.parameters.parse_slice(slice.nal).unwrap();
                 assert!(!s.frame_mbs_only());
@@ -104,6 +105,7 @@ fn individual_field_headers_are_valid_but_incomplete_for_display() {
         assert_eq!(header.field_pic_flag, Some(true));
         assert_eq!(header.bottom_field_flag, Some(bottom));
         slice.check_configuration().unwrap();
+        assert!(!check_picture_configuration(std::iter::once(slice)).unwrap());
         let report = decoder.inspect(1, &[slice], 0, Capture::default(), || false);
         assert!(matches!(
             report.parsed,
@@ -206,6 +208,7 @@ fn complementary_fields_are_a_single_atomic_display_output() {
             let id = id as u32;
             let slices = frames.next().unwrap();
             assert_eq!(slices.len(), count);
+            assert!(check_picture_configuration(slices.iter().copied()).unwrap());
             let capture = Capture {
                 blocks: true,
                 point: Some((5, 63)),
@@ -237,6 +240,106 @@ fn complementary_fields_are_a_single_atomic_display_output() {
         order.extend(decoder.drain());
         assert_eq!(order.len(), counts.len());
         assert_eq!(visible_hashes(order, pictures), expected);
+    }
+}
+
+#[test]
+fn field_preflight_distinguishes_incomplete_invalid_and_over_budget_submissions() {
+    let units = stream(Bytes::from_static(include_bytes!(
+        "../../../tests/fixtures/paff-fields-cabac.264"
+    )));
+    let mut frames = display_slices(&units);
+    let key = frames.next().unwrap();
+    let next = frames.next().unwrap();
+    assert!(!check_picture_configuration([key[0], key[0]].into_iter()).unwrap());
+    for mixed in [&[key[0], next[1]][..], &[key[0], key[1], next[0]]] {
+        assert!(matches!(
+            check_picture_configuration(mixed.iter().copied()),
+            Err(DecodeError::MultiplePictures)
+        ));
+    }
+    let truncated = Slice {
+        nal: &key[1].nal[..1],
+        ..key[1]
+    };
+    assert!(matches!(
+        check_picture_configuration([key[0], truncated].into_iter()),
+        Err(DecodeError::Header(_))
+    ));
+    assert!(matches!(
+        check_picture_configuration(std::iter::repeat_n(key[0], MAX_SLICES + 1)),
+        Err(DecodeError::Limit("slice count"))
+    ));
+    let mut padded = key[0].nal.to_vec();
+    padded.resize(MAX_ACCESS_UNIT_BYTES / 64, 0);
+    let slice = Slice {
+        nal: &padded,
+        ..key[0]
+    };
+    assert!(matches!(
+        check_picture_configuration(std::iter::repeat_n(slice, 65)),
+        Err(DecodeError::Limit("access unit bytes"))
+    ));
+}
+
+#[test]
+fn field_preflight_checks_the_active_sequence_and_both_slice_origins() {
+    let units = stream(Bytes::from_static(include_bytes!(
+        "../../../tests/fixtures/paff-fields-cabac.264"
+    )));
+    let pair = display_slices(&units).next().unwrap();
+    let [top, bottom] = pair[..] else {
+        panic!("expected one slice per field");
+    };
+    // Same slice headers with first_mb_in_slice changed from ue(0) to
+    // ue(1). The prefixes contain no usable entropy payload.
+    let later_top = Slice {
+        nal: &[0x65, 0x42, 0x21, 0x40, 0xdf, 0x0d, 0xb4, 0x2f],
+        ..top
+    };
+    let later_bottom = Slice {
+        nal: &[0x41, 0x46, 0x86, 0x39, 0xf6, 0x47, 0x25, 0xbb],
+        ..bottom
+    };
+    for slice in [later_top, later_bottom] {
+        let (header, _) = slice.parameters.parse_slice(slice.nal).unwrap();
+        assert_eq!(header.first_mb_in_slice, 1);
+    }
+    // Each field must supply its own origin, which can arrive late.
+    assert!(
+        check_picture_configuration([later_top, top, later_bottom, bottom].into_iter()).unwrap()
+    );
+    let mut changed = bottom.parameters.clone();
+    let (_, sps) = bottom.parameters.parse_slice(bottom.nal).unwrap();
+    let mut sps = sps.clone();
+    sps.gaps_in_frame_num_value_allowed_flag = !sps.gaps_in_frame_num_value_allowed_flag;
+    assert!(changed.observe(&sps.try_to_nalu().unwrap()));
+    let replaced = Slice {
+        parameters: &changed,
+        ..bottom
+    };
+    for slices in [[top, replaced], [later_top, bottom], [top, later_bottom]] {
+        let H264CodecError::SyntaxError(expected) = PictureTracker::default()
+            .push(0, slices.map(|s| s.parameters.parse_slice(s.nal)))
+            .unwrap_err()
+        else {
+            panic!("expected an inconsistent picture");
+        };
+        for error in [
+            check_picture_configuration(slices.into_iter()).unwrap_err(),
+            Decoder::default()
+                .decode(0, &slices, Capture::default(), || false)
+                .unwrap_err(),
+            Decoder::default()
+                .inspect(0, &slices, 1, Capture::default(), || false)
+                .parsed
+                .unwrap_err(),
+        ] {
+            let DecodeError::Header(H264CodecError::SyntaxError(cause)) = error else {
+                panic!("expected picture header error, got {error}");
+            };
+            assert_eq!(cause, expected);
+        }
     }
 }
 

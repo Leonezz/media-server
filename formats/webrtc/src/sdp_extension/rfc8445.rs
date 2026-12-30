@@ -1,5 +1,5 @@
 //! RFC 8445 / RFC 8839 / RFC 6544: ICE SDP Attributes (`a=ice-lite`, `a=ice-ufrag`,
-//! `a=ice-pwd`, `a=ice-options`, `a=candidate`) and standard candidate priority calculation.
+//! `a=ice-pwd`, `a=ice-options`, `a=ice-pacing`, `a=candidate`) and standard candidate priority calculation.
 
 use std::{
     fmt,
@@ -11,6 +11,7 @@ use sdp_formats::{
     attributes::{SDPAttribute, SDPTrivialAttribute, extension::SdpAttributeExtension, parse_uint},
     errors::SDPError,
 };
+use wire_codec::{DelimitedFields, StructSchema, TextCursor, TextInspect, WireSchema};
 
 /// RFC 8445 §5.1.2.2 Recommended type preferences.
 pub const TYPE_PREF_UDP_HOST: u32 = 126;
@@ -100,7 +101,12 @@ impl SdpAttributeExtension for IceLite {
 
     fn try_from_attr(attr: &SDPAttribute) -> Result<Self, SDPError> {
         match attr {
-            SDPAttribute::Trivial(t) if t.name == Self::attr_name() => Ok(Self),
+            SDPAttribute::Trivial(t) if t.name == Self::attr_name() => {
+                if t.value.is_some() {
+                    return Err(SDPError::InvalidAttributeExtension(Self::attr_name()));
+                }
+                Ok(Self)
+            }
             _ => Err(SDPError::UnexpectedAttribute(Self::attr_name())),
         }
     }
@@ -132,16 +138,9 @@ impl SdpAttributeExtension for IceUfrag {
     }
 
     fn try_from_attr(attr: &SDPAttribute) -> Result<Self, SDPError> {
-        match attr {
-            SDPAttribute::Trivial(t) if t.name == Self::attr_name() => {
-                let raw = t
-                    .value
-                    .as_deref()
-                    .ok_or(SDPError::MissingAttributeValue(Self::attr_name()))?;
-                Ok(Self(raw.trim().to_owned()))
-            }
-            _ => Err(SDPError::UnexpectedAttribute(Self::attr_name())),
-        }
+        Ok(Self(
+            super::identifier_value(attr, Self::attr_name())?.to_owned(),
+        ))
     }
 }
 
@@ -171,35 +170,156 @@ impl SdpAttributeExtension for IcePwd {
     }
 
     fn try_from_attr(attr: &SDPAttribute) -> Result<Self, SDPError> {
-        match attr {
-            SDPAttribute::Trivial(t) if t.name == Self::attr_name() => {
-                let raw = t
-                    .value
-                    .as_deref()
-                    .ok_or(SDPError::MissingAttributeValue(Self::attr_name()))?;
-                Ok(Self(raw.trim().to_owned()))
-            }
-            _ => Err(SDPError::UnexpectedAttribute(Self::attr_name())),
+        Ok(Self(
+            super::identifier_value(attr, Self::attr_name())?.to_owned(),
+        ))
+    }
+}
+
+/// ICE credentials present at one level of an SDP or trickle fragment.
+/// Either attribute may inherit its value from the session.
+#[derive(Clone, Default, PartialEq, Eq, WireSchema)]
+#[wire(name = "ice_credential_attributes", spec = media_standards::RFC8839, syntax = "5.4")]
+pub struct IceCredentialAttributes {
+    /// Username fragment identifying the ICE generation.
+    pub ice_ufrag: Option<String>,
+    /// Password for the same ICE generation.
+    pub ice_pwd: Option<String>,
+}
+
+impl fmt::Debug for IceCredentialAttributes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IceCredentialAttributes")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Session defaults and overrides for a single selected media section.
+/// Preserve both sets for RFC 8840 §4.4 serialization.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScopedIceCredentials {
+    pub session: IceCredentialAttributes,
+    pub media: IceCredentialAttributes,
+}
+
+impl ScopedIceCredentials {
+    /// A pair advertised only on the selected media section.
+    pub fn for_media(ufrag: String, pwd: String) -> Self {
+        Self {
+            session: IceCredentialAttributes::default(),
+            media: IceCredentialAttributes {
+                ice_ufrag: Some(ufrag),
+                ice_pwd: Some(pwd),
+            },
+        }
+    }
+
+    /// RFC 8839 §5.4 gives each media-level attribute precedence independently.
+    pub fn into_effective(self) -> IceCredentialAttributes {
+        IceCredentialAttributes {
+            ice_ufrag: self.media.ice_ufrag.or(self.session.ice_ufrag),
+            ice_pwd: self.media.ice_pwd.or(self.session.ice_pwd),
         }
     }
 }
 
-/// Strongly-typed SDP `a=ice-options` token (IANA `ice-options` registry + RFC 8839 §5.4).
+/// Explicit connectivity-check interval in milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[wire(name = "sdp_ice_pacing", spec = media_standards::RFC8839, syntax = "5.5")]
+#[wire_transient(padding, local, doc = "Whitespace surrounding the attribute value.")]
+pub struct IcePacing {
+    /// Desired connectivity-check pacing interval, encoded as one to ten digits.
+    #[wire(unit = "ms")]
+    millis: u64,
+}
+
+impl IcePacing {
+    const MAX_DIGITS: usize = 10;
+
+    pub const fn millis(self) -> u64 {
+        self.millis
+    }
+}
+
+impl TryFrom<u64> for IcePacing {
+    type Error = SDPError;
+
+    fn try_from(millis: u64) -> Result<Self, Self::Error> {
+        if millis >= 10u64.pow(Self::MAX_DIGITS as u32) {
+            return Err(SDPError::InvalidAttributeExtension(Self::attr_name()));
+        }
+        Ok(Self { millis })
+    }
+}
+
+impl SdpAttributeExtension for IcePacing {
+    fn attr_name() -> &'static str {
+        "ice-pacing"
+    }
+
+    fn value(&self) -> Option<String> {
+        Some(self.millis.to_string())
+    }
+
+    fn into_attr(self) -> SDPAttribute {
+        SDPAttribute::Trivial(SDPTrivialAttribute {
+            name: Self::attr_name().to_owned(),
+            value: self.value(),
+        })
+    }
+
+    fn try_from_attr(attr: &SDPAttribute) -> Result<Self, SDPError> {
+        super::attribute_value(attr, Self::attr_name())?.parse()
+    }
+}
+
+impl TextInspect for IcePacing {
+    type Error = SDPError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
+        cursor.with_trimmed_str(Self::F.padding, |c, raw| {
+            // Rust accepts a leading '+' and arbitrarily many leading zeros.
+            // Both the decimal spelling and the numeric value are constrained.
+            let millis = if raw.len() > Self::MAX_DIGITS || raw.starts_with('+') {
+                c.try_map_str(Self::F.millis, raw, |_| {
+                    Err(SDPError::InvalidAttributeExtension(Self::attr_name()))
+                })?
+            } else {
+                parse_uint(c, Self::F.millis, raw, Self::attr_name())?
+            };
+            Ok(Self { millis })
+        })
+    }
+}
+
+impl FromStr for IcePacing {
+    type Err = SDPError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_text(s)
+    }
+}
+
+/// Strongly-typed SDP `a=ice-options` token (IANA `ice-options` registry + RFC 8839 §5.6).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum IceOption {
+    /// RFC 6679 ECN connectivity testing for RTP over UDP.
+    RtpEcn,
     /// RFC 8838 Trickle ICE (`trickle`).
     Trickle,
     /// RFC 8445 ICE2 (`ice2`).
     Ice2,
     /// ICE Renomination (`renomination`).
     Renomination,
-    /// Forward-compatible unknown option token per RFC 8839 §5.4.
+    /// Forward-compatible unknown option token per RFC 8839 §5.6.
     Unknown(String),
 }
 
 impl IceOption {
     pub fn as_str(&self) -> &str {
         match self {
+            Self::RtpEcn => "rtp+ecn",
             Self::Trickle => "trickle",
             Self::Ice2 => "ice2",
             Self::Renomination => "renomination",
@@ -209,11 +329,24 @@ impl IceOption {
 }
 
 impl FromStr for IceOption {
-    type Err = std::convert::Infallible;
+    type Err = SDPError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let trimmed = s.trim();
-        if trimmed.eq_ignore_ascii_case("trickle") {
+        // RFC 8839 §§5.1, 5.6 use ice-char. Continue accepting hyphenated
+        // extension names used by existing peers.
+        if trimmed.is_empty() {
+            return Err(SDPError::MissingAttributeValue(IceOptions::attr_name()));
+        }
+        if !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-'))
+        {
+            return Err(SDPError::InvalidAttributeExtension(IceOptions::attr_name()));
+        }
+        if trimmed.eq_ignore_ascii_case("rtp+ecn") {
+            Ok(Self::RtpEcn)
+        } else if trimmed.eq_ignore_ascii_case("trickle") {
             Ok(Self::Trickle)
         } else if trimmed.eq_ignore_ascii_case("ice2") {
             Ok(Self::Ice2)
@@ -231,8 +364,20 @@ impl fmt::Display for IceOption {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IceOptions(pub Vec<IceOption>);
+impl wire_codec::InspectLabel for IceOption {}
+
+/// Ordered list of ICE options advertised for a transport.
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(name = "sdp_ice_options", spec = media_standards::RFC8839, syntax = "5.6")]
+#[wire_transient(separator, doc = "Space separating ICE option tags.")]
+#[wire_transient(padding, local, doc = "Whitespace surrounding the attribute value.")]
+pub struct IceOptions(
+    #[wire(
+        name = "option",
+        doc = "Ordered ICE extension tag advertised by the sender."
+    )]
+    pub Vec<IceOption>,
+);
 
 impl IceOptions {
     pub fn trickle() -> Self {
@@ -271,20 +416,36 @@ impl SdpAttributeExtension for IceOptions {
     }
 
     fn try_from_attr(attr: &SDPAttribute) -> Result<Self, SDPError> {
-        match attr {
-            SDPAttribute::Trivial(t) if t.name == Self::attr_name() => {
-                let raw = t
-                    .value
-                    .as_deref()
-                    .ok_or(SDPError::MissingAttributeValue(Self::attr_name()))?;
-                let opts = raw
-                    .split_whitespace()
-                    .map(|tok| tok.parse::<IceOption>().expect("infallible"))
-                    .collect();
-                Ok(Self(opts))
+        super::attribute_value(attr, Self::attr_name())?.parse()
+    }
+}
+
+impl TextInspect for IceOptions {
+    type Error = SDPError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
+        cursor.with_trimmed_str(Self::F.padding, |c, raw| {
+            let mut fields = DelimitedFields::new(raw, ' ', Self::F.separator);
+            let mut options = Vec::new();
+            while let Some(token) = fields.next(c) {
+                options.push(c.try_map_str_indexed(
+                    Self::F.option,
+                    options.len() as u32,
+                    token,
+                    IceOption::from_str,
+                )?);
             }
-            _ => Err(SDPError::UnexpectedAttribute(Self::attr_name())),
-        }
+            Ok(Self(options))
+        })
+    }
+}
+
+impl FromStr for IceOptions {
+    type Err = SDPError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_text(s)
     }
 }
 
@@ -312,19 +473,25 @@ impl CandidateComponent {
             Self::Other(v) => v,
         }
     }
+
+    fn parse_id(s: &str) -> Result<u16, SDPError> {
+        s.parse()
+            .map_err(|e| SDPError::integer("candidate.component", e))
+    }
+
+    fn checked_id(id: u16) -> Result<Self, SDPError> {
+        if id == 0 || id > 256 {
+            return Err(SDPError::InvalidAttributeExtension("candidate.component"));
+        }
+        Ok(Self::from_u16(id))
+    }
 }
 
 impl FromStr for CandidateComponent {
     type Err = SDPError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let id: u16 = s
-            .parse()
-            .map_err(|e| SDPError::integer("candidate.component", e))?;
-        if id == 0 || id > 256 {
-            return Err(SDPError::InvalidAttributeExtension("candidate.component"));
-        }
-        Ok(Self::from_u16(id))
+        Self::checked_id(Self::parse_id(s)?)
     }
 }
 
@@ -839,8 +1006,12 @@ impl wire_codec::TextInspect for Candidate {
         }
         let foundation =
             cursor.try_map_str(f.foundation, tokens[0], |v| Ok::<_, SDPError>(v.to_owned()))?;
-        let component: CandidateComponent =
-            cursor.try_map_str(f.component, tokens[1], |v| v.parse())?;
+        let component = cursor.try_map_checked_uint_str(
+            f.component,
+            tokens[1],
+            CandidateComponent::parse_id,
+            CandidateComponent::checked_id,
+        )?;
         let transport: CandidateTransport =
             cursor.try_map_str(f.transport, tokens[2], |v| v.parse())?;
         let priority: u32 = parse_uint(cursor, f.priority, tokens[3], "candidate.priority")?;
@@ -903,6 +1074,37 @@ impl fmt::Display for Candidate {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn candidate_component_records_only_complete_ids() {
+        use wire_codec::{NodeStatus, SyntaxValue, TextInspect};
+
+        for (token, expected) in [
+            ("0", SyntaxValue::UInt(0)),
+            ("257", SyntaxValue::UInt(257)),
+            ("65536", SyntaxValue::Text("65536".into())),
+        ] {
+            let raw = format!("1 {token} UDP 1 192.0.2.1 5000 typ host");
+            let report = Candidate::inspect_text(&raw);
+            let error = token.parse::<CandidateComponent>().unwrap_err().to_string();
+            assert_eq!(raw.parse::<Candidate>().unwrap_err().to_string(), error);
+            assert_eq!(report.parsed.unwrap_err().to_string(), error);
+            let node = report.tree.find_by_path("component").unwrap();
+            assert_eq!(node.span.byte_range(), 2..2 + token.len());
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(node.value, expected);
+            assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+        }
+        let report = Candidate::inspect_text("1 256 UDP 1 192.0.2.1 5000 typ host");
+        assert_eq!(
+            report.parsed.unwrap().component,
+            CandidateComponent::Other(256)
+        );
+        assert_eq!(
+            report.tree.find_by_path("component").unwrap().value,
+            SyntaxValue::UInt(256)
+        );
+    }
 
     #[test]
     fn rejected_candidates_locate_the_field_without_echoing_its_value() {
@@ -983,6 +1185,53 @@ mod tests {
                 CandidateExtension::NetworkId(1),
             ]
         );
+    }
+
+    #[test]
+    fn ice_pacing_covers_the_entire_decimal_domain() {
+        for millis in [0, 50, u64::from(u32::MAX) + 1, 9_999_999_999] {
+            let pacing = IcePacing::try_from(millis).unwrap();
+            let encoded = pacing.value().unwrap();
+            assert_eq!(encoded.parse::<IcePacing>().unwrap(), pacing);
+            assert_eq!(IcePacing::inspect_text(&encoded).parsed.unwrap(), pacing);
+            assert_eq!(
+                IcePacing::try_from_attr(&pacing.into_attr()).unwrap(),
+                pacing
+            );
+        }
+        assert!(IcePacing::try_from(10_000_000_000).is_err());
+        assert!(IcePacing::try_from(u64::MAX).is_err());
+        for raw in ["00000000000", "10000000000", "-1", "+1", "5.0", ""] {
+            assert!(raw.parse::<IcePacing>().is_err());
+            assert!(IcePacing::inspect_text(raw).parsed.is_err());
+        }
+    }
+
+    #[test]
+    fn ice_option_tags_keep_unregistered_extensions_and_reject_invalid_octets() {
+        // RFC 8839 §10.2 recommends twenty characters but imposes no maximum.
+        let extension = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let raw = format!("ice2 rtp+ecn {extension}");
+        let options = IceOptions::parse_text(&raw).unwrap();
+        assert_eq!(IceOptions::inspect_text(&raw).parsed.unwrap(), options);
+        assert_eq!(options.value().unwrap(), raw);
+        assert_eq!(
+            options.0,
+            [
+                IceOption::Ice2,
+                IceOption::RtpEcn,
+                IceOption::Unknown(extension.to_owned()),
+            ]
+        );
+        for token in ["ice=2", "ice,2", "ice:2", "ice\t2", "é"] {
+            let input = format!("trickle {token}");
+            let ordinary = IceOptions::parse_text(&input).unwrap_err();
+            let report = IceOptions::inspect_text(&input);
+            assert_eq!(ordinary.to_string(), report.parsed.unwrap_err().to_string());
+            let field = report.tree.find_by_path("option[1]").unwrap();
+            assert_eq!(field.status, wire_codec::NodeStatus::Invalid);
+            assert_eq!(field.span.byte_range(), "trickle ".len()..input.len());
+        }
     }
 
     #[test]

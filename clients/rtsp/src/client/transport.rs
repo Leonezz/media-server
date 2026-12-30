@@ -2,16 +2,17 @@
 use std::{
     io,
     net::{IpAddr, SocketAddr},
+    sync::atomic::{AtomicUsize, Ordering},
     task::Poll,
-    time::Instant,
 };
 
-use rand::Rng;
 use tokio::{
     io::{AsyncWriteExt, ReadBuf},
     net::UdpSocket,
+    time::Instant,
 };
-use yams_diagnostics::{Diagnostic, ResultExt, frame};
+use utils::net::{RandomUdpBindError, bind_random_even_udp};
+use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure};
 
 use crate::{
     engine::{RtspClientEngine, RtspNegotiatedTransport, RtspUdpOutbound},
@@ -21,7 +22,8 @@ use crate::{
 struct UdpClientTrackSockets {
     track_index: usize,
     rtp_sock: UdpSocket,
-    rtcp_sock: UdpSocket,
+    // Keep the spare socket bound until SETUP confirms multiplexing.
+    rtcp_sock: Option<UdpSocket>,
     connected: bool,
     multicast: Option<(std::net::Ipv4Addr, std::net::Ipv4Addr)>,
 }
@@ -30,13 +32,18 @@ impl Drop for UdpClientTrackSockets {
     fn drop(&mut self) {
         if let Some((group, interface)) = self.multicast {
             let _ = self.rtp_sock.leave_multicast_v4(group, interface);
-            let _ = self.rtcp_sock.leave_multicast_v4(group, interface);
+            if let Some(rtcp) = &self.rtcp_sock {
+                let _ = rtcp.leave_multicast_v4(group, interface);
+            }
         }
     }
 }
 
 #[derive(Default)]
-pub(super) struct UdpTracks(Vec<UdpClientTrackSockets>);
+pub(super) struct UdpTracks {
+    entries: Vec<UdpClientTrackSockets>,
+    next: AtomicUsize,
+}
 
 impl UdpTracks {
     pub(super) async fn bind(
@@ -46,10 +53,10 @@ impl UdpTracks {
     ) -> RtspClientResult<(SocketAddr, SocketAddr)> {
         let (rtp_sock, rtcp_sock) = bind_even_odd_udp_pair(local_ip, track_index).await?;
         let local = (rtp_sock.local_addr()?, rtcp_sock.local_addr()?);
-        self.0.push(UdpClientTrackSockets {
+        self.entries.push(UdpClientTrackSockets {
             track_index,
             rtp_sock,
-            rtcp_sock,
+            rtcp_sock: Some(rtcp_sock),
             connected: false,
             multicast: None,
         });
@@ -107,10 +114,10 @@ impl UdpTracks {
         };
         let rtp_sock = bind_one(rtp_port, false)?;
         let rtcp_sock = bind_one(rtcp_port, true)?;
-        self.0.push(UdpClientTrackSockets {
+        self.entries.push(UdpClientTrackSockets {
             track_index,
             rtp_sock,
-            rtcp_sock,
+            rtcp_sock: Some(rtcp_sock),
             connected: true,
             multicast: Some((group, interface)),
         });
@@ -118,7 +125,7 @@ impl UdpTracks {
     }
 
     pub(super) fn remove(&mut self, index: usize) {
-        self.0.retain(|entry| entry.track_index != index);
+        self.entries.retain(|entry| entry.track_index != index);
     }
 
     pub(super) async fn connect(
@@ -131,12 +138,22 @@ impl UdpTracks {
             remote_rtcp,
             ..
         } = transport
-            && let Some(entry) = self.0.iter_mut().find(|entry| entry.track_index == index)
+            && let Some(entry) = self
+                .entries
+                .iter_mut()
+                .find(|entry| entry.track_index == index)
         {
-            for (socket, remote, rtcp) in [
-                (&entry.rtp_sock, *remote_rtp, false),
-                (&entry.rtcp_sock, *remote_rtcp, true),
-            ] {
+            if transport.rtcp_mux() {
+                entry.rtcp_sock = None;
+            }
+            for (socket, remote, rtcp) in std::iter::once((&entry.rtp_sock, *remote_rtp, false))
+                .chain(
+                    entry
+                        .rtcp_sock
+                        .as_ref()
+                        .map(|socket| (socket, *remote_rtcp, true)),
+                )
+            {
                 socket
                     .connect(remote)
                     .await
@@ -155,24 +172,75 @@ impl UdpTracks {
         Ok(())
     }
 
-    fn connected(&self) -> impl Iterator<Item = (usize, bool, &UdpSocket)> {
-        self.0.iter().filter(|s| s.connected).flat_map(|s| {
-            [
-                (s.track_index, false, &s.rtp_sock),
-                (s.track_index, true, &s.rtcp_sock),
-            ]
+    pub(super) fn rtp_receive_buffer(&self, track: usize) -> Option<usize> {
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| entry.track_index == track)?;
+        socket2::SockRef::from(&entry.rtp_sock)
+            .recv_buffer_size()
+            .ok()
+    }
+
+    // Accommodate bursts of fragmented access units without adding a
+    // second, unbounded queue above the delivery driver. These are requested
+    // sizes. The kernel can clamp, double or reject SO_RCVBUF.
+    pub(super) fn tune_receiver(&self, track: usize, tracks: usize) {
+        const SESSION_BUDGET: usize = 4 * 1024 * 1024;
+        const TRACK_BUDGET: usize = 2 * 1024 * 1024;
+        let Some(entry) = self.entries.iter().find(|entry| entry.track_index == track) else {
+            return;
+        };
+        let requested = (SESSION_BUDGET / tracks.max(1)).min(TRACK_BUDGET);
+        let socket = socket2::SockRef::from(&entry.rtp_sock);
+        if let Ok(current) = socket.recv_buffer_size()
+            && current < requested
+            && let Err(error) = socket.set_recv_buffer_size(requested)
+        {
+            log_failure!(
+                DEBUG,
+                "rtsp.udp.receive_buffer",
+                &error,
+                error.diagnostic_or("rtsp.udp.receive_buffer"),
+                "Using the platform UDP receive buffer",
+                track = track,
+                requested = requested,
+                current = current
+            );
+        }
+    }
+
+    // Share the cursor across blocking reads and nonblocking burst drains.
+    // Never allow a busy first track to starve RTCP or another RTP track.
+    fn connected(&self) -> impl Iterator<Item = (usize, usize, bool, &UdpSocket)> {
+        let slots = self.entries.len() * 2;
+        let first = self.next.load(Ordering::Relaxed);
+        (0..slots).filter_map(move |offset| {
+            let slot = (first + offset) % slots;
+            let entry = &self.entries[slot / 2];
+            if !entry.connected {
+                return None;
+            }
+            let rtcp = slot % 2 == 1;
+            let socket = if rtcp {
+                entry.rtcp_sock.as_ref()?
+            } else {
+                &entry.rtp_sock
+            };
+            Some((slot, entry.track_index, rtcp, socket))
         })
     }
 
     pub(super) async fn receive(&self, buf: &mut [u8]) -> RtspClientResult<(usize, bool, usize)> {
         std::future::poll_fn(|cx| {
-            for (index, is_rtcp, socket) in self.connected() {
+            for (slot, index, is_rtcp, socket) in self.connected() {
                 let mut rb = ReadBuf::new(buf);
                 if let Poll::Ready(res) = socket.poll_recv(cx, &mut rb) {
                     res.ctx(RtspClientError::Datagram, |error| {
                         frame!("rtsp.udp.receive", track = index, rtcp = is_rtcp)
                             .with_reason(error.diagnostic())
                     })?;
+                    self.next.store(slot + 1, Ordering::Relaxed);
                     return Poll::Ready(Ok((index, is_rtcp, rb.filled().len())));
                 }
             }
@@ -185,11 +253,15 @@ impl UdpTracks {
         let Some(dgram) = dgram else {
             return std::future::pending().await;
         };
-        let Some(track) = self.0.iter().find(|s| s.track_index == dgram.track_index) else {
+        let Some(track) = self
+            .entries
+            .iter()
+            .find(|s| s.track_index == dgram.track_index)
+        else {
             return check_send(dgram, Err(io::ErrorKind::NotConnected.into()));
         };
         let socket = if dgram.is_rtcp {
-            &track.rtcp_sock
+            track.rtcp_sock.as_ref().unwrap_or(&track.rtp_sock)
         } else {
             &track.rtp_sock
         };
@@ -205,8 +277,9 @@ impl UdpTracks {
         &self,
         buf: &mut [u8],
     ) -> RtspClientResult<Option<(usize, bool, usize)>> {
-        for (index, is_rtcp, socket) in self.connected() {
+        for (slot, index, is_rtcp, socket) in self.connected() {
             if let Some(n) = check_receive(index, is_rtcp, socket.try_recv(buf))? {
+                self.next.store(slot + 1, Ordering::Relaxed);
                 return Ok(Some((index, is_rtcp, n)));
             }
         }
@@ -252,14 +325,14 @@ pub(super) async fn flush_all_outbound(
 ) -> RtspClientResult<()> {
     while engine.has_pending_udp() {
         udp_sockets.send(engine.pending_udp()).await?;
-        engine.pop_outbound_udp();
+        engine.pop_outbound_udp(Instant::now().into_std());
     }
     while engine.has_pending_outbound() {
         let written = transport.write(engine.out_buf()).await?;
         if written == 0 {
             return Err(RtspClientError::UnexpectedEof("tcp_write_zero"));
         }
-        engine.on_outbound_written(Instant::now(), written);
+        engine.on_outbound_written(Instant::now().into_std(), written);
     }
     transport.flush().await?;
     Ok(())
@@ -269,31 +342,28 @@ async fn bind_even_odd_udp_pair(
     local_ip: IpAddr,
     track: usize,
 ) -> RtspClientResult<(UdpSocket, UdpSocket)> {
-    let mut attempt = 0;
-    loop {
-        attempt += 1;
-        let even = rand::rng().random_range(10_000u16..65_000u16) & !1;
-        let pair = async {
-            let rtp = UdpSocket::bind(SocketAddr::new(local_ip, even)).await?;
-            let rtcp = UdpSocket::bind(SocketAddr::new(local_ip, even + 1)).await?;
-            Ok::<_, io::Error>((rtp, rtcp))
-        }
-        .await;
-        match pair {
-            Err(error) if error.kind() == io::ErrorKind::AddrInUse && attempt < 48 => continue,
-            result => {
-                return result.ctx(RtspClientError::Datagram, |error| {
-                    frame!(
-                        "rtsp.udp.bind",
-                        track,
-                        attempt,
-                        even,
-                        ipv6 = local_ip.is_ipv6()
-                    )
-                    .with_reason(error.diagnostic())
-                });
-            }
-        }
+    match bind_random_even_udp(|even| async move {
+        let rtp = UdpSocket::bind(SocketAddr::new(local_ip, even)).await?;
+        let rtcp = UdpSocket::bind(SocketAddr::new(local_ip, even + 1)).await?;
+        Ok((rtp, rtcp))
+    })
+    .await
+    {
+        Ok(pair) => Ok(pair),
+        Err(RandomUdpBindError {
+            attempt,
+            even,
+            source,
+        }) => Err(source).ctx(RtspClientError::Datagram, |error| {
+            frame!(
+                "rtsp.udp.bind",
+                track,
+                attempt,
+                even,
+                ipv6 = local_ip.is_ipv6()
+            )
+            .with_reason(error.diagnostic())
+        }),
     }
 }
 
@@ -301,6 +371,111 @@ async fn bind_even_odd_udp_pair(
 mod tests {
     use super::*;
     use yams_diagnostics::{DiagnosticReport, find_source};
+
+    #[tokio::test]
+    async fn random_udp_bind_retries_only_port_collisions_and_preserves_the_os_error() {
+        let mut calls = 0;
+        let pair = bind_random_even_udp(|port| {
+            assert!((10_000..65_000).contains(&port) && port.is_multiple_of(2));
+            calls += 1;
+            std::future::ready(if calls == 1 {
+                Err(io::ErrorKind::AddrInUse.into())
+            } else {
+                Ok(port)
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert!(pair.is_multiple_of(2));
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::AddrNotAvailable,
+        ] {
+            let error = bind_random_even_udp(|_| std::future::ready(Err::<(), _>(kind.into())))
+                .await
+                .unwrap_err();
+            assert_eq!(error.attempt, 1);
+            assert_eq!(error.source.kind(), kind);
+        }
+        const WSAEACCES: i32 = 10013;
+        let error = bind_random_even_udp(|_| {
+            std::future::ready(Err::<(), _>(io::Error::from_raw_os_error(WSAEACCES)))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.source.raw_os_error(), Some(WSAEACCES));
+        assert_eq!(error.attempt, if cfg!(windows) { 48 } else { 1 });
+        let error = bind_random_even_udp(|_| {
+            std::future::ready(Err::<(), _>(io::ErrorKind::AddrInUse.into()))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.attempt, 48);
+        assert_eq!(error.source.kind(), io::ErrorKind::AddrInUse);
+    }
+
+    #[tokio::test]
+    async fn mux_releases_spare_socket_filters_sender_and_rotates_receive_cursor() {
+        use tokio::time::{Duration, timeout};
+
+        let mut tracks = UdpTracks::default();
+        let ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let other = UdpSocket::bind((ip, 0)).await.unwrap();
+        let mut senders = Vec::new();
+        for index in 0..2 {
+            let remote = UdpSocket::bind((ip, 0)).await.unwrap();
+            let remote_rtp = remote.local_addr().unwrap();
+            let (local_rtp, spare) = tracks.bind(index, ip).await.unwrap();
+            tracks
+                .connect(
+                    index,
+                    &RtspNegotiatedTransport::UdpUnicast {
+                        local_rtp,
+                        local_rtcp: local_rtp,
+                        remote_rtp,
+                        remote_rtcp: remote_rtp,
+                    },
+                )
+                .await
+                .unwrap();
+            let _reused = UdpSocket::bind(spare)
+                .await
+                .expect("second socket released");
+            tracks.tune_receiver(index, 2);
+            assert!(
+                tracks
+                    .rtp_receive_buffer(index)
+                    .is_some_and(|size| size > 0)
+            );
+            other.send_to(b"other", local_rtp).await.unwrap();
+            for _ in 0..2 {
+                remote
+                    .send_to(&vec![index as u8; 4096], local_rtp)
+                    .await
+                    .unwrap();
+            }
+            senders.push(remote);
+        }
+        assert_eq!(tracks.connected().count(), 2);
+        timeout(Duration::from_secs(2), async {
+            for (_, _, _, socket) in tracks.connected() {
+                socket.readable().await.unwrap();
+            }
+            let mut bytes = vec![0; usize::from(u16::MAX)];
+            for expected in [0usize, 1, 0, 1] {
+                let (track, _, len) = if expected == 0 {
+                    tracks.receive(&mut bytes).await.unwrap()
+                } else {
+                    tracks.try_receive(&mut bytes).unwrap().unwrap()
+                };
+                assert_eq!((track, len), (expected, 4096));
+                assert!(bytes[..len].iter().all(|&value| value == expected as u8));
+            }
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn only_would_block_means_no_more_udp_after_tcp_eof() {

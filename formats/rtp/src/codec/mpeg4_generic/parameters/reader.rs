@@ -5,10 +5,10 @@ use wire_codec::{StructSchema, TextCursor, TextFieldError, TextInspect};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::codec::{
-    fmtp,
+    fmtp_syntax as fmtp,
     mpeg4_generic::{
         errors::RtpMpeg4Error,
-        parameters::{mode::Mode, rfc3640::RtpMpeg4Fmtp},
+        parameters::{mode::Mode, rfc3640::RtpMpeg4Fmtp, stream_type::StreamType},
     },
 };
 
@@ -17,8 +17,53 @@ impl TextInspect for RtpMpeg4Fmtp {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
+        Self::read_parameters(cursor, Self::default())
+    }
+}
+
+/// Explicit RFC 3640 §3.3.6 declarations used for capability negotiation.
+/// Unlike a preconfigured legacy receiver, an offer cannot infer AU widths.
+#[derive(Debug)]
+pub struct ExplicitAacHbr(pub RtpMpeg4Fmtp);
+
+impl TextInspect for ExplicitAacHbr {
+    type Error = RtpMpeg4Error;
+    const SCHEMA: &'static StructSchema = &RtpMpeg4Fmtp::SCHEMA;
+
+    fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
+        let params = RtpMpeg4Fmtp::read_parameters(
+            cursor,
+            RtpMpeg4Fmtp {
+                mode: Mode::Generic,
+                size_length: None,
+                index_length: None,
+                index_delta_length: None,
+                ..Default::default()
+            },
+        )?;
+        if params.stream_type != Some(StreamType::AudioStream)
+            || params.profile_level_id == 0
+            || params.config.is_empty()
+            || params.mode != Mode::AAChbr
+            || params.size_length != params.default_au_size_length()
+            || params.index_length != params.default_au_index_size_length()
+            || params.index_delta_length != params.default_au_index_size_length()
+        {
+            return Err(RtpMpeg4Error::IncompatibleFmtp {
+                mode: params.mode,
+                reason: "expected explicit AAC-hbr stream, profile, config and AU header lengths",
+            });
+        }
+        Ok(Self(params))
+    }
+}
+
+impl RtpMpeg4Fmtp {
+    fn read_parameters<'a, C: TextCursor<'a>>(
+        cursor: &mut C,
+        mut result: Self,
+    ) -> Result<Self, RtpMpeg4Error> {
         let f = &Self::F;
-        let mut result = Self::default();
         let root = cursor.root_str();
         #[track_caller]
         fn number<
@@ -40,12 +85,39 @@ impl TextInspect for RtpMpeg4Fmtp {
                 })
                 .here()
         }
+        let mut seen = std::collections::HashSet::new();
         fmtp::pairs(cursor, |cursor, pair| {
             if !pair.has_equals {
                 return Err(RtpMpeg4Error::InvalidFmtp);
             }
             let value = pair.value;
-            match pair.key.to_ascii_lowercase().as_str() {
+            let key = pair.key.to_ascii_lowercase();
+            if !seen.insert(key.clone()) {
+                return Err(RtpMpeg4Error::IncompatibleFmtp {
+                    mode: result.mode,
+                    reason: "duplicate parameter",
+                });
+            }
+            match key.as_str() {
+                "streamtype" => {
+                    result.stream_type = Some(cursor.try_map_checked_uint_str(
+                        f.stream_type,
+                        value,
+                        |s| {
+                            fmtp::decimal::<u8>(f.stream_type, root, s)
+                                .ctx(RtpMpeg4Error::InvalidInteger, |e| {
+                                    frame!("rtp.mpeg4_fmtp").with_reason(e.diagnostic())
+                                })
+                        },
+                        |raw| {
+                            let ty = StreamType::try_from(raw)?;
+                            if ty == StreamType::Forbidden {
+                                return Err(RtpMpeg4Error::InvalidStreamType(raw));
+                            }
+                            Ok(ty)
+                        },
+                    )?);
+                }
                 "profile-level-id" => {
                     result.profile_level_id = number(cursor, f.profile_level_id, value)?;
                 }
@@ -147,7 +219,49 @@ impl FromStr for RtpMpeg4Fmtp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wire_codec::NodeStatus;
+    use wire_codec::{BitHit, NodeStatus};
+
+    #[test]
+    fn explicit_aac_hbr_preserves_stream_type_and_requires_all_au_fields() {
+        let valid = "streamType=5;profile-level-id=41;config=1190;mode=AAC-hbr;sizeLength=13;indexLength=3;indexDeltaLength=3";
+        let inspected = ExplicitAacHbr::inspect_text(valid);
+        let params = inspected.parsed.unwrap().0;
+        assert_eq!(params.stream_type, Some(StreamType::AudioStream));
+        assert_eq!(params, ExplicitAacHbr::parse_text(valid).unwrap().0);
+        assert_eq!(
+            ExplicitAacHbr::parse_text(&params.to_string()).unwrap().0,
+            params
+        );
+        let field = inspected.tree.find_by_path("stream_type").unwrap();
+        assert_eq!(&valid[field.span.byte_range()], "5");
+        assert_eq!(
+            inspected.tree.node_at_bit(field.span.start),
+            BitHit::Node(field.id)
+        );
+        for invalid in [
+            valid.replace("streamType=5;", ""),
+            valid.replace("streamType=5", "streamType=4"),
+            valid.replace("profile-level-id=41;", ""),
+            valid.replace("mode=AAC-hbr;", ""),
+            valid.replace("sizeLength=13;", ""),
+            valid.replace("indexLength=3;", ""),
+            valid.replace("indexDeltaLength=3", "indexDeltaLength=2"),
+            format!("{valid};CONFIG=1210"),
+        ] {
+            assert!(ExplicitAacHbr::parse_text(&invalid).is_err(), "{invalid}");
+            assert!(ExplicitAacHbr::inspect_text(&invalid).parsed.is_err());
+        }
+        let invalid = valid.replace("streamType=5", "streamType=0");
+        let report = ExplicitAacHbr::inspect_text(&invalid);
+        assert!(matches!(
+            report.parsed,
+            Err(RtpMpeg4Error::InvalidStreamType(0))
+        ));
+        let rejected = report.tree.find_by_path("stream_type").unwrap();
+        assert_eq!(rejected.status, NodeStatus::Invalid);
+        assert_eq!(rejected.value, wire_codec::SyntaxValue::UInt(0));
+        assert_eq!(report.tree.diagnostics[0].node_id, rejected.id);
+    }
 
     #[test]
     fn interleaved_aac_must_signal_its_access_unit_duration() {

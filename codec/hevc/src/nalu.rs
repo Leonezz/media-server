@@ -4,6 +4,7 @@
 use std::{borrow::Cow, num::NonZeroU8};
 
 use bytes::{Buf, Bytes};
+use codec_h26x::ParameterKind;
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireCodecError,
     WireDecode, WireEncode, WireInspect, WireInspectWith, WireSchema, ebsp::unescape_ebsp_to_rbsp,
@@ -50,9 +51,24 @@ pub enum HevcNaluType {
     /// Random access skipped leading picture (sub-layer reference).
     #[inspect(value = 9)]
     RaslR,
-    /// `10..=15`: Reserved non-IRAP VCL NAL unit types.
-    #[inspect(label = "RSV_VCL_N", range = 10..=15, status = reserved)]
-    ReservedNonIrapVcl(u8),
+    /// Reserved non-IRAP VCL type for a sub-layer non-reference picture.
+    #[inspect(value = 10, status = reserved)]
+    RsvVclN10,
+    /// Reserved non-IRAP VCL type for a sub-layer reference picture.
+    #[inspect(value = 11, status = reserved)]
+    RsvVclR11,
+    /// Reserved non-IRAP VCL type for a sub-layer non-reference picture.
+    #[inspect(value = 12, status = reserved)]
+    RsvVclN12,
+    /// Reserved non-IRAP VCL type for a sub-layer reference picture.
+    #[inspect(value = 13, status = reserved)]
+    RsvVclR13,
+    /// Reserved non-IRAP VCL type for a sub-layer non-reference picture.
+    #[inspect(value = 14, status = reserved)]
+    RsvVclN14,
+    /// Reserved non-IRAP VCL type for a sub-layer reference picture.
+    #[inspect(value = 15, status = reserved)]
+    RsvVclR15,
     /// Broken link access picture with leading pictures allowed.
     #[inspect(value = 16)]
     BlaWLp,
@@ -140,7 +156,12 @@ impl HevcNaluType {
             7 => Self::RadlR,
             8 => Self::RaslN,
             9 => Self::RaslR,
-            v @ 10..=15 => Self::ReservedNonIrapVcl(v),
+            10 => Self::RsvVclN10,
+            11 => Self::RsvVclR11,
+            12 => Self::RsvVclN12,
+            13 => Self::RsvVclR13,
+            14 => Self::RsvVclN14,
+            15 => Self::RsvVclR15,
             16 => Self::BlaWLp,
             17 => Self::BlaWRadl,
             18 => Self::BlaNLp,
@@ -177,10 +198,12 @@ impl HevcNaluType {
             Self::RadlR => 7,
             Self::RaslN => 8,
             Self::RaslR => 9,
-            Self::ReservedNonIrapVcl(v)
-            | Self::ReservedVcl(v)
-            | Self::ReservedNonVcl(v)
-            | Self::Unspecified(v) => v & 0x3F,
+            Self::RsvVclN10 => 10,
+            Self::RsvVclR11 => 11,
+            Self::RsvVclN12 => 12,
+            Self::RsvVclR13 => 13,
+            Self::RsvVclN14 => 14,
+            Self::RsvVclR15 => 15,
             Self::BlaWLp => 16,
             Self::BlaWRadl => 17,
             Self::BlaNLp => 18,
@@ -189,6 +212,7 @@ impl HevcNaluType {
             Self::CraNut => 21,
             Self::RsvIrapVcl22 => 22,
             Self::RsvIrapVcl23 => 23,
+            Self::ReservedVcl(v) | Self::ReservedNonVcl(v) | Self::Unspecified(v) => v & 0x3F,
             Self::VpsNut => 32,
             Self::SpsNut => 33,
             Self::PpsNut => 34,
@@ -224,9 +248,19 @@ impl HevcNaluType {
         matches!(self, Self::IdrWRadl | Self::IdrNLp)
     }
 
+    /// Numbered slots maintained by the HEVC slice decoder.
+    pub const fn parameter_kind(self) -> Option<ParameterKind> {
+        match self {
+            Self::VpsNut => Some(ParameterKind::Vps),
+            Self::SpsNut => Some(ParameterKind::Sps),
+            Self::PpsNut => Some(ParameterKind::Pps),
+            _ => None,
+        }
+    }
+
     #[inline]
     pub const fn is_parameter_set(self) -> bool {
-        matches!(self, Self::VpsNut | Self::SpsNut | Self::PpsNut)
+        self.parameter_kind().is_some()
     }
 }
 
@@ -546,10 +580,9 @@ impl HevcAccessUnitHeaders {
         self.layered
     }
 
-    /// A whole-sample sync hint cannot identify the random-access layer.
-    pub fn is_random_access(self, declared_sync: bool) -> bool {
-        self.base
-            .is_some_and(|kind| kind.is_random_access() || (!self.layered && declared_sync))
+    /// Only a base-layer BLA, IDR or CRA can start independent decoding.
+    pub fn is_random_access(self) -> bool {
+        self.base.is_some_and(HevcNaluType::is_random_access)
     }
 }
 

@@ -451,10 +451,12 @@ pub struct Av2LcrColorInfo {
 #[wire(name = "layer_explicit_color", spec = media_standards::AV2, syntax = "5.8.9", semantics = "6.8.10")]
 pub struct Av2LcrExplicitColor {
     /// Chromaticity coordinates and white point.
+    #[wire(values = wire_codec::cicp::CicpColorPrimariesV4)]
     pub layer_color_primaries: CicpColorPrimaries,
     /// Transfer characteristics including AV2 reservations.
     pub layer_transfer_characteristics: Av2TransferCharacteristics,
     /// Colour component transform.
+    #[wire(values = wire_codec::cicp::CicpMatrixCoefficientsV4)]
     pub layer_matrix_coefficients: Av2MatrixCoefficients,
 }
 

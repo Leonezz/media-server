@@ -13,11 +13,15 @@ use httpfmp4_client::{
     engine::HttpFmp4DemuxEngine,
     segmented::{
         ByteSliceRange, LayerFailures, MediaProgress, SegmentContinuation, SegmentPurpose,
-        TrackInput,
+        TrackInput, TrackResponse,
     },
 };
 use media_core::{MediaFrame, StreamMetadata, TimedStreamEvent};
-use mp4_adapter::{demux::Mp4FileInfo, live::Fmp4StreamDemuxConfig, track::ManifestCodecs};
+use mp4_adapter::{
+    demux::Mp4FileInfo,
+    live::Fmp4StreamDemuxConfig,
+    track::{ManifestCodecs, MpegAudioDeclaration},
+};
 use mp4_formats::{boxes::SegmentIndexBox, fourcc::FourCC, header::BoxHeader};
 use tokio_util::bytes::Bytes;
 use url::Url;
@@ -155,6 +159,26 @@ impl DashTrackState {
             response_progress: None,
         }
     }
+
+    fn commit_schedule(&mut self, schedule: TrackSchedule) {
+        self.demux.set_manifest_codecs(schedule.codecs);
+        self.demux.select_dash_mpeg_audio(schedule.mpeg_audio);
+        self.schedule = schedule;
+    }
+
+    fn response(&mut self, primary: bool, require_complete: bool) -> TrackResponse<'_> {
+        let progress = self.response_progress.insert(self.schedule.progress);
+        TrackResponse {
+            primary,
+            require_complete,
+            continuation: SegmentContinuation::resume_at(
+                progress,
+                self.schedule.timestamp_shift_ns,
+            ),
+            demux: &mut self.demux,
+            awaiting_video_keyframe: &mut self.schedule.awaiting_video_keyframe,
+        }
+    }
 }
 
 /// Only the bounded scheduling state participates in a layer switch.
@@ -163,6 +187,7 @@ impl DashTrackState {
 struct TrackSchedule {
     codecs: ManifestCodecs,
     committed_init_url: Option<Url>,
+    mpeg_audio: Option<MpegAudioDeclaration>,
     consumed_segments: HashSet<u64>,
     segment_intervals: HashMap<u64, timeline::MediaInterval>,
     consumed_media_end: Option<timeline::MediaTime>,
@@ -282,6 +307,7 @@ pub struct DashPullEngine {
 
     manifest_url: Option<Url>,
     last_mpd: Option<(Url, Mpd, i64)>,
+    direct_utc: Option<timeline::DirectUtc>,
     active_period_idx: usize,
     active_period_id: Option<String>,
     period_generation: u64,
@@ -312,7 +338,7 @@ impl DashPullEngine {
             mode,
             preferred_layer,
             demux_config,
-            SegmentPurpose::CmafPlayback,
+            SegmentPurpose::Playback,
         )
     }
 
@@ -322,7 +348,7 @@ impl DashPullEngine {
         demux_config: Fmp4StreamDemuxConfig,
         purpose: SegmentPurpose,
     ) -> Self {
-        let mut primary = DashTrackState::new(purpose.demux(demux_config.clone()));
+        let mut primary = DashTrackState::new(purpose.dash_demux(demux_config.clone()));
         primary.schedule.awaiting_video_keyframe = true;
         Self {
             mode,
@@ -341,6 +367,7 @@ impl DashPullEngine {
             events: None,
             manifest_url: None,
             last_mpd: None,
+            direct_utc: None,
             active_period_idx: 0,
             active_period_id: None,
             period_generation: 0,
@@ -412,12 +439,14 @@ impl DashPullEngine {
             .as_mut()
             .expect("subtitle fetch only scheduled when subtitle state exists");
         TrackInput {
-            primary: false,
-            require_complete: false,
-            continuation: SegmentContinuation::resume(&mut sub.progress),
-            demux: &mut sub.demux,
+            track: TrackResponse {
+                primary: false,
+                require_complete: false,
+                continuation: SegmentContinuation::resume(&mut sub.progress),
+                demux: &mut sub.demux,
+                awaiting_video_keyframe: &mut sub.awaiting_video_keyframe,
+            },
             sequencer: &mut self.sequencer,
-            awaiting_video_keyframe: &mut sub.awaiting_video_keyframe,
             chunk_counter: None,
         }
     }
@@ -646,8 +675,9 @@ impl DashPullEngine {
         self.manifest_url.as_ref()
     }
 
-    /// Parse and validate a fetched `.mpd` XML document at an explicit `now_unix_ms` timestamp,
-    /// populating the engine's action queue without popping the first action.
+    /// Schedule a fetched MPD without popping the first action. `now_unix_ms`
+    /// is the local observation time. A supported direct UTCTiming descriptor
+    /// supplies the presentation clock for every track of a live MPD.
     pub fn schedule_manifest_at(
         &mut self,
         fetched_url: &Url,
@@ -699,6 +729,8 @@ impl DashPullEngine {
         {
             return self.schedule_segment_base_mpd(fetched_url, mpd, now_unix_ms);
         }
+        let (direct_utc, now_unix_ms) =
+            timeline::DirectUtc::project(self.direct_utc, &mpd, now_unix_ms);
         let prev_gen = self.period_generation;
         let prev_skipped = self.segments_skipped;
         if let switch::LayerUpdate::Retain(rejection) =
@@ -736,6 +768,7 @@ impl DashPullEngine {
                 self.schedule_subtitle_period(fetched_url, &mpd, period, now_unix_ms)?;
             }
         }
+        self.direct_utc = direct_utc;
         self.last_mpd = Some((fetched_url.clone(), mpd, now_unix_ms));
         Ok(())
     }
@@ -795,7 +828,7 @@ impl DashPullEngine {
             }
             if role == DashTrackRole::Audio && self.audio.is_none() {
                 self.audio = Some(DashTrackState::new(
-                    self.purpose.demux(self.demux_config.clone()),
+                    self.purpose.dash_demux(self.demux_config.clone()),
                 ));
             }
             if let Some(init) = sel.base.initialization.as_ref() {
@@ -1195,6 +1228,35 @@ impl DashPullEngine {
         Ok(())
     }
 
+    /// Only pair the two trailing live requests from the same active plan.
+    /// A probe owns a different primary and must leave the fallback queue intact.
+    pub(crate) fn take_chunked_companion(&mut self, role: DashTrackRole) -> Option<(Url, u64)> {
+        if self.audio.is_none()
+            || matches!(self.pending_layer, Some(switch::PendingLayer::Probing(_)))
+            || !matches!(self.queue.front(), Some(DashAction::FetchSegment {
+                role: other, chunked: true, ..
+            }) if *other != role)
+        {
+            return None;
+        }
+        let DashAction::FetchSegment { url, number, .. } = self.queue.pop_front()? else {
+            unreachable!("validated adjacent chunked segment")
+        };
+        Some((url, number))
+    }
+
+    pub(crate) fn paired_input(&mut self) -> (TrackInput<'_>, TrackResponse<'_>) {
+        let audio = self.audio.as_mut().expect("a companion was scheduled");
+        (
+            TrackInput {
+                track: self.primary.response(true, self.require_complete),
+                sequencer: &mut self.sequencer,
+                chunk_counter: Some(&mut self.chunks_received),
+            },
+            audio.response(false, self.require_complete),
+        )
+    }
+
     pub(crate) fn track_input(&mut self, role: DashTrackRole, chunked: bool) -> TrackInput<'_> {
         if role == DashTrackRole::Primary
             && let Some(probe) = self
@@ -1211,17 +1273,9 @@ impl DashPullEngine {
                 .as_mut()
                 .expect("only selected audio tracks have scheduled requests"),
         };
-        let progress = track.response_progress.insert(track.schedule.progress);
         TrackInput {
-            primary: role == DashTrackRole::Primary,
-            require_complete: self.require_complete,
-            continuation: SegmentContinuation::resume_at(
-                progress,
-                track.schedule.timestamp_shift_ns,
-            ),
-            demux: &mut track.demux,
+            track: track.response(role == DashTrackRole::Primary, self.require_complete),
             sequencer: &mut self.sequencer,
-            awaiting_video_keyframe: &mut track.schedule.awaiting_video_keyframe,
             chunk_counter: chunked.then_some(&mut self.chunks_received),
         }
     }

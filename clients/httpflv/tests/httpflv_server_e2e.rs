@@ -678,6 +678,109 @@ async fn stop_interrupts_a_blocked_http_flv_sink() {
 #[path = "../../rtmp/tests/support/inband.rs"]
 mod inband;
 
+// Check the HTTP result, the file header, the actual tag kinds and the first
+// decoded samples independently. A config alone is not a delivered track.
+async fn assert_flv_selection(
+    url: Url,
+    video: Option<VideoCodecCommon>,
+    audio: Option<AudioCodecCommon>,
+) {
+    use flv_formats::tag::flv_tag_header::FLVTagType;
+
+    let tap = MemoryTap::new();
+    let (mut sink, mut rx) = frame_channel(32);
+    let (stop, mut control) = mpsc::channel(1);
+    let client = HttpFlvClient::<NativeHttp1Backend>::default().with_tap(tap.clone());
+    let pull = async move { client.pull(&url, &mut sink, Some(&mut control)).await };
+    let receive = async {
+        let (mut got_video, mut got_audio) = (None, None);
+        while let Some(item) = rx.next().await {
+            match item.frame {
+                MediaFrame::Video { frame_info, .. } => got_video = Some(frame_info.codec_id),
+                MediaFrame::Audio { frame_info, .. } => got_audio = Some(frame_info.codec_id),
+                _ => continue,
+            }
+            if got_video == video && got_audio == audio {
+                stop.send(ClientControl::Stop).await.unwrap();
+                break;
+            }
+        }
+        assert_eq!((got_video, got_audio), (video, audio));
+    };
+    let (result, ()) = tokio::join!(pull, receive);
+    let tags: Vec<_> = tap
+        .snapshot()
+        .iter()
+        .filter_map(|(_, event)| match event {
+            TapEvent::TransportUnit {
+                kind: TapTransportKind::FlvTag { tag_type, .. },
+                ..
+            } => Some(FLVTagType::try_from(*tag_type).unwrap()),
+            _ => None,
+        })
+        .collect();
+    if video.is_none() && audio.is_none() {
+        assert!(matches!(
+            result,
+            Err(HttpFlvClientError::UnexpectedHttpStatus { status: 406 })
+        ));
+        assert!(tags.is_empty());
+        return;
+    }
+    let report = result.unwrap();
+    assert_eq!(report.response_head.status, 200);
+    let header = report.flv_header.unwrap();
+    assert_eq!(header.has_video(), video.is_some());
+    assert_eq!(header.has_audio(), audio.is_some());
+    assert_eq!(tags.contains(&FLVTagType::Video), video.is_some());
+    assert_eq!(tags.contains(&FLVTagType::Audio), audio.is_some());
+    assert_eq!(tags.len() as u64, report.tags_received);
+}
+
+#[tokio::test]
+async fn standard_flv_preserves_requested_audio_or_rejects_the_whole_request() {
+    use AudioCodecCommon::{AAC, AC3, EAC3, OPUS};
+    use VideoCodecCommon::{AVC, VP8};
+
+    let env = TestHttpFlvEnv::start().await;
+    for (name, audio, frames) in [
+        ("avc_aac", AAC, build_h264_aac_live_sequence()),
+        ("avc_opus", OPUS, build_enhanced_gop(VP8)),
+        ("avc_ac3", AC3, inband::Track::Ac3.frames()),
+        ("avc_eac3", EAC3, inband::Track::Eac3.frames()),
+    ] {
+        let publication = env.open_publisher("live", name).await;
+        let video_frames = build_h264_aac_live_sequence()
+            .into_iter()
+            .filter(MediaFrame::is_video);
+        let mut audio_frames = frames.into_iter().filter(MediaFrame::is_audio);
+        for frame in video_frames {
+            publication.send(frame).await.unwrap();
+            if let Some(frame) = audio_frames.next() {
+                publication.send(frame).await.unwrap();
+            }
+        }
+        let legacy_audio = (audio == AAC).then_some(AAC);
+        let both = legacy_audio.map(|_| AVC);
+        for (query, video, audio) in [
+            ("flv=standard", both, legacy_audio),
+            ("flv=standard&tracks=auto", both, legacy_audio),
+            ("flv=standard&tracks=audio", None, legacy_audio),
+            ("flv=standard&tracks=video", Some(AVC), None),
+            ("flv=enhanced", Some(AVC), Some(audio)),
+        ] {
+            let url = format!("http://{}/live_stream/v1/live/{name}.flv?{query}", env.addr);
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                assert_flv_selection(url.parse().unwrap(), video, audio),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("HTTP-FLV stalled on {name} {query}"));
+        }
+        publication.close().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn inband_audio_http_flv_preserves_first_sample_and_rejects_legacy_ac3() {
     use inband::Track;
@@ -686,6 +789,7 @@ async fn inband_audio_http_flv_preserves_first_sample_and_rejects_legacy_ac3() {
         ("mp3_legacy", Track::Mp3, "standard"),
         ("mp3_fourcc", Track::Mp3, "enhanced"),
         ("ac3_surround", Track::Ac3, "enhanced-modex"),
+        ("eac3_mono", Track::Eac3, "enhanced"),
     ] {
         tokio::time::timeout(Duration::from_secs(5), async {
             let publication = env.open_publisher("live", name).await;
@@ -701,7 +805,7 @@ async fn inband_audio_http_flv_preserves_first_sample_and_rejects_legacy_ac3() {
                 ))
                 .unwrap()
             };
-            if matches!(track, Track::Ac3) {
+            if matches!(track, Track::Ac3 | Track::Eac3) {
                 let (mut sink, mut rx) = frame_channel(4);
                 let result = HttpFlvClient::<NativeHttp1Backend>::default()
                     .pull_into_sink(&url("standard"), &mut sink)

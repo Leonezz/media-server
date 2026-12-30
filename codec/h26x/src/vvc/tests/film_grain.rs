@@ -3,7 +3,7 @@ use crate::{
     VvcFilmGrainBlending, VvcFilmGrainExtension, VvcFilmGrainInterval, VvcFilmGrainModel,
     VvcFilmGrainSignal, VvcFilmGrainSize,
 };
-use wire_codec::{BitWrite, MsbBitWriter, cicp::CicpMatrixCoefficients};
+use wire_codec::{BitWrite, MsbBitWriter, cicp::CicpMatrixCoefficientsV4};
 
 // Prefix SEI EBSP from a VTM 24.0 64x64 Main 10 encode. EncoderApp
 // specified overlapping Y intervals and Cb model value 512. DecoderApp
@@ -246,7 +246,7 @@ fn each_model_uses_the_component_depth_and_its_own_cutoff_and_inference_rules() 
     assert_eq!(v.fg_blending_mode_id, VvcFilmGrainBlending::Multiplicative);
     assert_eq!(
         v.colour.unwrap().fg_matrix_coeffs,
-        CicpMatrixCoefficients::YCgCo
+        CicpMatrixCoefficientsV4::YCgCo
     );
     assert_eq!(
         v.effective_model_values(0, 0),
@@ -324,7 +324,7 @@ fn model_colour_is_independent_and_reserved_signalling_cannot_cancel_history() {
     let v = parse(model(0, 0, Some([0, 1, 255, 255, 255]), [&[]; 3]));
     assert!(matches!(
         v.colour.unwrap().fg_matrix_coeffs,
-        CicpMatrixCoefficients::FutureReserved(_)
+        CicpMatrixCoefficientsV4::FutureReserved(_)
     ));
     assert!(!v.ignored());
     for code in [2, 3] {

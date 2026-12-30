@@ -38,6 +38,13 @@ async fn execute_inner(
     if let Some(d) = args.ice_restart_after {
         validate_timeout("ice_restart_after", d)?;
     }
+    if args.source != PushSourceKind::Mp4
+        && (args.video_track.is_some() || args.audio_track.is_some())
+    {
+        return Err(ClientError::InvalidArgument(
+            "--video-track and --audio-track require --source mp4".into(),
+        ));
+    }
     let format = match args.source {
         PushSourceKind::Synthetic => None,
         PushSourceKind::Flv => Some(FileInputFormat::Flv),
@@ -79,8 +86,9 @@ async fn execute_inner(
             video_track: args.video_track,
             audio_track: args.audio_track,
         }
-        .spawn(&global, cancel.clone())
+        .spawn(&global, cancel.clone(), false)
         .await?
+        .0
     } else {
         let mut synthetic = args.synthetic.clone();
         if synthetic.audio.is_none() && matches!(target.endpoint, Endpoint::Gb28181(_)) {
@@ -133,7 +141,9 @@ fn write_push_summary(
         sink.frames_consumed,
         report.elapsed_ms,
         sink.bytes_sent,
-    )
+    )?;
+    super::write_protocol_detail(out, sink.detail.as_ref())?;
+    super::write_track_selection(out, &report.source)
 }
 
 #[cfg(test)]

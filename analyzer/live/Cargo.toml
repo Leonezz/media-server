@@ -29,13 +29,13 @@ mpegts-formats.workspace = true
 rtmp-client.workspace = true
 rtsp-client.workspace = true
 moq-client.workspace = true
+moq-proto.workspace = true
 srt-client.workspace = true
 srt-proto.workspace = true
 rist-client.workspace = true
 rist-proto.workspace = true
 webrtc-client = { workspace = true, default-features = false }
 webrtc-proto.workspace = true
-webrtc-transport.workspace = true
 rtp-formats.workspace = true
 media-core.workspace = true
 mp4-adapter.workspace = true
@@ -55,7 +55,7 @@ analyzer-app.workspace = true
 tempfile.workspace = true
 client-utils = { workspace = true, features = ["test-support"] }
 analyzer-decode.workspace = true
-moq-proto.workspace = true
+serde_json.workspace = true
 http-server.workspace = true
 observability.workspace = true
 server-utils.workspace = true

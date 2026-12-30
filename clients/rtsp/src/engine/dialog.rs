@@ -17,7 +17,9 @@ use rtsp_formats::{
     consts::{methods::RtspMethod, status::RtspStatus},
     header::{
         RtspHeader,
-        transport::{TransportCast, TransportHeader, TransportMode, TransportProtocol},
+        transport::{
+            TransportCast, TransportHeader, TransportMode, TransportPorts, TransportProtocol,
+        },
     },
     response::RtspResponse,
 };
@@ -150,13 +152,16 @@ impl RtspClientEngine {
             .unwrap_or(0);
         if track_index >= tracks_len {
             return match self.role {
-                DialogRole::Play => self.send_play(now, tap),
+                DialogRole::Play => {
+                    self.start_playout();
+                    self.send_play(now, tap)
+                }
                 DialogRole::Publish => self.send_record(now, tap),
             };
         }
 
         let is_multicast = self.config.transport == RtspTransportPreference::UdpMulticast;
-        if self.use_udp && !is_multicast && !self.staged_udp_ports.contains_key(&track_index) {
+        if self.offer_udp && !is_multicast && !self.staged_udp_ports.contains_key(&track_index) {
             self.phase = RtspClientPhase::WaitingUdpPorts { track_index };
             self.events
                 .push_back(RtspClientEvent::NeedUdpPorts { track_index });
@@ -192,14 +197,17 @@ impl RtspClientEngine {
         if is_multicast {
             transport.profile = Some(TransportProtocol::RtpAvpUdp);
             transport.mode.push(TransportMode::Play);
-        } else if self.use_udp {
-            let (local_rtp, local_rtcp) = self.staged_udp_ports[&track_index];
+        } else if self.offer_udp {
+            let offer = self.staged_udp_ports[&track_index];
             transport.profile = Some(if use_srtp {
                 TransportProtocol::RtpSavpfUdp
             } else {
                 TransportProtocol::RtpAvpUdp
             });
-            transport.client_port = Some((local_rtp.port(), local_rtcp.port()));
+            // Offer both ports. A peer that ignores RTCP-mux can still
+            // accept ordinary unicast without another SETUP transaction.
+            transport.client_port = Some(TransportPorts::Pair(offer.rtp.port(), offer.rtcp.port()));
+            transport.rtcp_mux = offer.rtcp_mux;
         } else {
             let rtp_ch = (track_index as u8).saturating_mul(2);
             let rtcp_ch = rtp_ch.saturating_add(1);
@@ -265,9 +273,19 @@ impl RtspClientEngine {
         if response.status() == RtspStatus::UnsupportedTransport
             && let RtspClientPhase::WaitingSetup { track_index } = self.phase
         {
-            if self.use_udp && self.config.transport == RtspTransportPreference::UdpWithTcpFallback
+            if let Some(offer) = self.staged_udp_ports.get_mut(&track_index)
+                && offer.rtcp_mux
             {
-                self.use_udp = false;
+                // A 461 rejected the extension. Reuse the still-bound pair
+                // exactly once before considering an explicit TCP fallback.
+                offer.rtcp_mux = false;
+                return self.begin_track_setup(now, track_index, tap);
+            }
+            if self.offer_udp
+                && self.config.transport == RtspTransportPreference::UdpWithTcpFallback
+            {
+                self.staged_udp_ports.remove(&track_index);
+                self.offer_udp = false;
                 self.events
                     .push_back(RtspClientEvent::UdpFallbackToTcp { track_index });
                 return self.begin_track_setup(now, track_index, tap);
@@ -332,10 +350,15 @@ impl RtspClientEngine {
             RtspClientPhase::WaitingAnnounce => self.begin_track_setup(now, 0, tap),
             RtspClientPhase::WaitingSetup { track_index } => {
                 self.commit_track_setup(now, track_index, &response)?;
+                if self.queue_initial_receiver_report(now, track_index, tap)? {
+                    self.phase = RtspClientPhase::WaitingInitialRtcp { track_index };
+                    return Ok(());
+                }
                 self.begin_track_setup(now, track_index + 1, tap)
             }
             RtspClientPhase::WaitingPlay => {
                 self.phase = RtspClientPhase::Playing;
+                self.play_started = Some(now);
                 self.keepalive_deadline = now.checked_add(self.keepalive_interval());
                 self.events.push_back(RtspClientEvent::PlayStarted {
                     session_established: self.session_established(),

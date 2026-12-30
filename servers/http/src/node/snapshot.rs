@@ -6,12 +6,12 @@ use std::{
 };
 
 use axum::body::Bytes;
+use cluster_types::node::{Event, SNAPSHOT_BYTES};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use yams_diagnostics::ResultExt;
 
 use super::{NodeEndpoint, NodeError, NodeSnapshot};
 
-const SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
 const INITIAL_BYTES: u32 = 4096;
 
 #[derive(Clone)]
@@ -63,8 +63,7 @@ impl Buffer {
         // Compact JSON escapes CR and LF in strings. Keep the SSE envelope
         // in this same allocation so the initial event is charged exactly once.
         if matches!(format, Format::Event) {
-            self.write_all(b"event: snapshot\ndata: ")
-                .at(NodeError::SnapshotBudget)?;
+            write!(self, "event: {}\ndata: ", Event::SNAPSHOT).at(NodeError::SnapshotBudget)?;
         }
         let result = serde_json::to_writer(&mut self, state);
         if result

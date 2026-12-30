@@ -349,7 +349,7 @@ impl TsOrder {
                         }
                     }
                 }
-                DemuxTraceEvent::Packet(_) => {}
+                DemuxTraceEvent::Packet(_) | DemuxTraceEvent::VideoPes(_) => {}
             };
             let decoded = if step.is_empty() {
                 demux.finish_eof_traced(emit)

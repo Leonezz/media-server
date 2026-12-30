@@ -54,12 +54,14 @@ test('manifest, continuous MP4 and CMAF ingest share the encoded path but not th
     ['cmaf', `cmaf/v1/${path}`],
     ['httpfmp4', `fmp4/v1/${path}.mp4?tracks=video&replayGops=0&layer=Auto%2B%252F`],
     ['hls', `hls/v1/${path}/master.m3u8?tracks=video&layer=Auto%2B%252F`],
+    ['hls-ts', `hls/v1/${path}/index-ts.m3u8?tracks=video&layer=Auto%2B%252F`],
     ['dash', `dash/v1/${path}/manifest.mpd?tracks=video&layer=Auto%2B%252F`],
+    ['dash-isoff', `dash/v1/${path}/manifest-isoff.mpd?tracks=video&layer=Auto%2B%252F`],
   ]) {
     assert.equal(mediaUrl(proto, target, opts), target.httpBaseUrl + expected);
     assert.throws(() => mediaUrl(proto, { ...target, httpBaseUrl: 'https://x?token=PRIVATE' }));
   }
-  for (const proto of ['dash', 'hls']) {
+  for (const proto of ['dash', 'dash-isoff', 'hls', 'hls-ts']) {
     assert.equal(new URL(mediaUrl(proto, target, { replayGops: NaN })).search, '?tracks=auto');
     assert.throws(() => mediaUrl(proto, target, { layer: 'low', tracks: 'audio' }));
   }
@@ -72,7 +74,74 @@ test('discovery controls advertised players independently from HTTP and MoQ tran
   const info = { http_media: { playback: ['hls', 'httpfmp4'], publish: ['cmaf'] }, moq: { enabled: false } };
   assert.deepEqual(Object.keys(PLAYBACK).filter((k) => availablePlayback(k, info)).sort(), ['hls', 'httpfmp4']);
   assert.equal(availablePlayback('dash', null), true);
+  assert.equal(availablePlayback('dash-isoff', { http_media: { playback: ['dash'] } }), false);
+  assert.equal(availablePlayback('dash-isoff', { http_media: { playback: ['dash-isoff'] } }), true);
+  assert.equal(availablePlayback('hls-ts', info), false);
+  assert.equal(availablePlayback('hls-ts', { http_media: { playback: ['hls-ts'] } }), true);
   assert.equal(availablePlayback('moq', { ...info, moq: { enabled: true } }), true);
+});
+
+test('DASH ISO BMFF probes the declared MP3 sample entry, not TS or generic MPEG playback', t => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'MediaSource');
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, 'MediaSource', original);
+    else delete globalThis.MediaSource;
+  });
+  let supported = 'audio/mpeg';
+  Object.defineProperty(globalThis, 'MediaSource', {
+    value: { isTypeSupported: mime => mime === supported }, configurable: true,
+  });
+  const media = { audioCodec: 'MP3', videoCodec: 'VP9' };
+  const check = overrides => playbackIssue('dash-isoff', { ...media, ...overrides });
+  assert.equal(check(), 'dashIsoffBrowser');
+  assert.match(messages.dashIsoffBrowser, /MP3.*HLS-TS/);
+  assert.equal(playbackIssue('dash-isoff', media, { tracks: 'video' }), undefined);
+  assert.equal(playbackIssue('dash-isoff', media, { tracks: 'audio' }, 'ffplay'), undefined);
+  for (const [codec, available, unavailable] of [
+    ['mp4a.6b', [32000, 44100, 48000], [16000, 22050, 24000]],
+    ['mp4a.69', [16000, 22050, 24000], [32000, 44100, 48000]],
+  ]) {
+    supported = `audio/mp4; codecs="${codec}"`;
+    assert.equal(check(), undefined, 'let the manifest resolve an unknown sample rate');
+    assert.equal(check({ audioCodec: codec.toUpperCase() }), undefined);
+    for (const audioSampleRate of available) assert.equal(check({ audioSampleRate }), undefined);
+    for (const audioSampleRate of unavailable) assert.equal(check({ audioSampleRate }), 'dashIsoffBrowser');
+    assert.equal(playbackIssue('dash', media), 'cmafMp3');
+  }
+  for (const audioCodec of ['EAC3', 'ec-3', 'G711', 'PCMA', 'G711ALowLogarithmicPCM', 'G711MULawLogarithmicPCM']) {
+    assert.equal(playbackIssue('dash-isoff', { audioCodec }, {}, 'ffplay'), 'dashIsoffAudio');
+    assert.equal(playbackIssue('hls-ts', { audioCodec }, {}, 'ffplay'), 'tsAudio');
+    assert.equal(playbackIssue('dash-isoff', { audioCodec }, { tracks: 'video' }), undefined);
+  }
+});
+
+test('HLS-TS checks selected tracks against both the muxer and browser', t => {
+  const media = { videoCodec: 'AVC', audioCodec: 'MP3' };
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'MediaSource');
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, 'MediaSource', original);
+    else delete globalThis.MediaSource;
+  });
+  let supported;
+  Object.defineProperty(globalThis, 'MediaSource', {
+    value: { isTypeSupported: mime => mime === supported }, configurable: true,
+  });
+  assert.equal(playbackIssue('hls-ts', media), 'tsMp3Browser');
+  assert.equal(playbackIssue('hls-ts', media, { tracks: 'video' }), undefined);
+  assert.equal(playbackIssue('hls-ts', media, {}, 'ffplay'), undefined);
+  for (supported of ['audio/mpeg', 'audio/mp4; codecs="mp3"']) {
+    assert.equal(playbackIssue('hls-ts', media), undefined);
+    assert.equal(playbackIssue('hls-ts', { ...media, videoCodec: 'VP9' }), 'tsVideo');
+    assert.equal(playbackIssue('hls-ts', { ...media, videoCodec: 'VP9' }, { tracks: 'audio' }), undefined);
+  }
+  assert.equal(playbackIssue('hls-ts', { audioCodec: 'Opus' }), 'tsOpusBrowser');
+  assert.equal(playbackIssue('hls-ts', { audioCodec: 'Opus' }, {}, 'ffplay'), undefined);
+  assert.equal(playbackIssue('hls-ts', { audioCodec: 'EAC3' }, {}, 'ffplay'), 'tsAudio');
+  const vvc = { videoCodec: 'VVC', audioCodec: 'EAC3' };
+  assert.equal(playbackIssue('hls-ts', vvc), 'tsVvcBrowser');
+  assert.equal(playbackIssue('hls-ts', vvc, {}, 'ffplay'), 'tsAudio');
+  assert.equal(playbackIssue('hls-ts', vvc, { tracks: 'video' }, 'ffplay'), undefined);
+  assert.equal(playbackIssue('hls-ts', vvc, { tracks: 'audio' }), 'tsAudio');
 });
 
 test('audio eligibility separates server packaging, Studio demuxing and explicit video-only requests', () => {
@@ -89,7 +158,8 @@ test('audio eligibility separates server packaging, Studio demuxing and explicit
     for (const proto of Object.keys(PLAYBACK)) {
       assert.equal(audioPlaybackIssue(proto, codec, { tracks: 'video', flv: 'standard' }), undefined);
       for (const allowed of [undefined, 'AAC', 'OPUS', 'PRIVATE']) {
-        assert.equal(audioPlaybackIssue(proto, allowed), undefined);
+        const issue = proto === 'hls-ts' && allowed === 'OPUS' ? 'tsOpusBrowser' : undefined;
+        assert.equal(audioPlaybackIssue(proto, allowed), issue);
       }
     }
     assert.equal(audioPlaybackIssue('httpfmp4', codec), undefined);
@@ -113,16 +183,21 @@ test('audio eligibility separates server packaging, Studio demuxing and explicit
 test('known unsupported video blocks only requests selecting that video', () => {
   for (const protocol of Object.keys(PLAYBACK)) {
     for (const player of ['studio', 'ffplay']) {
-      for (const [codec, issue] of [['VVC', 'playbackVvc'], ['AV2', 'playbackAv2']]) {
+      const vvc = protocol === 'hls-ts'
+        ? (player === 'studio' ? 'tsVvcBrowser' : undefined)
+        : 'playbackVvc';
+      for (const [codec, issue] of [['VVC', vvc], ['AV2', 'playbackAv2']]) {
         const media = playbackMedia({ video_config: { codec }, audio_config: { codec: 'AAC' } });
-        assert.match(messages[issue], new RegExp(codec));
+        if (issue) assert.match(messages[issue], new RegExp(codec));
         assert.equal(playbackIssue(protocol, media, {}, player), issue);
         assert.equal(playbackIssue(protocol, media, { tracks: 'video' }, player), issue);
         assert.equal(playbackIssue(protocol, media, { tracks: 'audio' }, player), undefined);
         const fallback = playbackMedia({ metadata: { video_codec: codec.toLowerCase() } });
         assert.equal(playbackIssue(protocol, fallback, { tracks: 'auto' }, player), issue);
       }
-      for (const videoCodec of [undefined, 'PRIVATE', 'H264', 'HEVC', 'AV1']) {
+      assert.equal(playbackIssue(protocol, { videoCodec: 'AV1' }, {}, player),
+        protocol === 'hls-ts' ? 'tsVideo' : undefined);
+      for (const videoCodec of [undefined, 'PRIVATE', 'H264', 'HEVC']) {
         assert.equal(playbackIssue(protocol, { videoCodec }, {}, player), undefined);
       }
     }
@@ -133,6 +208,26 @@ test('known unsupported video blocks only requests selecting that video', () => 
 });
 
 test('FLV negotiation preserves selected tracks in Studio and ffplay', () => {
+  for (const [audioCodec, issue, demux] of [
+    ['Opus', 'standardFlvOpus', undefined],
+    ['AC3', 'standardFlvAc3', 'flvAc3Demux'],
+    ['ec-3', 'standardFlvEac3', 'flvEac3Demux'],
+  ]) {
+    for (const option of ['tracks=auto', 'tracks=video', 'flv=enhanced']) assert.ok(messages[issue].includes(option));
+    const media = { videoCodec: 'AVC', audioCodec };
+    for (const player of ['studio', 'ffplay']) {
+      for (const tracks of [undefined, 'auto', 'audio']) {
+        assert.equal(playbackIssue('httpflv', media, { flv: 'standard', tracks }, player), issue);
+        assert.equal(playbackIssue('httpflv', { audioCodec }, { flv: 'standard', tracks }, player), issue);
+        for (const flv of ['enhanced', 'enhanced-modex']) {
+          assert.equal(playbackIssue('httpflv', media, { flv, tracks }, player), player === 'studio' ? demux : undefined);
+        }
+      }
+      assert.equal(playbackIssue('httpflv', media, { flv: 'standard', tracks: 'video' }, player), undefined);
+      assert.equal(playbackIssue('httpflv', { ...media, audioCodec: 'AAC' }, { flv: 'standard' }, player), undefined);
+      assert.equal(playbackIssue('httpflv', { ...media, videoCodec: 'VP8' }, { flv: 'standard' }, player), issue);
+    }
+  }
   for (const videoCodec of ['HEVC', 'AV1', 'VP8', 'VP9']) {
     const media = playbackMedia({ audio_config: { codec: 'MP3', sample_rate: 48000 }, metadata: { video_codec: videoCodec } });
     assert.equal(flvMode(media), 'enhanced');
@@ -154,11 +249,25 @@ test('FLV negotiation preserves selected tracks in Studio and ffplay', () => {
   assert.equal(playbackIssue('httpflv', { audioCodec: 'OPUS' }, { flv: 'standard' }), 'standardFlvOpus');
 });
 
+test('E-AC-3 spelling and track filtering agree across HTTP-fMP4 and unsupported outputs', () => {
+  for (const audioCodec of ['EAC3', 'e-ac-3', 'ec-3']) {
+    assert.equal(frameAudioCodec(audioCodec), 'E-AC-3');
+    assert.equal(playbackIssue('httpfmp4', { audioCodec }), undefined);
+    for (const protocol of ['moq', 'whep', 'hls', 'dash', 'hls-ts']) {
+      const issue = playbackIssue(protocol, { audioCodec });
+      assert.equal(issue, protocol === 'hls-ts' ? 'tsAudio' :
+        ['moq', 'whep'].includes(protocol) ? 'realtimeEac3' : 'cmafEac3');
+      assert.equal(playbackIssue(protocol, { audioCodec }, { tracks: 'video' }), undefined);
+    }
+  }
+});
+
 test('MPEG-2.5 rates are rejected only when packaging or playback requires it', () => {
   for (const audioSampleRate of [8000, 11025, 12000]) {
     const media = { audioCodec: 'MP3', audioSampleRate };
     for (const player of ['studio', 'ffplay']) {
       assert.equal(playbackIssue('httpfmp4', media, {}, player), 'mp4Mpeg25');
+      assert.equal(playbackIssue('dash-isoff', media, {}, player), 'mp4Mpeg25');
       assert.equal(playbackIssue('httpflv', media, {}, player),
         player === 'studio' && audioSampleRate === 8000 ? 'flvMp38k' : undefined);
       for (const protocol of ['httpflv', 'httpfmp4']) {

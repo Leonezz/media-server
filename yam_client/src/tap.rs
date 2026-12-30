@@ -56,8 +56,7 @@ impl Queue {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn send(&self, record: TapRecord) {
-        let mut state = self.lock();
+    fn send_locked(&self, mut state: std::sync::MutexGuard<'_, State>, record: TapRecord) {
         let State::Open(tx) = &*state else { return };
         let error = match tx.try_send(record) {
             Ok(()) => return,
@@ -98,14 +97,19 @@ pub struct JsonlTap {
 }
 
 impl JsonlTap {
-    fn record(&self, now: Instant, summary: Summary) {
-        self.queue.send(TapRecord {
+    fn record(&self, now: Instant, summary: Summary) -> TapRecord {
+        TapRecord {
             unix_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis() as u64),
             elapsed_ms: now.saturating_duration_since(self.start).as_millis() as u64,
             summary,
-        });
+        }
+    }
+
+    fn send(&self, now: Instant, summary: Summary) {
+        let record = self.record(now, summary);
+        self.queue.send_locked(self.queue.lock(), record);
     }
 }
 
@@ -113,11 +117,19 @@ impl WireTap for JsonlTap {
     const ENABLED: bool = true;
 
     fn on_event(&mut self, now: Instant, event: TapEvent) {
-        self.record(now, event.into());
+        self.send(now, event.into());
+    }
+
+    fn try_on_flush_cancelled(&mut self, now: Instant, frame_seq: u64, submission: u64) {
+        if let Ok(state) = self.queue.state.try_lock() {
+            let event = TapEvent::flush_cancelled(frame_seq, submission);
+            self.queue
+                .send_locked(state, self.record(now, event.into()));
+        }
     }
 
     fn on_manifest(&mut self, now: Instant, kind: ManifestKind, body: Bytes) {
-        self.record(now, Summary::manifest(kind, body.len()));
+        self.send(now, Summary::manifest(kind, body.len()));
     }
 }
 
@@ -328,6 +340,58 @@ mod tests {
     };
 
     #[test]
+    fn live_queue_json_preserves_the_trigger_and_removed_frame() {
+        use media_core::delivery::{
+            LiveQueueDecision, QueueEffect, QueueFrameAction, QueueTrigger, RecoveryCause,
+        };
+        let event = TapEvent::Qos(TapQosEvent::LiveQueue(LiveQueueDecision {
+            trigger: QueueTrigger::Offer { frame_seq: 22 },
+            effect: QueueEffect::Frame {
+                frame: 11,
+                action: QueueFrameAction::Trimmed {
+                    cause: RecoveryCause::FrameLimit,
+                },
+            },
+        }));
+        let row = serde_json::to_value(Summary::from(event)).unwrap();
+        assert_eq!(row["event"], "LiveQueue");
+        assert_eq!(row["trigger"]["frame_seq"], 22);
+        assert_eq!(row["effect"]["frame"], 11);
+        assert_eq!(row["effect"]["action"]["kind"], "trimmed");
+        assert_eq!(row["effect"]["action"]["cause"], "frame_limit");
+        assert!(row.get("submission").is_none());
+    }
+
+    #[test]
+    fn rejected_auxiliary_rtp_keeps_its_wire_unit_and_reason_in_the_cli() {
+        use client_utils::tap::{TapRtpAdmission, TapRtpSource};
+
+        let source = TapRtpSource {
+            unit: TapUnitId(41),
+            track_key: 2,
+            media_ssrc: Some(123),
+            generation: None,
+        };
+        for (decision, label) in [
+            (TapRtpAdmission::RetiredSource, "retired_source"),
+            (TapRtpAdmission::AuxiliaryRejected, "auxiliary_rejected"),
+            (TapRtpAdmission::IngestFailed, "ingest_failed"),
+        ] {
+            let event = TapEvent::Qos(TapQosEvent::RtpAdmission {
+                source,
+                seq: 15,
+                decision,
+            });
+            let row = serde_json::to_value(Summary::from(event)).unwrap();
+            assert_eq!(row["event"], "RtpAdmission");
+            assert_eq!(row["unit"], 41);
+            assert_eq!(row["media_ssrc"], 123);
+            assert_eq!(row.get("generation"), Some(&serde_json::Value::Null));
+            assert_eq!(row["decision"], label);
+        }
+    }
+
+    #[test]
     fn dropping_setup_removes_the_stage_before_returning_even_with_a_producer() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("capture.jsonl");
@@ -499,6 +563,40 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn cancellation_skips_a_borrowed_writer_and_records_only_the_available_receipt() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let queue = Arc::new(Queue {
+            state: Mutex::new(State::Open(tx)),
+            failed: CancellationToken::new(),
+        });
+        let now = Instant::now();
+        let mut tap = JsonlTap {
+            start: now,
+            queue: queue.clone(),
+        };
+        let held = queue.lock();
+        let (done, ready) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            tap.try_on_flush_cancelled(now, 9, 1);
+            done.send(tap).unwrap();
+        });
+        let result = ready.recv_timeout(Duration::from_secs(5));
+        drop(held);
+        worker.join().unwrap();
+        let mut tap = result.expect("cancellation waited for the writer queue");
+        tap.try_on_flush_cancelled(now, 9, 2);
+        assert!(matches!(
+            rx.try_recv().unwrap().summary,
+            Summary::FrameDelivery {
+                frame_seq: 9,
+                submission: Some(2),
+                step: "flush_cancelled",
+            }
+        ));
+        assert!(!queue.failed.is_cancelled());
     }
 
     #[tokio::test]

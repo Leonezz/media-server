@@ -205,6 +205,9 @@ impl FourCC {
     pub const MP42: Self = Self(*b"mp42");
     pub const CMFC: Self = Self(*b"cmfc");
     pub const CMF2: Self = Self(*b"cmf2");
+    pub const CMFF: Self = Self(*b"cmff");
+    pub const CMFL: Self = Self(*b"cmfl");
+    pub const CMFS: Self = Self(*b"cmfs");
     pub const DASH: Self = Self(*b"dash");
     pub const MSDH: Self = Self(*b"msdh");
     pub const MSIX: Self = Self(*b"msix");

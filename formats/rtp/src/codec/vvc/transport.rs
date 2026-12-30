@@ -543,6 +543,10 @@ impl VvcDepacketizer {
             .map(|au| au.map(|(_, units)| units))
     }
 
+    pub(super) fn account_non_media(&mut self, ssrc: u32, sequence: u16) {
+        self.budget.account_non_media(ssrc, sequence);
+    }
+
     pub(super) fn push_with_header(
         &mut self,
         packet: &RtpTrivialPacket,
@@ -568,6 +572,7 @@ impl VvcDepacketizer {
             self.current = None;
             self.fragments = Fragments::default();
         }
+        let continuing = self.current.is_some();
         let au = self.current.get_or_insert_with(|| AccessUnit {
             first: h.clone(),
             units: Vec::new(),
@@ -585,6 +590,11 @@ impl VvcDepacketizer {
             ReassemblyBudget::MAX_BYTES,
             |unit, _, picture_end| au.push(unit, picture_end),
         )?;
+        // The first header already owns the initial contribution. Join
+        // subsequent inputs only once their payload has been accepted.
+        if continuing {
+            au.first.origins.append(&h.origins);
+        }
         if !h.marker {
             return Ok(None);
         }

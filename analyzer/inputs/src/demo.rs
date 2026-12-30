@@ -1,9 +1,7 @@
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
 use codec_h264::{
-    avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
-    nalu::NalUnit,
-    pps::Pps,
-    sps::{Sps, chroma_format_idc::ChromaFormatIdc},
+    avc_decoder_configuration_record::AvcDecoderConfigurationRecord, nalu::NalUnit, pps::Pps,
+    sps::Sps,
 };
 use flv_formats::{
     header::FLVHeader,
@@ -105,9 +103,7 @@ pub fn build_demo_flv_bytes() -> Bytes {
     let sps_nalu = NalUnit::decode_exact(sps_ebsp).expect("demo SPS");
     let pps_nalu = NalUnit::decode_exact(pps_ebsp).expect("demo PPS");
     let sps = Sps::try_from(&sps_nalu).expect("demo SPS parse");
-    let chroma = sps
-        .get_chroma_format_idc()
-        .unwrap_or(ChromaFormatIdc::Chroma420);
+    let chroma = sps.effective_chroma_format();
     let pps = Pps::try_from((chroma, &pps_nalu)).expect("demo PPS parse");
     let avcc = AvcDecoderConfigurationRecord::try_from((&sps, &pps))
         .and_then(|record| record.encode_to_bytes())
@@ -377,10 +373,13 @@ fn http_flv_chunks(
                 kind: kind.wire(),
                 chunk_number,
                 bytes,
-                media: media_range.map(|source| crate::WireMediaMapping {
-                    wire_start: data_range.end - source.len(),
-                    source,
-                }),
+                media: media_range
+                    .map(|source| crate::WireMediaMapping {
+                        wire_start: data_range.end - source.len(),
+                        source,
+                    })
+                    .into_iter()
+                    .collect(),
                 data_range,
             }),
         });

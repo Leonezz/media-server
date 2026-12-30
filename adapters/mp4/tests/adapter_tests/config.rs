@@ -613,6 +613,53 @@ fn fmp4_track_plan_late_audio_late_video_and_pre_init_config_update() {
         5
     );
 
+    // A selected RTP audio track may not have produced its configuration
+    // record when multiple video keyframes have already arrived.
+    let mut delayed = Vec::new();
+    let mut mux = Fmp4Muxer::new(&mut delayed, Fmp4MuxConfig::default()).with_expected_audio();
+    mux.write_frame(&vcfg).unwrap();
+    for n in 0..=5 {
+        mux.write_frame(&mk_video_idr(n * 1_000_000_000)).unwrap();
+    }
+    mux.write_frame(&acfg).unwrap();
+    mux.write_frame(&mk_opus_audio(5_320_000_000)).unwrap();
+    mux.write_frame(&mk_video_idr(6_000_000_000)).unwrap();
+    let stats = mux.finish().unwrap();
+    assert_eq!((stats.video_frames, stats.audio_frames), (7, 1));
+    assert_eq!(stats.fragments_written, 2);
+    let mut demux = Fmp4StreamDemuxEngine::new(Fmp4StreamDemuxConfig::default());
+    let mut decoded = Vec::new();
+    demux.push_bytes(&delayed, &mut decoded).unwrap();
+    demux.finish_eof().unwrap();
+    let audio = decoded
+        .iter()
+        .find(|f| matches!(f, MediaFrame::Audio { .. }))
+        .unwrap();
+    assert_eq!(audio.get_presentation_timestamp_ns(), 5_320_000_000);
+
+    // A negotiated but silent track must not disable a hard cut.
+    for config in [
+        Fmp4MuxConfig {
+            max_fragment_duration_ns: 40_000_000,
+            ..Default::default()
+        },
+        Fmp4MuxConfig {
+            max_fragment_bytes: TEST_IDR_NALU.len() + 4,
+            ..Default::default()
+        },
+    ] {
+        let mut out = Vec::new();
+        let mut mux = Fmp4Muxer::new(&mut out, config).with_expected_audio();
+        mux.write_frame(&vcfg).unwrap();
+        mux.write_frame(&mk_video_idr(0)).unwrap();
+        mux.write_frame(&mk_video_idr(40_000_000)).unwrap();
+        assert!(matches!(
+            mux.write_frame(&acfg),
+            Err(mp4_adapter::errors::Mp4AdapterError::AudioConfigurationChanged)
+        ));
+        assert_eq!(mux.finish().unwrap().fragments_written, 2);
+    }
+
     // 3. Uninitialized track arriving AFTER init_written in Fmp4Muxer must return an explicit Err.
     let mut out_uninit = Vec::new();
     let mut mux_uninit = Fmp4Muxer::new(&mut out_uninit, Fmp4MuxConfig::default());
@@ -731,6 +778,8 @@ fn fmp4_track_plan_late_audio_late_video_and_pre_init_config_update() {
 
 #[test]
 fn mp4_never_silently_drops_samples_waiting_for_configuration() {
+    use mp4_adapter::errors::Mp4AdapterError;
+
     let frames = build_h264_and_opus_test_frames();
     for (index, limit) in [(2, 128), (3, 256)] {
         let mut mp4 = Mp4Muxer::new(Cursor::new(Vec::new()));
@@ -743,10 +792,21 @@ fn mp4_never_silently_drops_samples_waiting_for_configuration() {
     for index in [0, 2, 3] {
         mp4.write_frame(&frames[index]).unwrap();
     }
-    assert!(
-        mp4.finish().is_err(),
-        "an unconfigured audio track was dropped"
-    );
+    assert!(matches!(
+        mp4.finish(),
+        Err(Mp4AdapterError::MissingTrackConfiguration { kind: "audio" })
+    ));
+    for (configured, first, orphan, expected) in [(0, 2, 3, "audio"), (1, 3, 2, "video")] {
+        let mut out = Vec::new();
+        let mut fmp4 = Fmp4Muxer::new(&mut out, Fmp4MuxConfig::default());
+        fmp4.write_frame(&frames[configured]).unwrap();
+        fmp4.write_frame(&frames[first]).unwrap();
+        assert!(matches!(
+            fmp4.write_frame(&frames[orphan]),
+            Err(Mp4AdapterError::MissingTrackConfiguration { kind }) if kind == expected
+        ));
+        assert!(out.is_empty());
+    }
 }
 
 #[test]
@@ -778,7 +838,7 @@ fn vp_configuration_and_declaration_share_one_validated_record() {
     }
     for invalid in [
         full.slice(..7),
-        Bytes::from_static(&[0, 0, 0x82, 1, 1, 1, 0, 0]),
+        Bytes::from_static(&[0, 9, 0x82, 1, 1, 1, 0, 0]),
         Bytes::from_static(&[1, 0, 0, 0, 0, 31, 0xa0, 1, 1, 1, 0, 0]),
         Bytes::from_static(&[0, 31, 0x84, 1, 1, 1, 0, 0]),
         Bytes::from_static(&[0, 31, 0x80, 1, 1, 0, 0, 0]),
@@ -786,6 +846,51 @@ fn vp_configuration_and_declaration_share_one_validated_record() {
         let source = entry(invalid);
         assert!(decode_sample_entry(&source).is_err());
         assert!(rfc6381_codec_string(&source).is_none());
+    }
+}
+
+#[test]
+fn vp_undefined_level_survives_sample_entry_and_codec_string_roundtrip() {
+    use mp4_adapter::track::{DecodedTrackConfig, decode_sample_entry, encode_video_sample_entry};
+    let full = Bytes::from_static(&[1, 0, 0, 0, 0, 0, 0x82, 2, 2, 2, 0, 0]);
+    for vpcc in [full.clone(), full.slice(4..)] {
+        for (source, expected) in [
+            (
+                SampleEntry::Vp8 {
+                    visual: VisualSampleEntryHeader::new(320, 192),
+                    vpcc: vpcc.clone(),
+                    pasp: None,
+                    btrt: None,
+                    visual_ext: VisualSampleExtensions::default(),
+                },
+                "vp08.00.00.08.01.02.02.02.00",
+            ),
+            (
+                SampleEntry::Vp9 {
+                    visual: VisualSampleEntryHeader::new(320, 192),
+                    vpcc,
+                    pasp: None,
+                    btrt: None,
+                    visual_ext: VisualSampleExtensions::default(),
+                },
+                "vp09.00.00.08.01.02.02.02.00",
+            ),
+        ] {
+            assert_eq!(rfc6381_codec_string(&source).as_deref(), Some(expected));
+            let DecodedTrackConfig::Video { config, .. } = decode_sample_entry(&source).unwrap()
+            else {
+                panic!("expected video");
+            };
+            assert_eq!(config.dimensions(), Some((320, 192)));
+            let (encoded, ..) = encode_video_sample_entry(&config).unwrap();
+            assert_eq!(rfc6381_codec_string(&encoded).as_deref(), Some(expected));
+            match encoded {
+                SampleEntry::Vp8 { vpcc, .. } | SampleEntry::Vp9 { vpcc, .. } => {
+                    assert_eq!(vpcc, full)
+                }
+                _ => panic!("expected VP sample entry"),
+            }
+        }
     }
 }
 
@@ -861,6 +966,43 @@ fn vp8_invisible_samples_cannot_be_muxed_as_independent_mp4_samples() {
     *frame = Bytes::from_static(&[0x21, 0, 0, 0x55]);
     assert!(mp4.write_frame(&sample).is_err());
     mp4.write_frame(&vp8_frame()).unwrap();
+}
+
+#[test]
+fn unreferenced_descriptions_do_not_change_movie_dimensions_or_sample_indices() {
+    use codec_common::video::Vp8VideoConfig;
+    let header = |width| MediaFrame::VideoConfig {
+        timestamp_nano: 0,
+        config: Box::new(VideoConfig::Vp8(Vp8VideoConfig {
+            width: Some(width),
+            height: Some(180),
+            ..Default::default()
+        })),
+        layer_id: None,
+    };
+    let mut out = Cursor::new(Vec::new());
+    let mut mux = Mp4Muxer::new(&mut out);
+    mux.write_frame(&header(640)).unwrap();
+    mux.write_frame(&header(320)).unwrap();
+    mux.write_frame(&vp8_frame()).unwrap();
+    mux.write_frame(&header(960)).unwrap();
+    mux.write_frame(&header(320)).unwrap();
+    let mut next = vp8_frame();
+    next.set_decode_timestamp_ms(60);
+    next.set_presentation_timestamp_ms(60);
+    mux.write_frame(&next).unwrap();
+    mux.write_frame(&header(1280)).unwrap();
+    mux.finish().unwrap();
+    let boxes = extract_top_level_boxes(&out.into_inner());
+    let (_, moov) = boxes.iter().find(|(t, _)| *t == FourCC::MOOV).unwrap();
+    let movie = MovieBox::decode_exact(moov.clone()).unwrap();
+    let track = &movie.tracks[0];
+    assert_eq!(track.tkhd.width_px(), 320);
+    let stbl = &track.mdia.minf.stbl;
+    assert_eq!(stbl.stsd.entries.len(), 1);
+    assert_eq!(stbl.stsc.entries.len(), 1);
+    assert_eq!(stbl.stsc.entries[0].sample_description_index.get(), 1);
+    assert_eq!(stbl.stsz.sample_count(), 2);
 }
 
 #[test]
@@ -999,7 +1141,7 @@ fn pending_samples_only_drain_under_their_own_configuration() {
     let mut mux = Mp4Muxer::new(&mut file);
     let mut unsupported = frames[3].clone();
     if let MediaFrame::Audio { frame_info, .. } = &mut unsupported {
-        frame_info.codec_id = AudioCodecCommon::EAC3;
+        frame_info.codec_id = AudioCodecCommon::G722;
     }
     assert!(matches!(
         mux.write_frame(&unsupported),

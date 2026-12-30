@@ -169,7 +169,10 @@ impl Fmp4StreamMuxEngine {
 
     /// Apply CMAF profile checks before a track or sample enters the muxer.
     pub fn new_cmaf(config: Fmp4StreamMuxConfig) -> Mp4AdapterResult<Self> {
-        Self::with_kind(config, InitKind::Cmaf(config.av2_entry))
+        Self::with_kind(
+            config,
+            InitKind::Segmented(crate::mux::SegmentProfile::Cmaf, config.av2_entry),
+        )
     }
 
     fn with_kind(config: Fmp4StreamMuxConfig, kind: InitKind) -> Mp4AdapterResult<Self> {
@@ -207,14 +210,14 @@ impl Fmp4StreamMuxEngine {
 
     fn emit_pending_chunks(
         &mut self,
-        boundary: Boundary,
+        boundary: Boundary<'_>,
         chunks: &mut Vec<Fmp4EmittedChunk>,
     ) -> Mp4AdapterResult<()> {
         if self.pending_samples() == 0 {
             return Ok(());
         }
         let prepared_init = (!self.init_emitted())
-            .then(|| self.mux.prepare_init())
+            .then(|| self.mux.prepare_init(boundary.raised_peak))
             .transpose()?;
         let fragments = self.mux.flush_with_init(prepared_init.as_ref(), boundary)?;
         if let Some(init) = prepared_init {

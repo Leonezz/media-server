@@ -15,7 +15,7 @@ pub mod h264;
 pub mod hevc;
 #[cfg(feature = "codecs")]
 pub mod mp2t;
-#[cfg(feature = "codecs")]
+#[cfg(feature = "aac-fmtp")]
 pub mod mpeg4_generic;
 #[cfg(feature = "codecs")]
 pub mod opus;

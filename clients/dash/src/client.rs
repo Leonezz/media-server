@@ -25,7 +25,7 @@ use media_core::delivery::DeliveryPolicy;
 use mp4_adapter::{cenc::CencKeyRing, demux::Mp4FileInfo, live::Fmp4StreamDemuxConfig};
 
 use crate::{
-    engine::{DashAction, DashPullEngine, DashPullMode},
+    engine::{DashAction, DashPullEngine, DashPullMode, DashTrackRole},
     errors::{DashClientError, DashClientResult},
 };
 
@@ -294,6 +294,30 @@ impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
                         byte_range,
                     } => (role, url, Some(byte_range), Some(number), false),
                 };
+                if chunked
+                    && let Some(number) = number
+                    && let Some(other) = engine.take_chunked_companion(role)
+                {
+                    // One rendition may have a longer completed prefix. Neither
+                    // queue order nor segment numbers identify the other track.
+                    let (primary, audio) = match role {
+                        DashTrackRole::Primary => ((url, number), other),
+                        DashTrackRole::Audio => (other, (url, number)),
+                    };
+                    let (input, companion) = engine.paired_input();
+                    let [video_result, audio_result] =
+                        Box::pin(driver.paired_media([&primary.0, &audio.0], input, companion))
+                            .await?;
+                    // Committing the primary can replan a pending layer switch.
+                    let audio_done =
+                        settle_media(&mut engine, DashTrackRole::Audio, audio.1, audio_result)?;
+                    let video_done =
+                        settle_media(&mut engine, DashTrackRole::Primary, primary.1, video_result)?;
+                    if !(audio_done && video_done) {
+                        break;
+                    }
+                    continue;
+                }
                 let kind = if number.is_some() {
                     SegmentKind::Media
                 } else {
@@ -309,17 +333,22 @@ impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
                     )
                     .await?;
                 match (number, response) {
+                    (Some(n), response) => {
+                        if !settle_media(&mut engine, role, n, response)? {
+                            break;
+                        }
+                    }
                     (_, SegmentStreamOutcome::Stopped) => break,
                     (_, SegmentStreamOutcome::ProbeRejected(error)) => {
                         engine.reject_probe_response(kind, error)?;
                     }
-                    (Some(n), SegmentStreamOutcome::Completed) => {
-                        engine.note_segment_fetched(role, n)?
-                    }
-                    (Some(n), SegmentStreamOutcome::Missing) => {
-                        engine.schedule_missing_segment(role, n)?
-                    }
                     (None, SegmentStreamOutcome::Completed) => engine.note_init_fetched(role, &url),
+                    (None, SegmentStreamOutcome::ConsumedWithoutMedia) => {
+                        return Err(mp4_adapter::errors::Mp4AdapterError::InvalidFragment(
+                            "initialization segment yielded no usable initialization".into(),
+                        )
+                        .into());
+                    }
                     (None, SegmentStreamOutcome::Missing) => {
                         return Err(DashClientError::UnexpectedHttpStatus { status: 404 });
                     }
@@ -345,6 +374,26 @@ impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
             bytes_received: engine.bytes_received(),
         })
     }
+}
+
+fn settle_media(
+    engine: &mut DashPullEngine,
+    role: DashTrackRole,
+    number: u64,
+    outcome: SegmentStreamOutcome,
+) -> DashClientResult<bool> {
+    match outcome {
+        SegmentStreamOutcome::Stopped => return Ok(false),
+        SegmentStreamOutcome::Completed => engine.note_segment_fetched(role, number)?,
+        SegmentStreamOutcome::Missing => engine.schedule_missing_segment(role, number)?,
+        SegmentStreamOutcome::ConsumedWithoutMedia => {
+            return Err(DashClientError::MissingSegment { number });
+        }
+        SegmentStreamOutcome::ProbeRejected(error) => {
+            engine.reject_probe_response(SegmentKind::Media, error)?;
+        }
+    }
+    Ok(true)
 }
 
 async fn flush_dash_sidecars<R: SegmentSource<T>, T: WireTap, S: FrameSink>(
@@ -377,7 +426,9 @@ async fn flush_dash_sidecars<R: SegmentSource<T>, T: WireTap, S: FrameSink>(
                     engine.note_subtitle_segment_fetched(num);
                 }
             }
-            SegmentStreamOutcome::Missing | SegmentStreamOutcome::ProbeRejected(_) => {
+            SegmentStreamOutcome::Missing
+            | SegmentStreamOutcome::ConsumedWithoutMedia
+            | SegmentStreamOutcome::ProbeRejected(_) => {
                 if !is_init {
                     engine.note_subtitle_segment_fetched(num);
                 }

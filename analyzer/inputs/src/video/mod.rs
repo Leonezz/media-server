@@ -14,14 +14,14 @@ pub use demuxed::{DemuxedVideo, VideoInput, VideoRecord};
 pub(crate) use elementary::{av2_unit_len, trace_av2_ivf, trace_vvc_annex_b};
 mod nal;
 mod prores;
-pub(crate) use nal::NAL_WATCHES;
 pub use nal::{AvcUnit, avc_units, hevc_unit_bytes, supports_avc_preview_format};
+pub(crate) use nal::{NAL_WATCHES, avc_picture_access, length_width_field};
 #[cfg(test)]
 mod tests;
 mod vp;
 
 use crate::index::BuiltinSession;
-use crate::index::parameters::VideoParameters;
+use crate::index::parameters::{SampleContext, VideoParameters};
 use analyzer_core::inspect::{RecordRole, SyntaxProfile, SyntaxScope, UnitProfile, UnitRole};
 use analyzer_core::{
     CodecId, CodecKind, FrameId, FrameKind, InspectTarget, PayloadKind, SnapshotVec, SubUnit,
@@ -144,7 +144,7 @@ pub(crate) struct Binding {
     syntax: &'static [Syntax],
     unit: fn(SubUnitKind) -> Option<UnitProfile>,
     pub roots: &'static [&'static str],
-    pub sample: fn(Bytes, Framing, &VideoParameters) -> Trace,
+    pub sample: fn(Bytes, Framing, SampleContext<'_>) -> Trace,
     pub contextual: fn(&SyntaxNode, &SyntaxNode, &[u8]) -> Option<SubUnitKind>,
     pub mount: Option<Mount>,
 }
@@ -329,6 +329,7 @@ pub(crate) struct Outcome {
     pub damaged: bool,
     pub dimensions: Option<(u32, u32)>,
     pub prefix: Option<PrefixRead>,
+    pub hevc_base_vcl: Option<(SubUnitId, codec_hevc::nalu::HevcNaluType)>,
     pub preview_limit: Option<TrackCapabilityReason>,
 }
 impl Outcome {
@@ -338,6 +339,7 @@ impl Outcome {
             damaged,
             dimensions: None,
             prefix: None,
+            hevc_base_vcl: None,
             preview_limit: None,
         }
     }

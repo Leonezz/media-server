@@ -9,7 +9,7 @@ use codec_aac::mpeg4_configuration::audio_specific_config::{
     AudioSpecificConfig, audio_object_type::AudioObjectType,
     sampling_frequency_index::SamplingFrequency,
 };
-use codec_ac3::Ac3Config;
+use codec_ac3::{Ac3Config, Eac3Config, Eac3Packet};
 use codec_av1::av1c::Av1CodecConfigurationRecord;
 use codec_av2::assembly::{Av2Output, Av2TemporalUnit};
 use codec_common::{
@@ -398,6 +398,25 @@ pub fn decode_sample_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrack
                 bitrate_bps: btrt.map(|b| b.avg_bitrate).filter(|&br| br > 0),
             })
         }
+        SampleEntry::Eac3 {
+            audio, dec3, btrt, ..
+        } => {
+            let declared = Eac3Config::decode_exact(dec3.clone())?;
+            let rate = declared.primary().sample_rate();
+            if rate != audio.sample_rate_hz {
+                return Err(Mp4AdapterError::AudioRateMismatch {
+                    declared: audio.sample_rate_hz,
+                    actual: rate,
+                });
+            }
+            let config = AudioConfig::Eac3(declared);
+            Ok(DecodedTrackConfig::Audio {
+                codec: AudioCodecCommon::EAC3,
+                format: config.audio_format()?,
+                config,
+                bitrate_bps: btrt.map(|b| b.avg_bitrate).filter(|&br| br > 0),
+            })
+        }
         SampleEntry::Opus { dops, btrt, .. } => {
             let dops_box = OpusSpecificBox::decode_exact(dops.clone())?;
             let head = OpusHead::from(dops_box);
@@ -412,7 +431,6 @@ pub fn decode_sample_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrack
         }
         SampleEntry::ProRes { .. }
         | SampleEntry::Vvc { .. }
-        | SampleEntry::Eac3 { .. }
         | SampleEntry::Wvtt { .. }
         | SampleEntry::Stpp { .. }
         | SampleEntry::Encrypted { .. }
@@ -508,7 +526,78 @@ pub const fn supports_http_fmp4_video_codec(codec: VideoCodecCommon) -> bool {
 /// Returns whether `codec` is supported for ISO BMFF/fMP4 audio sample-entry encoding.
 #[inline]
 pub const fn supports_audio_codec(codec: AudioCodecCommon) -> bool {
+    matches!(codec, AudioCodecCommon::EAC3) || supports_isoff_live_audio_codec(codec)
+}
+
+/// ISO BMFF live DASH uses complete media segments. Its additional MPEG
+/// audio entries are validated as Layer III by the in-band frame reader.
+pub const fn supports_isoff_live_audio_codec(codec: AudioCodecCommon) -> bool {
     matches!(codec, AudioCodecCommon::MP3) || supports_cmaf_audio_codec(codec)
+}
+
+/// RFC 6381 MPEG audio declarations. OTI 0x69/0x6b identify a version,
+/// not the Layer. FFmpeg also writes mp4a.40.34 (AOT Layer III) in the MPD
+/// with a version-specific OTI in the initialization segment. Always verify
+/// the sample entry and the actual frame headers independently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MpegAudioDeclaration {
+    Mpeg1,
+    Mpeg2,
+    Layer3,
+}
+
+impl MpegAudioDeclaration {
+    pub fn from_codec_string(token: &str) -> Option<Self> {
+        let (entry, rest) = token.split_once('.')?;
+        let (oti, aot) = rest
+            .split_once('.')
+            .map_or((rest, None), |(oti, aot)| (oti, Some(aot)));
+        if !entry.eq_ignore_ascii_case("mp4a") || oti.len() != 2 {
+            return None;
+        }
+        match (
+            ObjectTypeIndication::from(u8::from_str_radix(oti, 16).ok()?),
+            aot,
+        ) {
+            (ObjectTypeIndication::Mpeg1Audio, None) => Some(Self::Mpeg1),
+            (ObjectTypeIndication::Mpeg2Audio, None) => Some(Self::Mpeg2),
+            (ObjectTypeIndication::Mpeg4Audio, Some(aot))
+                if aot.bytes().all(|c| c.is_ascii_digit())
+                    && aot.parse::<u8>().ok() == Some(AudioObjectType::Layer3.into()) =>
+            {
+                Some(Self::Layer3)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn accepts(self, version: MpegVersion) -> bool {
+        matches!(
+            (self, version),
+            (Self::Mpeg1 | Self::Layer3, MpegVersion::Mpeg1)
+                | (Self::Mpeg2 | Self::Layer3, MpegVersion::Mpeg2)
+        )
+    }
+
+    /// A sample rate disambiguates the two MPEG versions for AOT Layer III.
+    pub fn samples_per_frame(self, rate: u32) -> Option<u32> {
+        [MpegVersion::Mpeg1, MpegVersion::Mpeg2]
+            .into_iter()
+            .find(|version| self.accepts(*version) && version.rates().contains(&rate))
+            .map(MpegVersion::samples_per_frame)
+    }
+}
+
+/// Annex F.2 requires six blocks from every service, even if this takes
+/// multiple syncframes. Keep the original dec3, including its peak rate.
+pub(crate) fn validate_eac3_sample(
+    config: &Eac3Config,
+    payload: &Bytes,
+) -> Result<Eac3Packet, codec_ac3::Ac3Error> {
+    let packet = Eac3Packet::decode_exact(payload.clone())?;
+    packet.validate_crc()?;
+    packet.validate_iso_sample(config)?;
+    Ok(packet)
 }
 
 /// Audio profiles enabled on the CMAF delivery paths. Plain fMP4 has a
@@ -644,7 +733,7 @@ pub fn encode_video_sample_entry(
         VideoConfig::Vp8(cfg) => Ok((
             SampleEntry::Vp8 {
                 visual,
-                vpcc: cfg.vpcc.into_full_box().encode_to_bytes()?,
+                vpcc: cfg.vpcc.encode_vpcc(VpCodec::Vp8)?,
                 pasp: None,
                 btrt: None,
                 visual_ext: VisualSampleExtensions::default(),
@@ -656,7 +745,7 @@ pub fn encode_video_sample_entry(
         VideoConfig::Vp9(cfg) => Ok((
             SampleEntry::Vp9 {
                 visual,
-                vpcc: cfg.vpcc.into_full_box().encode_to_bytes()?,
+                vpcc: cfg.vpcc.encode_vpcc(VpCodec::Vp9)?,
                 pasp: None,
                 btrt: None,
                 visual_ext: VisualSampleExtensions::default(),
@@ -707,6 +796,7 @@ pub(crate) fn audio_default_sample_ticks(config: &AudioConfig) -> u32 {
         AudioConfig::Opus(_) => 960,
         AudioConfig::Mp3(mp3) => mp3.samples_per_frame(),
         AudioConfig::Ac3(ac3) => ac3.samples_per_frame(),
+        AudioConfig::Eac3(_) => Eac3Packet::ISO_SAMPLE_TICKS,
         AudioConfig::G711(_) => 160,
         AudioConfig::G722(_) => 320,
     }
@@ -823,6 +913,17 @@ pub(crate) fn encode_audio_entry_with_layout(
                 chnl: None,
             },
             NonZeroU32::new(sample_rate_hz).expect("checked AC-3 sample rate"),
+            None,
+        )),
+        AudioConfig::Eac3(cfg) => Ok((
+            SampleEntry::Eac3 {
+                // ETSI TS 102 366 F.5: the actual service layout is in dec3.
+                audio: AudioSampleEntryHeader::new(2, sample_rate_hz),
+                dec3: cfg.encode_to_bytes()?,
+                btrt: None,
+                chnl: None,
+            },
+            NonZeroU32::new(sample_rate_hz).expect("checked E-AC-3 sample rate"),
             None,
         )),
         AudioConfig::G711(_) | AudioConfig::G722(_) => Err(Mp4AdapterError::UnsupportedCodec(

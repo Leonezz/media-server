@@ -1,4 +1,4 @@
-//! Pure deterministic Sans-I/O Media over QUIC client engine (`MoqClientEngine<T>`).
+//! Sans-I/O Media over QUIC client engine (`MoqClientEngine<T>`).
 //!
 //! Couples `moq_quinn_proto::Endpoint` + [`QuicMoqConnectionDriver`] + [`MoqIngestEngine`] +
 //! [`moq_adapter::egress::MoqEgressEngine`] + monomorphized [`WireTap`] without touching sockets, async runtimes, or wall clocks.
@@ -11,7 +11,7 @@ use std::{
     collections::VecDeque,
     net::SocketAddr,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use client_utils::{
@@ -24,7 +24,7 @@ use client_utils::{
 use media_core::MediaFrame;
 use moq_adapter::{
     errors::MoqAdapterError,
-    ingest::{MediaSelection, MoqIngestEngine},
+    ingest::{MediaSelection, MoqIngestEngine, MoqIngestObject},
 };
 use moq_formats::{
     errors::MoqFormatError,
@@ -58,6 +58,7 @@ use self::{catalog::CatalogSelection, egress::Publisher, fetch::Fetches};
 use crate::errors::{MoqClientError, MoqClientResult};
 pub use crate::errors::{ObjectFailure, PublishFailure};
 pub(crate) use egress::PublishDrain;
+pub use moq_adapter::egress::MoqStandardTrackKind;
 
 const MAX_PENDING_ACCEPT_EVENTS: usize = 1024;
 const MAX_PENDING_ACCEPT_BYTES: usize = 16 * 1024 * 1024;
@@ -71,6 +72,39 @@ pub enum MoqPublishMode {
     PublishTracks,
     /// Send `PUBLISH_NAMESPACE` for the stream namespace and serve server-initiated `SUBSCRIBE` / `FETCH` requests.
     PublishNamespace,
+}
+
+/// Last setup milestone observed before shutdown. None of these milestones
+/// implies delivery of an audio or video sample.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MoqSetupProgress {
+    /// Stop won the race with session construction.
+    #[default]
+    BeforeSession,
+    Connecting,
+    /// QUIC and ALPN succeeded. WebTransport may still be awaiting CONNECT.
+    QuicConnected,
+    /// Raw QUIC or WebTransport is ready for MOQT control messages.
+    TransportReady,
+    SetupComplete,
+    CatalogReceived,
+    /// The initial track selection has no outstanding SUBSCRIBE requests.
+    Subscribed,
+    PublishReady,
+    FetchReady,
+}
+
+/// First late subscription object in a session. Only the media class and
+/// numeric transport coordinates survive, never the peer's track name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MoqLateObject {
+    pub track: Option<MoqStandardTrackKind>,
+    pub alias: TrackAlias,
+    pub location: Location,
+    /// Datagrams have no subgroup.
+    pub subgroup: Option<SubgroupId>,
+    /// Group already committed by the same track's media adapter.
+    pub newer_group: GroupId,
 }
 
 /// Selection for a standalone FETCH. Only absolute positions travel on the wire.
@@ -101,7 +135,8 @@ pub enum MoqSessionMode {
     },
     Push {
         publish_mode: MoqPublishMode,
-        audio_over_datagram: bool,
+        /// Wall-clock anchor for this publication's MSF group reservation.
+        started_at: SystemTime,
     },
 }
 
@@ -295,6 +330,8 @@ pub struct MoqClientEngine<T: WireTap = NoopTap> {
     tap: T,
     tap_seq: TapSequencer,
     inspection_failures: FailureCount,
+    late_objects: u64,
+    first_late_object: Option<MoqLateObject>,
     quic_handshake_emitted: bool,
     setup_completed: bool,
     subscribe_setup_completed: bool,
@@ -321,6 +358,7 @@ impl<T: WireTap> MoqClientEngine<T> {
         if params.transport_path.contains(['?', '#']) {
             return Err(MoqClientError::InvalidUrl("invalid transport route"));
         }
+        let publisher = Publisher::new(&params.mode)?;
         let mut ep = Endpoint::new(Arc::new(EndpointConfig::default()), None, true);
         let (ch, conn) = ep
             .connect(
@@ -378,10 +416,12 @@ impl<T: WireTap> MoqClientEngine<T> {
             ingest,
             catalog,
             fetches,
-            publisher: Publisher::new(),
+            publisher,
             tap,
             tap_seq: TapSequencer::new(),
             inspection_failures: FailureCount::default(),
+            late_objects: 0,
+            first_late_object: None,
             quic_handshake_emitted: false,
             setup_completed: false,
             subscribe_setup_completed: false,
@@ -414,6 +454,35 @@ impl<T: WireTap> MoqClientEngine<T> {
         self.subscribe_setup_completed
     }
 
+    pub(crate) fn late_objects(&self) -> u64 {
+        self.late_objects
+    }
+
+    pub(crate) fn first_late_object(&self) -> Option<MoqLateObject> {
+        self.first_late_object
+    }
+
+    /// Read existing protocol state, independently of whether a wire tap is enabled.
+    pub(crate) fn setup_progress(&self) -> MoqSetupProgress {
+        if self.subscribe_setup_completed {
+            MoqSetupProgress::Subscribed
+        } else if self.publish_setup_completed {
+            MoqSetupProgress::PublishReady
+        } else if self.fetch_setup_completed {
+            MoqSetupProgress::FetchReady
+        } else if self.ingest.catalog().is_some() {
+            MoqSetupProgress::CatalogReceived
+        } else if self.setup_completed {
+            MoqSetupProgress::SetupComplete
+        } else if self.driver.moqt().is_some() {
+            MoqSetupProgress::TransportReady
+        } else if self.underlay_kind().is_some() {
+            MoqSetupProgress::QuicConnected
+        } else {
+            MoqSetupProgress::Connecting
+        }
+    }
+
     /// Each mode remains in setup until initial protocol admission completes.
     /// A terminal event already queued for the driver wins.
     pub(crate) fn pending_setup(&self) -> Option<&MoqSessionMode> {
@@ -423,6 +492,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             MoqSessionMode::PullFetch { .. } => self.fetch_setup_completed,
         };
         (!ready
+            && self.driver.close_deadline().is_none()
             && self.close_reason.is_none()
             && self.protocol_failure.is_none()
             && !self.publisher.has_failure())
@@ -487,7 +557,10 @@ impl<T: WireTap> MoqClientEngine<T> {
     }
 
     fn next_deadline(&self, transport: Option<Instant>) -> Option<Instant> {
-        if self.close_reason.is_some() || self.protocol_failure.is_some() {
+        if self.close_reason.is_some()
+            || self.protocol_failure.is_some()
+            || self.driver.close_deadline().is_some()
+        {
             return transport;
         }
         transport
@@ -551,7 +624,7 @@ impl<T: WireTap> MoqClientEngine<T> {
 
     /// Feed an inbound UDP datagram received on `local_addr` from `remote`.
     pub fn handle_datagram(&mut self, now: Instant, remote: SocketAddr, data: BytesMut) {
-        if !self.check_pull_deadlines(now) {
+        if self.driver.close_deadline().is_none() && !self.check_pull_deadlines(now) {
             return;
         }
         self.resp_buf.clear();
@@ -581,7 +654,7 @@ impl<T: WireTap> MoqClientEngine<T> {
 
     /// Advance QUIC and MOQT timers at `now`.
     pub fn handle_timeout(&mut self, now: Instant) {
-        if self.check_pull_deadlines(now) {
+        if self.driver.close_deadline().is_some() || self.check_pull_deadlines(now) {
             self.driver.handle_timeout(now);
         }
         self.drive(now);
@@ -593,7 +666,10 @@ impl<T: WireTap> MoqClientEngine<T> {
         now: Instant,
         buf: &mut Vec<u8>,
     ) -> Option<(SocketAddr, usize)> {
-        if !self.check_pull_deadlines(now) && self.close_reason.is_none() {
+        if self.driver.close_deadline().is_none()
+            && !self.check_pull_deadlines(now)
+            && self.close_reason.is_none()
+        {
             return None;
         }
         if let Some((dst, raw)) = self.ep_transmits.pop_front() {
@@ -621,6 +697,10 @@ impl<T: WireTap> MoqClientEngine<T> {
         std::mem::take(&mut self.pending_events)
     }
 
+    pub(crate) fn close_deadline(&self) -> Option<Instant> {
+        self.driver.close_deadline()
+    }
+
     /// Gracefully close the MOQT session and underlying QUIC connection.
     pub fn close(&mut self, now: Instant, reason: &str) {
         if self.close_reason.is_some() {
@@ -640,9 +720,11 @@ impl<T: WireTap> MoqClientEngine<T> {
 
     /// Advance all internal Sans-I/O state machines until quiescent and return the earliest timer deadline.
     pub fn drive(&mut self, now: Instant) -> Option<Instant> {
-        self.check_pull_deadlines(now);
-        // Expiry wins a tie with FETCH or Fill, even on a quiet publisher.
-        self.publisher.expire_media(now);
+        if self.driver.close_deadline().is_none() {
+            self.check_pull_deadlines(now);
+            // Expiry wins a tie with FETCH or Fill, even on a quiet publisher.
+            self.publisher.expire_media(now);
+        }
         let mut next_timeout;
         loop {
             let poll = self.driver.drive(now);
@@ -686,6 +768,14 @@ impl<T: WireTap> MoqClientEngine<T> {
                 }
             }
 
+            if self.driver.close_deadline().is_some() && poll.close_reason.is_none() {
+                // WT_SESSION_GONE can precede the actual reason on CONNECT.
+                if needs_redrive {
+                    continue;
+                }
+                break;
+            }
+
             if !poll.moqt_events.is_empty() {
                 needs_redrive = true;
                 self.process_moqt_events(now, poll.moqt_events);
@@ -724,12 +814,7 @@ impl<T: WireTap> MoqClientEngine<T> {
             if let Some(error) = poll.failure
                 && self.protocol_failure.is_none()
             {
-                match error {
-                    MoqProtoError::WrapDatagram(_) | MoqProtoError::SendDatagram(_) => {
-                        self.fail_publish(PublishFailure::Datagram(error.into()));
-                    }
-                    _ => self.fail_protocol_error(error),
-                }
+                self.fail_protocol_error(error);
             }
             // Drain already-received data first. A later snapshot in the same
             // batch, or the held live tail of a Fill, can close a catalog gap.
@@ -1306,8 +1391,8 @@ impl<T: WireTap> MoqClientEngine<T> {
         }
     }
 
-    /// Live, fill and standalone media share one decoder. Only an independent
-    /// historical read owns a batch and stops decoding at its first bad record.
+    /// Initial Fill joins the live decoder. Independently requested history
+    /// must not rewind its clock or invalidate the active video boundary.
     fn deliver_object(
         &mut self,
         now: Instant,
@@ -1341,12 +1426,37 @@ impl<T: WireTap> MoqClientEngine<T> {
         } else {
             ObjectFailure::Subscription
         };
+        let history = if !is_catalog && alias.is_none() && !standalone {
+            self.fetches.independent_decoder(request_id, &self.ingest)
+        } else {
+            None
+        };
+        let independent = history.is_some();
+        let decoder = history.unwrap_or(&mut self.ingest);
         let result = if is_catalog && subgroup != Some(SubgroupId(0)) {
             Err(MoqAdapterError::InvalidCatalogGroup(
                 "catalog requires subgroup zero",
             ))
+        } else if let Some(alias) = alias {
+            let Some((current_id, current_alias, order)) = self.catalog.active(track) else {
+                return;
+            };
+            if request_id != current_id || alias != current_alias {
+                return;
+            }
+            decoder.on_transport_object_at(
+                now,
+                track,
+                order,
+                MoqIngestObject {
+                    location,
+                    subgroup,
+                    properties,
+                    payload,
+                },
+            )
         } else {
-            self.ingest.on_media_object_at(
+            decoder.on_media_object_at(
                 now,
                 track,
                 location.group,
@@ -1355,7 +1465,29 @@ impl<T: WireTap> MoqClientEngine<T> {
                 payload,
             )
         };
-        yams_diagnostics::log_samples!(self.ingest.take_diagnostics());
+        yams_diagnostics::log_samples!(decoder.take_diagnostics());
+        if let (Some(alias), Err(MoqAdapterError::LateGroup { newer, .. })) = (alias, &result) {
+            self.late_objects = self.late_objects.saturating_add(1);
+            self.first_late_object.get_or_insert_with(|| MoqLateObject {
+                track: self.catalog.media_kind(track, alias),
+                alias,
+                location,
+                subgroup,
+                newer_group: GroupId(*newer),
+            });
+            self.pending_events
+                .push(MoqClientEngineEvent::ObjectRejected {
+                    error: Arc::new(ObjectFailure::LateGroup {
+                        alias,
+                        group: location.group,
+                        subgroup,
+                        object: location.object,
+                        newer: GroupId(*newer),
+                    }),
+                    needs_video_keyframe: false,
+                });
+            return;
+        }
         // A missing catalog prefix is recoverable. Both ordered subscription
         // and FETCH drivers treat an ObjectRejected catalog event as terminal.
         if !standalone && is_catalog && matches!(result, Err(MoqAdapterError::CatalogGap { .. })) {
@@ -1425,8 +1557,10 @@ impl<T: WireTap> MoqClientEngine<T> {
                     {
                         continue;
                     }
-                    self.catalog
-                        .observe_media(track, location.group, &item.frame);
+                    if !independent {
+                        self.catalog
+                            .observe_media(track, location.group, &item.frame);
+                    }
                     self.emit_pull_frame(now, item.frame, unit_id);
                 }
             }
@@ -1441,7 +1575,15 @@ impl<T: WireTap> MoqClientEngine<T> {
                             .get_or_insert("invalid MSF catalog object");
                         self.cancel_pull_requests();
                     }
-                    self.reject_object(error, track, location.group);
+                    if independent {
+                        self.pending_events
+                            .push(MoqClientEngineEvent::ObjectRejected {
+                                error: Arc::new(error),
+                                needs_video_keyframe: false,
+                            });
+                    } else {
+                        self.reject_object(error, track, location.group);
+                    }
                 }
             }
         }

@@ -10,7 +10,7 @@ use media_core::{
 use rtp_formats::{payload_types::RtpVideoCodec, rtcp::compound_packet::RtcpCompoundPacket};
 use sdp_formats::session::SDPMediaType;
 
-use super::{RtpIngestFrame, RtpIngestOutput, RtpIngestTrackEngine};
+use super::{RtpIngestOutput, RtpIngestTrackEngine};
 
 fn lane_of(track: &RtpIngestTrackEngine) -> Lane {
     if track.source_config.media_type == SDPMediaType::Audio {
@@ -52,7 +52,7 @@ impl<M> Default for RtpAvInterleave<M> {
     }
 }
 
-impl<M: Default> RtpAvInterleave<M> {
+impl<M> RtpAvInterleave<M> {
     /// Register only committed SETUPs, before accepting any media. Leave
     /// unpaired, ambiguous and non-VVC sessions on the direct delivery path.
     pub fn add_track(&mut self, track: &RtpIngestTrackEngine) {
@@ -88,59 +88,64 @@ impl<M: Default> RtpAvInterleave<M> {
         Some(track.on_rtcp_bye(now, compound).unwrap_or_default())
     }
 
-    /// Resolve provenance while the owning packet window is still live.
-    /// Report any out-of-line bytes retained by the resolved value.
-    pub fn push(
-        &mut self,
-        now: Instant,
-        track: &RtpIngestTrackEngine,
-        out: RtpIngestOutput,
-        mut resolve: impl FnMut(&RtpIngestFrame) -> (M, usize),
-        mut emit: impl FnMut(Instant, MediaFrame, M),
-    ) {
+    pub fn is_paired(&self) -> bool {
+        self.layout == Layout::Paired
+    }
+
+    /// Observe admission before clock synchronization can release either
+    /// track. A replacement may still be priming its decode-order window.
+    pub fn begin_batch(&mut self, track: &RtpIngestTrackEngine, out: &RtpIngestOutput) {
         let lane = lane_of(track);
         let activity = &mut self.activity[lane as usize];
-        if out.accepted_ssrc.is_some()
-            && matches!(*activity, Activity::Draining | Activity::Departed)
-        {
-            // A replacement's first RTP packet may only start priming.
-            // Resume waiting before the first decoded picture is available.
+        if out.accepted_ssrc().is_some() && *activity != Activity::Active {
             *activity = Activity::Active;
             self.queue.resume(lane);
         }
-        for item in out.frames {
-            let (source, heap) = resolve(&item);
-            self.offer(now, lane, item.frame, source, heap, &mut emit);
-        }
-        for ev in out.dtmf_events {
-            let frame = RtpIngestTrackEngine::dtmf_event_to_frame(ev.event, ev.timestamp_nano);
-            self.offer(now, lane, frame, M::default(), 0, &mut emit);
-        }
+    }
+
+    /// Only after the last watchdog batch may the peer stop waiting for
+    /// this lane. An audio gap retains the original deadline across BYE.
+    pub fn end_batch(
+        &mut self,
+        track: &RtpIngestTrackEngine,
+        more: bool,
+        mut emit: impl FnMut(Instant, MediaFrame, M),
+    ) {
+        let lane = lane_of(track);
         if self.activity[lane as usize] == Activity::Draining
-            && !out.more
+            && !more
             && track.poll_timeout().is_none()
         {
-            // An audio packet may still be waiting behind an RTP gap. The
-            // watchdog owns that original deadline even after a BYE.
             self.activity[lane as usize] = Activity::Departed;
             self.queue.pause(lane, &mut emit);
         }
     }
 
-    fn offer(
+    /// Compare translated DTS values. An RTCP alignment decision can release
+    /// both lanes in one operation, independently of the last ingress track.
+    pub fn push(
         &mut self,
         now: Instant,
-        lane: Lane,
         frame: MediaFrame,
         source: M,
         heap: usize,
-        emit: &mut impl FnMut(Instant, MediaFrame, M),
+        mut emit: impl FnMut(Instant, MediaFrame, M),
     ) {
-        if self.layout != Layout::Paired {
+        if !self.is_paired() {
             return emit(now, frame, source);
         }
-        if let Some(blocked) = self.queue.offer(now, lane, frame, source, heap, emit) {
-            blocked.pause_peer(emit);
+        let lane = if frame.is_video() {
+            Lane::Video
+        } else {
+            Lane::Audio
+        };
+        if let Some(blocked) = self.queue.offer(now, lane, frame, source, heap, &mut emit) {
+            blocked.pause_peer(&mut emit);
+        }
+        // RTCP startup may have held a source's final samples past BYE.
+        // Their release must not resume the departed lane.
+        if self.activity[lane as usize] == Activity::Departed {
+            self.queue.pause(lane, &mut emit);
         }
     }
 

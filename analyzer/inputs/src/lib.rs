@@ -36,7 +36,11 @@ pub mod model;
 #[path = "lineage.rs"]
 mod resolve;
 pub use index::analyzers;
-pub use index::references::DecoderParameters;
+pub use index::parameters::{ParameterChange, ParameterOutcome, ParameterPhase};
+pub use index::references::{
+    DecoderParameters, ParameterActivation, ParameterCoverage, ParameterDeclaration, ParameterKind,
+    RtpParameterRecord, RtpParameterSource, RtpRecordKind,
+};
 pub use index::video::{record_actions_compatible, record_preview_compatible};
 pub use ingest::ivf::IvfSession;
 pub use ingest::matroska::{MatroskaSample, MatroskaSession};
@@ -129,7 +133,7 @@ mod tests {
                     b"GET /?token=secret HTTP/1.1\r\n\r\n",
                 ),
                 data_range: 0..0,
-                media: None,
+                media: Vec::new(),
             }),
         };
         let serialized = serde_json::to_value(&event).unwrap();
@@ -154,10 +158,10 @@ mod tests {
             kind: HttpPartKind::Chunk.wire(),
             chunk_number: Some(1),
             bytes: wire.into(),
-            media: Some(WireMediaMapping {
+            media: vec![WireMediaMapping {
                 wire_start: data_range.end - media_range.len(),
                 source: media_range,
-            }),
+            }],
             data_range,
         };
         draft.transport.push(TransportEvent {
@@ -210,10 +214,10 @@ mod tests {
         let old = append(first.clone());
         let new = append(second);
         assert_eq!(new.append_base_revision(), Some(old.revision));
-        assert_eq!(old.transport_packet_range(id), 0..1);
-        assert_eq!(new.transport_packet_range(id), 0..2);
+        assert!(old.transport_packet_ranges(id).eq(std::iter::once(0..1)));
+        assert!(new.transport_packet_ranges(id).eq(std::iter::once(0..2)));
         assert_eq!(new.transport_packets(id).count(), 2);
-        assert_eq!(new.transport_packet_range(TransportId(1)), 0..0);
+        assert_eq!(new.transport_packet_ranges(TransportId(1)).next(), None);
         assert_eq!(
             new.anchor_at_offset(first.start),
             Some(EntityAnchor::Packet(PacketId(0)))
@@ -308,8 +312,9 @@ mod tests {
         assert_eq!(view.tree.preorder_ids(), order);
         assert_eq!(
             new.with_origin(SessionOrigin::Recording)
-                .transport_packet_range(id),
-            0..0
+                .transport_packet_ranges(id)
+                .next(),
+            None
         );
     }
 

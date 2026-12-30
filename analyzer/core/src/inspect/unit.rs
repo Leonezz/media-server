@@ -61,17 +61,23 @@ impl InspectView {
         } = &self.backing
         {
             let frame = session.frame(self.source_frame?)?;
-            if local != (0..bytes.len())
-                || source_ranges.is_empty()
-                || source_ranges.as_slice() != session.sample_ranges(frame)
-            {
+            if local != (0..bytes.len()) || source_ranges.is_empty() || self.raw_bytes != *bytes {
                 return None;
             }
-            let unit = frame.sub_units.iter().copied().find(|&id| {
-                session
-                    .sub_unit(id)
-                    .is_some_and(|u| u.kind == kind && u.byte_range == frame.payload_range)
-            })?;
+            // A projected NAL may own only part of the sample. The enclosing
+            // physical span includes headers and can never identify it alone.
+            let mut owners = frame.sub_units.iter().copied().filter(|&id| {
+                session.sub_unit(id).is_some_and(|u| {
+                    u.frame_id == frame.id
+                        && u.kind == kind
+                        && source_ranges.as_slice() == session.unit_ranges(u)
+                        && session.unit_byte_len(u) == Some(bytes.len())
+                })
+            });
+            let unit = owners.next()?;
+            if owners.next().is_some() {
+                return None;
+            }
             return Some(UnitRegion {
                 unit,
                 branch,
@@ -84,8 +90,7 @@ impl InspectView {
             }
             ByteBacking::Transport { transport_id, .. } => {
                 let wire = session.transport_event(*transport_id)?.wire.as_ref()?;
-                wire.media_offset(local.end - 1)?;
-                wire.media_offset(local.start)?
+                wire.media_slice(local.clone())?.start
             }
             _ => return None,
         };
@@ -93,14 +98,16 @@ impl InspectView {
         let owner = |id| {
             session.frame(id)?.sub_units.iter().find_map(|&id| {
                 let unit = session.sub_unit(id)?;
-                (unit.kind == kind && unit.byte_range == range).then_some(id)
+                // A contiguous view must own the entire coded unit. The
+                // envelope of disjoint fragments also includes packet bytes.
+                (unit.kind == kind
+                    && unit.byte_range == range
+                    && session.unit_ranges(unit) == std::slice::from_ref(&range))
+                .then_some(id)
             })
         };
         let unit = self
-            .tree
-            .ancestors_and_self(root.id)
-            .into_iter()
-            .find_map(|id| self.sample_at(id))
+            .enclosing_sample(root.id)
             .or(self.source_frame)
             .and_then(owner)
             .or_else(|| {
@@ -173,11 +180,10 @@ impl InspectView {
             {
                 bytes.len()
             }
-            (_, ByteBacking::StreamSlice { layer_range, .. })
-                if unit.byte_range == *layer_range =>
-            {
-                layer_range.len()
-            }
+            (
+                ByteBacking::StreamSlice { .. } | ByteBacking::Transport { .. },
+                ByteBacking::StreamSlice { layer_range, .. },
+            ) if unit.byte_range == *layer_range => layer_range.len(),
             _ => return Err(ExpansionError::NoMatch),
         };
         let start = region.start as usize;

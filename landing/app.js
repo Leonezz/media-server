@@ -153,19 +153,13 @@ function updateRoute() {
   const { ingest, egress, video, replay } = selection;
   const source = ingest.dataset.target;
   const sink = egress.dataset.target;
-  const whip = source === 'webrtc';
-  // WHIP negotiates Opus. WHEP can still play video when an upstream AAC track is skipped.
   const [aac, opus] = controls.audio;
-  if (whip && selection.audio !== opus) choose('audio', opus);
-  aac.disabled = whip;
-  aac.title = whip ? (en ? 'WHIP uses Opus audio' : 'WHIP 音频仅支持 Opus') : '';
-  const videoOnly = sink === 'webrtc' && selection.audio === aac;
+  const negotiateAac = selection.audio === aac && (source === 'webrtc' || sink === 'webrtc');
   const enhanced = video !== controls.video[0] || selection.audio === opus;
-  const tracks = video.textContent + ' + ' + selection.audio.textContent;
+  const tracks = video.textContent + ' + ' + (negotiateAac ? 'AAC-LC' : selection.audio.textContent);
   const input = source === 'rtmp' && enhanced ? 'Enhanced RTMP' : ingest.textContent;
   const output = sink === 'rtmp' && enhanced ? 'Enhanced RTMP' : egress.textContent;
-  const aacNote = en ? 'WHEP skips AAC' : 'WHEP 跳过 AAC 音轨';
-  const opusNote = en ? 'WHIP uses Opus' : 'WHIP 仅支持 Opus 音频';
+  const aacNote = en ? 'matching SDP required' : '需双方协商';
   const formats = { fmp4: 'fMP4', hls: 'CMAF · HLS', dash: 'CMAF · DASH', rtmp: enhanced ? 'Enhanced FLV' : 'FLV', rtsp: 'RTP', webrtc: 'WHEP', moq: 'LOC', 'http-flv': 'Enhanced FLV' };
 
   document.querySelectorAll('.in-protocol').forEach(node => { node.textContent = ingest.textContent; });
@@ -173,15 +167,13 @@ function updateRoute() {
   document.querySelector('#out-protocol').textContent = egress.textContent;
   document.querySelector('#publish-link').setAttribute('href', '#' + source);
   document.querySelector('#trace-link').setAttribute('href', '#' + sink);
-  document.querySelector('#ingest-info').textContent = tracks + '  ·  ' + (whip ? opusNote : input);
-  document.querySelector('#egress-info').textContent = videoOnly
-    ? video.textContent + '  ·  ' + aacNote : tracks + '  ·  ' + formats[sink];
+  document.querySelector('#ingest-info').textContent = tracks + '  ·  ' + (negotiateAac && source === 'webrtc' ? aacNote : input);
+  document.querySelector('#egress-info').textContent = tracks + '  ·  ' + (negotiateAac && sink === 'webrtc' ? aacNote : formats[sink]);
   document.querySelector('#gop-count').textContent = replay === controls.replay[0] ? '1' : '0';
   document.querySelector('#replay-mode').textContent = replay === controls.replay[0] ? 'CONFIG + GOP + LIVE' : 'CONFIG + LIVE';
   const caption = document.querySelector('.signal-caption');
-  caption.textContent = videoOnly
-    ? input + ' → ' + video.textContent + ' → WebRTC · ' + (en ? 'video only' : '仅视频')
-    : input + ' → ' + tracks + ' → ' + output;
+  caption.textContent = input + ' → ' + tracks + ' → ' + output;
+  if (negotiateAac) caption.textContent += en ? ' · Use Opus in browsers' : ' · 浏览器建议用 Opus';
   wiring.select(ingest, egress);
   previousProgress = -1;
   requestRender();

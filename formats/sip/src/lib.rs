@@ -87,6 +87,104 @@ mod tests {
     }
 
     #[test]
+    fn sip_ipv6_hostport_and_sent_by_preserve_ports_and_source_spans() {
+        for (authority, host, port) in [
+            ("[2001:db8::10:5070]", "2001:db8::10:5070", None),
+            ("[2001:db8::10]:5070", "2001:db8::10", Some(5070)),
+            ("[::ffff:127.0.0.1]:5060", "::ffff:127.0.0.1", Some(5060)),
+            ("127.0.0.1:5070", "127.0.0.1", Some(5070)),
+            ("example.org", "example.org", None),
+        ] {
+            let raw = format!("sip:{authority}");
+            let uri = SipUri::parse(&raw).unwrap();
+            assert_eq!(uri.host, host);
+            assert_eq!(uri.port, port);
+            assert_eq!(uri.try_to_wire_string().unwrap(), raw);
+            assert_eq!(uri.redacted_string(), raw);
+            let via = SipVia::parse(&format!("SIP/2.0/UDP {authority}")).unwrap();
+            assert_eq!(via.host, host);
+            assert_eq!(via.port, port);
+        }
+        let raw = "SIP/2.0/UDP [2001:db8::1] : 5070;received=2001:db8::2";
+        let report = SipVia::inspect_text(raw);
+        let via = report.parsed.unwrap();
+        assert_eq!(via, SipVia::parse(raw).unwrap());
+        assert_eq!(via.host, "2001:db8::1");
+        assert_eq!(via.port, Some(5070));
+        assert_eq!(via.received.as_deref(), Some("2001:db8::2"));
+        for (path, token) in [("host", "2001:db8::1"), ("port", "5070")] {
+            let node = report.tree.find_by_path(path).unwrap();
+            assert_eq!(
+                &raw[node.span.start.byte as usize..node.span.end.byte as usize],
+                token
+            );
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                wire_codec::BitHit::Node(node.id)
+            );
+        }
+        assert!(SipUri::parse("sip:[::1] : 5070").is_err());
+        for invalid in [
+            "::1",
+            "2001:db8::1:5070",
+            "[::1",
+            "[::1]x",
+            "[127.0.0.1]",
+            "[::1]:",
+        ] {
+            assert!(SipUri::parse(&format!("sip:{invalid}")).is_err());
+            assert!(SipVia::parse(&format!("SIP/2.0/TCP {invalid}")).is_err());
+        }
+    }
+
+    #[test]
+    fn gb28181_sdp_uses_matching_unbracketed_origin_and_connection_addresses() {
+        for (family, address) in [("IP4", "127.0.0.1"), ("IP6", "::1")] {
+            let sdp = Gb28181Sdp::new_live(
+                "34020000002000000001",
+                address.parse().unwrap(),
+                30_000,
+                GbMediaTransport::Udp,
+                "0100000001",
+                false,
+            );
+            let text = sdp.try_to_wire_string().unwrap();
+            assert!(text.contains(&format!("o={} 0 0 IN {family} {address}\r\n", sdp.owner_id)));
+            assert!(text.contains(&format!("c=IN {family} {address}\r\n")));
+            let report = Gb28181Sdp::inspect_text(&text);
+            assert_eq!(report.parsed.unwrap(), sdp);
+            assert_eq!(Gb28181Sdp::parse(&text).unwrap(), sdp);
+            let node = report.tree.find_by_path("line[3].connection_ip").unwrap();
+            assert_eq!(
+                &text[node.span.start.byte as usize..node.span.end.byte as usize],
+                address
+            );
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                wire_codec::BitHit::Node(node.id)
+            );
+        }
+        for invalid in [
+            "IP4 ::1",
+            "IP6 127.0.0.1",
+            "IP6 [::1]",
+            "IP6 2001:",
+            "IP6 ::1 extra",
+        ] {
+            let text = format!("c=IN {invalid}\r\n");
+            let report = Gb28181Sdp::inspect_text(&text);
+            for parsed in [report.parsed, Gb28181Sdp::parse(&text)] {
+                assert!(matches!(
+                    parsed,
+                    Err(SipFormatError::InvalidSdpField { field: "c" })
+                ));
+            }
+            let node = report.tree.find_by_path("line[0].connection_ip").unwrap();
+            assert_eq!(node.status, wire_codec::NodeStatus::Invalid);
+        }
+    }
+
+    #[test]
     fn tcp_framing_handles_split_and_oversized_content_length() {
         let msg = SipMessage::response(200, "OK")
             .with_header("Call-ID", "c1")
@@ -272,7 +370,7 @@ mod tests {
 
         let sdp = Gb28181Sdp::new_live(
             "34020000002000000001",
-            "127.0.0.1",
+            "127.0.0.1".parse().unwrap(),
             30_000,
             GbMediaTransport::TcpPassive,
             "0100000001",
@@ -442,7 +540,7 @@ mod tests {
         assert!(SipUri::parse("sip:user\r\n@127.0.0.1:5060").is_err());
         let mut sdp = Gb28181Sdp::new_live(
             "34020000002000000001",
-            "127.0.0.1",
+            "127.0.0.1".parse().unwrap(),
             30_000,
             GbMediaTransport::Udp,
             "0100000001",

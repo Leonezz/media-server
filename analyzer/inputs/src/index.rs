@@ -6,7 +6,7 @@ pub(crate) mod video;
 use crate::{
     AnalysisSession, ClockDomain, FrameId, FrameKind, FrameTime, InputFormat, Navigation,
     RecordPolicy,
-    ingest::{ContainerConfigs, IngestDraft},
+    ingest::{ContainerConfigs, IngestDraft, LocalDelivery},
     presentation::AuxiliaryPlane,
 };
 use imbl::HashMap;
@@ -51,6 +51,22 @@ impl SessionIndex {
                 ..Default::default()
             });
         index.format = format;
+        draft
+            .container_configs
+            .mp4
+            .parameters
+            .committed
+            .bind(&mut index.analyzers);
+        draft
+            .container_configs
+            .mpegts
+            .parameters
+            .committed
+            .bind(&mut index.analyzers);
+        draft
+            .container_configs
+            .rtp_parameters
+            .bind(&mut index.analyzers);
         index.navigation = Navigation::link(
             has_packet_arrivals,
             draft,
@@ -59,6 +75,7 @@ impl SessionIndex {
             |presentation, frame| {
                 let metadata = draft.container_configs.metadata(frame.id);
                 let excluded = matches!(metadata.output, crate::ingest::RecordOutput::ExcludeClock);
+                let untimed = matches!(metadata.output, crate::ingest::RecordOutput::Untimed);
                 let boundary = format.profile.boundary;
                 let sample = metadata.sample
                     || frame.kind == FrameKind::Audio
@@ -106,7 +123,7 @@ impl SessionIndex {
                 }
                 configs.video_assembly.project(record, presentation)?;
                 let time = draft.frame_times.get(&frame.id);
-                if matches!(metadata.output, crate::ingest::RecordOutput::Suppress) {
+                if untimed || matches!(metadata.output, crate::ingest::RecordOutput::Suppress) {
                     presentation.suppress_output(frame.id);
                 }
                 let dts_us = metadata.decode_us.unwrap_or_else(|| {
@@ -119,9 +136,9 @@ impl SessionIndex {
                 });
                 Ok(RecordPolicy {
                     recovered_key,
-                    decode_us: format.has_dts().then_some(dts_us),
+                    decode_us: (format.has_dts() && !untimed).then_some(dts_us),
                     clock_period: record.epoch,
-                    presentation: !excluded && format.has_pts(time),
+                    presentation: !excluded && !untimed && format.has_pts(time),
                     configuration,
                     fragmented: fragmented(format, frame),
                 })
@@ -256,11 +273,7 @@ impl crate::SessionQueries for SessionIndex {
             .mpegps
             .get(&unit.frame_id)
             .and_then(|record| record.unit(unit.id))
-            .or_else(|| {
-                self.container_configs
-                    .mpegts
-                    .vvc_unit(unit.frame_id, unit.id)
-            })
+            .or_else(|| self.container_configs.mpegts.unit(unit.frame_id, unit.id))
             .map(|spec| spec.ranges.as_slice())
     }
     fn fragmented(&self, frame: &crate::MediaFrame) -> bool {
@@ -277,7 +290,32 @@ impl crate::SessionQueries for SessionIndex {
         )
     }
     fn related_packet(&self, record: crate::TransportId) -> Option<crate::PacketId> {
-        self.container_configs.loc_packets.get(&record).copied()
+        self.container_configs
+            .loc_packets
+            .get(&record)
+            .copied()
+            .or_else(|| self.rtp_evidence(record)?.packet_id)
+    }
+    fn rtp_evidence(&self, record: crate::TransportId) -> Option<&crate::RtpEvidence> {
+        self.container_configs.rtp_evidence.get(&record)
+    }
+    fn delivery_evidence(&self, event: crate::TransportId) -> Option<&crate::DeliveryEvidence> {
+        match self.container_configs.local_delivery.get(&event)? {
+            LocalDelivery::Sink(receipt) => Some(receipt),
+            LocalDelivery::Queue(_) => None,
+        }
+    }
+    fn live_queue_decision(&self, event: crate::TransportId) -> Option<&crate::LiveQueueDecision> {
+        match self.container_configs.local_delivery.get(&event)? {
+            LocalDelivery::Queue(decision) => Some(decision),
+            LocalDelivery::Sink(_) => None,
+        }
+    }
+    fn live_queue_events(&self, frame_seq: u64) -> Option<&crate::SnapshotVec<crate::TransportId>> {
+        self.container_configs.live_queue_events.get(&frame_seq)
+    }
+    fn delivery_events(&self, record: FrameId) -> Option<&crate::SnapshotVec<crate::TransportId>> {
+        self.container_configs.delivery_events.get(&record)
     }
     fn backlink_width(&self) -> Option<usize> {
         (self.format == crate::formats::FLV).then_some(flv_formats::file::PreviousTagSize::LEN)
@@ -325,6 +363,12 @@ impl crate::ContainerProjection for SessionIndex {
     }
     fn initialization(&self, id: FrameId) -> Option<crate::PacketId> {
         Some(self.container_configs.mp4.frames.get(&id)?.init)
+    }
+    fn configuration_base(
+        &self,
+        configuration: &crate::presentation::Configuration,
+    ) -> Option<std::ops::Range<usize>> {
+        self.container_configs.mp4.configuration_base(configuration)
     }
     fn audible_samples(&self, id: FrameId, output_rate: u32) -> Option<std::ops::Range<usize>> {
         if let Some(span) = self.container_configs.ogg.audible.get(&id) {

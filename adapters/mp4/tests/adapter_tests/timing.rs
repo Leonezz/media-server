@@ -1083,14 +1083,42 @@ fn negative_cts_reserves_decode_lead_with_and_without_untrimmed_audio() {
     for audio in [false, true] {
         let mut wire = Vec::new();
         let mut mux = Fmp4Muxer::new(&mut wire, Default::default());
-        mux.write_frame(&inputs[0]).unwrap();
-        if audio {
-            mux.write_frame(&inputs[1]).unwrap();
-            mux.write_frame(&inputs[3]).unwrap();
+        let mut cmaf = CmafSegmenter::new(CmafSegmenterConfig {
+            expect_audio: audio,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut events = Vec::new();
+        for i in [0, 1, 3, 2, 5] {
+            if !audio && inputs[i].is_audio() {
+                continue;
+            }
+            mux.write_frame(&inputs[i]).unwrap();
+            events.extend(cmaf.push_frame(&inputs[i]).unwrap());
         }
-        mux.write_frame(&inputs[2]).unwrap();
-        mux.write_frame(&inputs[5]).unwrap();
         mux.finish().unwrap();
+        events.extend(cmaf.finish().unwrap());
+        let [
+            CmafEvent::Init(_),
+            CmafEvent::Part(part),
+            CmafEvent::Segment(seg),
+        ] = events.as_slice()
+        else {
+            panic!("expected one completed CMAF segment");
+        };
+        assert_eq!(part.tracks, seg.parts[0].tracks);
+        let video = part.tracks.video.unwrap();
+        // The second picture presents first. Its negative CTS places it at
+        // zero while the first picture sets the end at 100 ms + one frame.
+        assert_eq!(
+            (video.timescale, video.start, video.end),
+            (90_000, 0, 12_000)
+        );
+        // The audio tfdt is zero, but the movie edit delays the Opus packet.
+        assert_eq!(
+            part.tracks.audio.map(|s| (s.timescale, s.start, s.end)),
+            audio.then_some((48_000, 1_600, 2_560))
+        );
         let boxes = extract_top_level_boxes(&wire);
         let moof = MovieFragmentBox::decode_exact(boxes[2].1.clone()).unwrap();
         assert_eq!(

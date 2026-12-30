@@ -2,6 +2,8 @@ pub mod engine;
 pub mod errors;
 mod framed_audio;
 pub mod mp2t;
+#[cfg(feature = "opus-red")]
+pub mod opus_red;
 pub mod sdp;
 
 pub use engine::{RtpEgressTrackEngine, RtpIngestOutput, RtpIngestTrackEngine};
@@ -371,12 +373,12 @@ fn frame_from_rtp(
         },
         RtpBufferItem::Video(video) => match video {
             RtpBufferVideoItem::H264(h264) => {
-                let is_idr = h264.is_idr;
+                let is_keyframe = h264.is_random_access();
                 let nal_units = h264.nal_units;
                 MediaFrame::Video {
                     frame_info: VideoFrameInfo::new(
                         VideoCodecCommon::AVC,
-                        if is_idr {
+                        if is_keyframe {
                             FrameType::KeyFrame
                         } else {
                             FrameType::CodedFrames

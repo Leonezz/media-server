@@ -174,7 +174,7 @@ fn rejected_sps(bytes: Bytes, field: &str, status: NodeStatus) {
 #[test]
 fn vui_applies_h274_chroma_constraints_to_the_h273_matrix_assignments() {
     use crate::VvcChromaFormat;
-    use wire_codec::{cicp::CicpMatrixCoefficients as Matrix, decode_rbsp, inspect_rbsp};
+    use wire_codec::{cicp::CicpMatrixCoefficientsV4 as Matrix, decode_rbsp, inspect_rbsp};
 
     // Progressive, no aspect/overscan, BT.2020, PQ. The eight-bit matrix
     // starts at bit 23. Range and chroma location flags are both zero.
@@ -199,6 +199,15 @@ fn vui_applies_h274_chroma_constraints_to_the_h273_matrix_assignments() {
         assert_eq!(node.span.start, BitPos::new(2, 7));
         assert_eq!(node.span.end, BitPos::new(3, 7));
         assert_eq!(node.value, SyntaxValue::UInt(u64::from(matrix.as_u8())));
+        assert_eq!(
+            node.value_info().unwrap().status,
+            wire_codec::ValueStatus::Assigned
+        );
+        assert!(
+            node.semantics()
+                .refs()
+                .any(|r| r.spec == &media_standards::H273_V4)
+        );
         assert_eq!(
             report.tree.node_at_bit(node.span.start),
             BitHit::Node(node.id)

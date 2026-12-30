@@ -7,6 +7,43 @@ mod tests {
     };
 
     #[test]
+    fn checked_numbers_keep_unknown_status_and_distinguish_invalid_integers() {
+        use wire_codec::{NodeStatus, SyntaxValue, TextInspect};
+        for (token, value) in [
+            ("777", SyntaxValue::UInt(777)),
+            ("77", SyntaxValue::Text("77".into())),
+            ("65536", SyntaxValue::Text("65536".into())),
+            ("4x", SyntaxValue::Text("4x".into())),
+        ] {
+            let input = format!("RTSP/1.0 {token} PRIVATE\r\n\r\n");
+            let report = RtspResponse::inspect_text(&input);
+            let error = RtspResponse::parse(&input).unwrap_err();
+            assert_eq!(
+                RtspResponse::parse_text(&input).unwrap_err().to_string(),
+                error.to_string()
+            );
+            assert_eq!(report.parsed.unwrap_err().to_string(), error.to_string());
+            let node = report.tree.find_by_path("status_line.status").unwrap();
+            assert_eq!(&input[node.span.byte_range()], token);
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(node.value, value);
+            assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+            assert!(!format!("{:?}", report.tree.diagnostics).contains("PRIVATE"));
+        }
+        for token in ["200", "0200", "+200"] {
+            let input = format!("RTSP/1.0 {token} OK\r\n\r\n");
+            assert_eq!(
+                RtspResponse::parse(&input).unwrap().status(),
+                RtspStatus::OK
+            );
+            assert_eq!(
+                RtspResponse::inspect_text(&input).parsed.unwrap().status(),
+                RtspStatus::OK
+            );
+        }
+    }
+
+    #[test]
     fn session_and_sdp_are_wire_data_only() {
         let builder = RtspResponse::builder(RtspStatus::OK)
             .header(RtspHeader::Session, "PRIVATE_TOKEN;timeout=60")

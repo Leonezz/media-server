@@ -245,6 +245,18 @@ fn test_negotiate_whip_and_whep_answer_bundle_and_tcp_candidates() {
     assert!(full_ans.answer_sdp.contains("a=msid:yams-srvUfrag audio-1"));
     let full_v = full_ans.video.as_ref().unwrap();
     let full_rtx = full_v.rtx.unwrap();
+    assert_ne!(full_ans.local_cname, "yams-srvUfrag");
+    for ssrc in [
+        full_v.ssrc,
+        full_rtx.ssrc,
+        full_ans.audio.as_ref().unwrap().ssrc,
+    ] {
+        assert!(
+            full_ans
+                .answer_sdp
+                .contains(&format!("a=ssrc:{ssrc} cname:{}\r\n", full_ans.local_cname))
+        );
+    }
     assert!(full_ans.answer_sdp.contains(&format!(
         "a=ssrc-group:FID {} {}",
         full_v.ssrc, full_rtx.ssrc
@@ -547,6 +559,81 @@ a=simulcast:send h;m;~l\r\n";
     let video = fallback.video.unwrap();
     assert_eq!(video.simulcast_layers.len(), MAX_SIMULCAST_LAYERS);
     assert!(video.rids.is_empty());
+}
+
+#[test]
+fn whip_single_rid_needs_one_declared_sender_and_a_compatible_stream_id_extension() {
+    use webrtc_formats::sdp_extension::rfc8285::EXTMAP_URI_RTP_STREAM_ID;
+
+    for (ext, declarations, accepted) in [
+        ("4", "a=rid:f send\r\n", true),
+        ("4/sendonly", "a=rid:f send\r\n", true),
+        ("4/sendrecv", "a=rid:f send\r\n", true),
+        ("", "a=rid:f send\r\n", false),
+        ("4/recvonly", "a=rid:f send\r\n", false),
+        ("4/inactive", "a=rid:f send\r\n", false),
+        ("4", "a=rid:f recv\r\n", false),
+        ("4", "a=rid:f send\r\na=rid:h send\r\n", false),
+        ("4", "a=rid:f send\r\na=rid:f send\r\n", false),
+        ("4", "a=rid:f send pt=97\r\n", false),
+        ("4", "a=rid:f send\r\na=simulcast:send h\r\n", false),
+        (
+            "4",
+            "a=rid:f send\r\na=ssrc-group:SIM 111111 222222\r\n",
+            false,
+        ),
+    ] {
+        let extmap = if ext.is_empty() {
+            String::new()
+        } else {
+            format!("a=extmap:{ext} {EXTMAP_URI_RTP_STREAM_ID}\r\n")
+        };
+        let offer =
+            SAMPLE_OFFER.replace("a=mid:0\r\n", &format!("a=mid:0\r\n{extmap}{declarations}"));
+        let peer = negotiate_sdp(NegotiateParams {
+            role: SessionRole::WhipPublish,
+            offer_sdp: &offer,
+            local_ufrag: "srvU",
+            local_pwd: "srvPassword1234567890123",
+            cert_fingerprint: "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00",
+            candidate_ips: &[],
+            udp_port: 8000,
+            tcp_port: None,
+            ice_mode: IceMode::Lite,
+            has_video: true,
+            has_audio: true,
+            whep_msid: WhepMsidConfig::default(),
+        }).unwrap();
+        let video = peer.video.unwrap();
+        assert!(video.simulcast.is_none());
+        assert_eq!(
+            video.simulcast_layers.len(),
+            if declarations.contains("ssrc-group:SIM") {
+                2
+            } else {
+                0
+            }
+        );
+        assert_eq!(
+            video.rids.len(),
+            usize::from(accepted),
+            "{ext} {declarations}"
+        );
+        assert_eq!(
+            peer.answer_sdp.matches("a=rid:").count(),
+            usize::from(accepted)
+        );
+        if accepted {
+            assert_eq!(video.rids[0].id, "f");
+            assert_eq!(peer.extmap.rtp_stream_id, Some(4));
+            assert!(peer.answer_sdp.contains("a=rid:f recv\r\n"));
+            assert!(
+                peer.answer_sdp
+                    .contains(&format!("a=extmap:4 {EXTMAP_URI_RTP_STREAM_ID}\r\n"))
+            );
+        }
+        assert!(!peer.answer_sdp.contains("a=simulcast:"));
+    }
 }
 
 #[test]
@@ -945,6 +1032,159 @@ fn test_client_whip_simulcast_and_whep_offer_answer_roundtrip_with_server() {
     assert_eq!(srv_offer_sess.dtls_setup, SetupRole::Passive);
 }
 
+#[test]
+fn aac_hbr_requires_an_exact_dynamic_profile_and_does_not_shadow_video_rtx() {
+    use codec_common::audio::AudioCodecCommon;
+    let fp = "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00";
+    let aac = AacHbrParameters::from_asc(&[0x11, 0x90]).unwrap();
+    let answer = |offer_sdp: &str, role: SessionRole| {
+        negotiate_sdp(NegotiateParams {
+            role,
+            offer_sdp,
+            local_ufrag: "srvU",
+            local_pwd: "srvPassword12345678901234",
+            cert_fingerprint: fp,
+            candidate_ips: &[],
+            udp_port: 8000,
+            tcp_port: None,
+            ice_mode: IceMode::Lite,
+            has_video: true,
+            has_audio: true,
+            whep_msid: WhepMsidConfig {
+                preferred_audio_codec: Some(AudioCodecCommon::AAC),
+                aac: Some(Box::new(aac.clone())),
+                ..Default::default()
+            },
+        })
+    };
+    let mut whip = build_whip_client_offer_with_extensions(
+        WhipClientOfferParams {
+            local_ufrag: "pubU",
+            local_pwd: "pubPassword12345678901234",
+            cert_fingerprint: fp,
+            local_candidates: &[],
+            stream_id: "camera",
+            video_codec: Some(RtpVideoCodec::H264),
+            video_fmtp: None,
+            enable_video_rtx: true,
+            simulcast_layers: &[],
+            audio_codec: Some(RtpAudioCodec::Mpeg4Generic),
+            enable_trickle: false,
+        },
+        OfferExtensions {
+            aac: Some(&aac),
+            audio_red: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(whip.local_sdp.contains("a=rtpmap:97 rtx/90000"));
+    assert!(
+        whip.local_sdp
+            .contains("a=rtpmap:110 mpeg4-generic/48000/2")
+    );
+    assert!(
+        whip.local_sdp
+            .contains("streamType=5;profile-level-id=41;config=1190;mode=AAC-hbr")
+    );
+    assert!(whip.audio_fec.is_none());
+    assert!(
+        whip.local_sdp
+            .contains("a=rtpmap:125 telephone-event/48000")
+    );
+    let good = answer(&whip.local_sdp, SessionRole::WhipPublish).unwrap();
+    for (before, after) in [
+        ("config=1190", "config=1210"),
+        ("mpeg4-generic/48000/2", "mpeg4-generic/48000/1"),
+        ("mpeg4-generic/48000/2", "mpeg4-generic/44100/2"),
+        ("mode=AAC-hbr", "mode=AAC-lbr"),
+        ("sizeLength=13", "sizeLength=12"),
+        ("indexDeltaLength=3", "indexDeltaLength=0"),
+        ("config=1190", "config=1190;constantDuration=960"),
+    ] {
+        let bad = whip.local_sdp.replace(before, after);
+        assert!(answer(&bad, SessionRole::WhipPublish).is_err(), "{before}");
+    }
+    let changed = good
+        .answer_sdp
+        .replace("config=1190", "config=1194;constantDuration=960");
+    assert!(apply_client_offer_answer(&mut whip, &changed).is_err());
+    assert!(whip.remote_ufrag.is_empty());
+    apply_client_offer_answer(&mut whip, &good.answer_sdp).unwrap();
+    assert_eq!(
+        whip.audio.as_ref().unwrap().fmtp.as_ref().unwrap(),
+        &aac.fmtp()
+    );
+
+    // A matching WHEP client offer selects both tracks, a browser offer or
+    // a different, independently valid ASC can only negotiate the video.
+    let receive = |profile| {
+        build_whep_client_offer_with_extensions(
+            WhepClientOfferParams {
+                local_ufrag: "cliU",
+                local_pwd: "cliPassword12345678901234",
+                cert_fingerprint: fp,
+                local_candidates: &[],
+                want_video: true,
+                want_audio: true,
+                preferred_video_codec: None,
+                enable_trickle: false,
+            },
+            OfferExtensions {
+                aac: profile,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let alternate = AacHbrParameters::from_asc(&[0x12, 0x10]).unwrap();
+    for profile in [None, Some(&aac), Some(&alternate)] {
+        let mut client = receive(profile);
+        assert_eq!(
+            client.local_sdp.contains("mpeg4-generic"),
+            profile.is_some()
+        );
+        assert!(client.local_sdp.contains("opus/48000/2"));
+        let result = answer(&client.local_sdp, SessionRole::WhepPlay).unwrap();
+        apply_client_offer_answer(&mut client, &result.answer_sdp).unwrap();
+        assert!(client.video.is_some());
+        assert_eq!(client.audio.is_some(), profile == Some(&aac));
+        assert!(client.offered.audio);
+    }
+    let mut client = receive(Some(&alternate));
+    assert_eq!(client.local_sdp.matches("telephone-event/").count(), 3);
+    for (pt, rate) in [(124, 44_100), (125, 48_000), (126, 8_000)] {
+        assert!(
+            client
+                .local_sdp
+                .contains(&format!("a=rtpmap:{pt} telephone-event/{rate}"))
+        );
+    }
+    let result = negotiate_sdp(NegotiateParams {
+        role: SessionRole::WhepPlay,
+        offer_sdp: &client.local_sdp,
+        local_ufrag: "srvU",
+        local_pwd: "srvPassword12345678901234",
+        cert_fingerprint: fp,
+        candidate_ips: &[],
+        udp_port: 8000,
+        tcp_port: None,
+        ice_mode: IceMode::Lite,
+        has_video: false,
+        has_audio: true,
+        whep_msid: WhepMsidConfig {
+            preferred_audio_codec: Some(AudioCodecCommon::AAC),
+            aac: Some(Box::new(alternate)),
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    assert_eq!(result.answer_sdp.matches("telephone-event/").count(), 1);
+    apply_client_offer_answer(&mut client, &result.answer_sdp).unwrap();
+    let event = client.audio.unwrap().telephone_event.unwrap();
+    assert_eq!((event.payload_type, event.clock_rate), (124, 44_100));
+}
+
 fn pending_offers() -> (ClientNegotiatedSession, NegotiatedSession) {
     let fp = "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00";
     let client = build_whip_client_offer(WhipClientOfferParams {
@@ -977,7 +1217,8 @@ fn pending_offers() -> (ClientNegotiatedSession, NegotiatedSession) {
     (client, server)
 }
 
-// A WHIP client and a WHEP server both offer sendonly H264/Opus tracks.
+// A WHIP client and a WHEP server both offer sendonly H264/Opus on
+// transport 0. Intentionally list the audio section before video here.
 fn recvonly_answer(audio: u16, video: u16, feedback: &str) -> String {
     format!(
         "\
@@ -985,7 +1226,7 @@ v=0\r\n\
 o=- 12345 2 IN IP4 127.0.0.1\r\n\
 s=-\r\n\
 t=0 0\r\n\
-a=group:BUNDLE 1 0\r\n\
+a=group:BUNDLE 0 1\r\n\
 a=ice-ufrag:answerU\r\n\
 a=ice-pwd:answerPassword12345678901234\r\n\
 a=fingerprint:sha-256 BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA\r\n\
@@ -1003,6 +1244,939 @@ a=rtpmap:96 H264/90000\r\n\
 a=extmap:5 {EXTMAP_URI_TRANSPORT_WIDE_CC}\r\n\
 {feedback}"
     )
+}
+
+fn restart_params(ice_mode: IceMode) -> ServerDescriptionParams<'static> {
+    ServerDescriptionParams {
+        local_ufrag: "srvU",
+        local_pwd: "srvPassword12345678901234",
+        cert_fingerprint: "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00",
+        candidate_ips: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        udp_port: 8000,
+        tcp_port: None,
+        ice_mode,
+        has_video: true,
+        has_audio: true,
+        whep_msid: WhepMsidConfig::default(),
+    }
+}
+
+fn restart_after_rotation(local: &LocalIce, mid: &str) -> TrickleIceSdpFrag {
+    let now = std::time::Instant::now();
+    let mut ice = IceAgent::new(now, Default::default());
+    let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    ice.add_local_host_candidates(&ips, 8000, None);
+    ice.replace_local_udp_host_candidates(&ips, 8001);
+    let creds = ice.begin_ice_restart(now);
+    let restart =
+        TrickleIceSdpFrag::parse(&local.restart_fragment(&ice).to_sdpfrag_string()).unwrap();
+    assert_eq!(restart.mid.as_deref(), Some(mid));
+    assert!(restart.credentials.media.ice_ufrag.as_ref() == Some(&creds.ufrag));
+    assert!(restart.credentials.media.ice_pwd.as_ref() == Some(&creds.pwd));
+    assert_eq!(restart.candidates, build_local_candidates(&ips, 8001, None));
+    let candidates = build_local_candidates(&ips, 8002, None);
+    let trickle = local.trickle_fragment(&ice, candidates.clone());
+    assert_eq!(trickle.mid, restart.mid);
+    assert!(trickle.credentials == restart.credentials);
+    assert_eq!(trickle.candidates, candidates);
+    assert_eq!(trickle.ice, IceRestartAttributes::default());
+    assert!(!trickle.end_of_candidates);
+    restart
+}
+
+#[test]
+fn ice_restart_keeps_local_offer_attributes_when_the_answer_lists_another_section_first() {
+    use webrtc_formats::sdp_extension::rfc8445::IceOptions;
+
+    for (audio, video, tag) in [(9, 9, "0"), (0, 9, "0")] {
+        let (mut client, mut server) = pending_offers();
+        let answer = recvonly_answer(audio, video, "").replace(
+            "a=ice-ufrag:answerU",
+            "a=ice-lite\r\na=ice-options:trickle ice2\r\na=ice-pacing:137\r\na=ice-ufrag:answerU",
+        );
+        apply_client_offer_answer(&mut client, &answer).unwrap();
+        apply_whep_answer(&mut server, &answer).unwrap();
+        assert!(client.remote_ice_lite);
+        let request = restart_after_rotation(&client.local_ice, tag);
+        assert_eq!(request.ice, IceRestartAttributes::default());
+        let response = restart_after_rotation(&server.local_ice, tag);
+        assert_eq!(
+            response.ice,
+            IceRestartAttributes {
+                ice_options: Some(IceOptions::trickle()),
+                ..Default::default()
+            }
+        );
+        assert!(!request.end_of_candidates && !response.end_of_candidates);
+    }
+}
+
+#[test]
+fn ice_restart_uses_the_answer_tag_even_when_m_lines_are_in_another_order() {
+    use webrtc_formats::sdp_extension::rfc8445::IceOptions;
+
+    for mode in [IceMode::Lite, IceMode::Full] {
+        for trickle in [false, true] {
+            let offer = SAMPLE_OFFER.replace("BUNDLE 0 1", "BUNDLE 1 0").replace(
+                "a=ice-options:trickle",
+                if trickle {
+                    "a=ice-options:trickle ice2\r\na=ice-pacing:137"
+                } else {
+                    "a=ice-pacing:137"
+                },
+            );
+            let offer = Sdp::parse(&offer).unwrap();
+            let session = PreparedClientOffer::prepare(&offer, SessionRole::WhipPublish)
+                .unwrap()
+                .answer(restart_params(mode))
+                .unwrap();
+            assert!(session.answer_sdp.contains("a=group:BUNDLE 1 0\r\n"));
+            assert!(!session.answer_sdp.contains("a=ice-pacing:"));
+            assert_eq!(
+                session.answer_sdp.contains("a=ice-options:trickle\r\n"),
+                trickle
+            );
+            let answer = Sdp::parse(&session.answer_sdp).unwrap();
+            for (index, section) in answer.media_description.iter().enumerate() {
+                assert_eq!(
+                    section
+                        .attributes
+                        .iter()
+                        .any(|a| Candidate::try_from_attr(a).is_ok()),
+                    index == 1
+                );
+            }
+            let response = restart_after_rotation(&session.local_ice, "1");
+            assert_eq!(
+                response.ice,
+                IceRestartAttributes {
+                    ice_options: trickle.then(IceOptions::trickle),
+                    ice_lite: mode == IceMode::Lite,
+                    ice_pacing: None,
+                }
+            );
+            assert_eq!(response.end_of_candidates, mode == IceMode::Lite);
+        }
+    }
+}
+
+#[test]
+fn ice_restart_skips_zero_port_bundle_only_when_selecting_the_answer_tag() {
+    let offer = SAMPLE_OFFER
+        .replace("m=video 9", "m=video 0")
+        .replace("a=mid:0\r\n", "a=mid:0\r\na=bundle-only\r\n");
+    let answer = |sdp: &str| {
+        let sdp = Sdp::parse(sdp).unwrap();
+        PreparedClientOffer::prepare(&sdp, SessionRole::WhipPublish)
+            .unwrap()
+            .answer(restart_params(IceMode::Full))
+    };
+    let session = answer(&offer).unwrap();
+    assert!(session.video.is_some() && session.audio.is_some());
+    assert!(session.answer_sdp.contains("a=group:BUNDLE 1 0\r\n"));
+    restart_after_rotation(&session.local_ice, "1");
+    // A nonzero port on an unlisted section does not make it the BUNDLE tag.
+    assert!(answer(&offer.replace("BUNDLE 0 1", "BUNDLE 0")).is_err());
+    let no_transport = offer
+        .replace("m=audio 9", "m=audio 0")
+        .replace("a=mid:1\r\n", "a=mid:1\r\na=bundle-only\r\n");
+    assert!(
+        matches!(answer(&no_transport), Err(crate::errors::WebRtcProtoError::Negotiation(reason))
+        if reason == "no accepted nonzero-port BUNDLE tag")
+    );
+}
+
+#[test]
+fn ice_restart_rejects_distinct_bundle_groups_and_keeps_unbundled_fallback() {
+    let (mut client, mut server) = pending_offers();
+    let answer = recvonly_answer(9, 9, "");
+    let split = "a=group:BUNDLE 0\r\na=group:BUNDLE 1\r\n";
+    let split_answer = answer.replace("a=group:BUNDLE 0 1\r\n", split);
+    let split_offer = SAMPLE_OFFER.replace("a=group:BUNDLE 0 1\r\n", split);
+    let offer = Sdp::parse(&split_offer).unwrap();
+    assert!(PreparedClientOffer::prepare(&offer, SessionRole::WhipPublish).is_err());
+    assert!(apply_client_offer_answer(&mut client, &split_answer).is_err());
+    assert!(apply_whep_answer(&mut server, &split_answer).is_err());
+    assert!(client.remote_ufrag.is_empty() && server.remote_ufrag.is_empty());
+
+    // A grouping of another kind does not advertise a BUNDLE transport.
+    let unbundled = answer.replace("a=group:BUNDLE 0 1\r\n", "a=group:LS 1 0\r\n");
+    apply_client_offer_answer(&mut client, &unbundled).unwrap();
+    apply_whep_answer(&mut server, &unbundled).unwrap();
+    assert_eq!(client.local_ice.bundle_tag, "0");
+    assert_eq!(server.local_ice.bundle_tag, "0");
+}
+
+#[test]
+fn ice_restart_whep_server_offer_and_client_answer_keep_their_own_ice_mode() {
+    let params = restart_params(IceMode::Lite);
+    let fp = params.cert_fingerprint;
+    let mut server = generate_whep_offer(params).unwrap();
+    let client = negotiate_whep_server_offer_as_client(WhepClientAnswerParams {
+        server_offer_sdp: &server.answer_sdp,
+        local_ufrag: "cliAnsU",
+        local_pwd: "cliAnsPassword12345678901",
+        cert_fingerprint: fp,
+        local_candidates: &[],
+        want_video: false,
+        want_audio: true,
+    })
+    .unwrap();
+    assert_eq!(server.local_ice.bundle_tag, "0");
+    assert!(client.remote_ice_lite && !client.local_sdp.contains("a=ice-lite"));
+    apply_whep_answer(&mut server, &client.local_sdp).unwrap();
+    // The audio member of the local offer is bundle-only. Video can be
+    // inactive while continuing to identify the one shared ICE transport.
+    assert!(client.video.is_none() && client.audio.is_some());
+    assert!(server.video.is_none() && server.audio.is_some());
+    let request = restart_after_rotation(&client.local_ice, "0");
+    let response = restart_after_rotation(&server.local_ice, "0");
+    assert!(!request.ice.ice_lite && response.ice.ice_lite);
+    assert!(!request.end_of_candidates && response.end_of_candidates);
+    assert!(request.ice.ice_options.as_ref().unwrap().has_trickle());
+    assert_eq!(request.ice.ice_options, response.ice.ice_options);
+}
+
+#[test]
+fn ice_restart_repeats_explicit_local_pacing_from_the_initial_description() {
+    use webrtc_formats::sdp_extension::rfc8445::IcePacing;
+
+    let (client, _) = pending_offers();
+    let params = restart_params(IceMode::Full);
+    let local = media::LocalDescription {
+        ufrag: params.local_ufrag,
+        pwd: params.local_pwd,
+        fingerprint: params.cert_fingerprint,
+        candidates: &[],
+        cname: client.local_cname,
+        setup: SetupRole::Actpass,
+        ice: IceRestartAttributes {
+            ice_pacing: Some(IcePacing::try_from(137).unwrap()),
+            ..Default::default()
+        },
+        rtcp_rsize: false,
+    };
+    let audio = client.audio.as_ref().unwrap();
+    let section = local.audio_offer(audio, &client.extmap, None, media::BundleSection::Tagged);
+    let (sdp, ice) = local
+        .session(
+            vec![audio.mid.clone()],
+            vec![section],
+            &MsidSemantic::wms_empty(),
+        )
+        .unwrap();
+    assert!(sdp.contains("a=ice-pacing:137\r\n"));
+    assert_eq!(restart_after_rotation(&ice, &audio.mid).ice, local.ice);
+}
+
+mod local_bundle {
+    use super::*;
+
+    fn receive_offer(candidates: &[Candidate]) -> ClientNegotiatedSession {
+        let params = restart_params(IceMode::Full);
+        build_whep_client_offer_with_extensions(
+            WhepClientOfferParams {
+                local_ufrag: params.local_ufrag,
+                local_pwd: params.local_pwd,
+                cert_fingerprint: params.cert_fingerprint,
+                local_candidates: candidates,
+                want_video: true,
+                want_audio: true,
+                preferred_video_codec: None,
+                enable_trickle: true,
+            },
+            OfferExtensions {
+                datachannel: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    // Inspect the m-section enclosing each line, not just whether the
+    // description contains the attribute. Avoid exposing the SDP on failure.
+    fn check_transport(raw: &str, tag: &str, offer: bool, count: usize) {
+        let mut parts = raw.split("\nm=");
+        let session = parts.next().unwrap();
+        assert!(session.lines().any(|s| {
+            s.strip_prefix("a=group:BUNDLE ")
+                .and_then(|mids| mids.split_ascii_whitespace().next())
+                == Some(tag)
+        }));
+        let mut seen = 0;
+        for m in parts {
+            seen += 1;
+            let mid = m
+                .lines()
+                .find_map(|line| line.strip_prefix("a=mid:"))
+                .unwrap();
+            let tagged = mid == tag;
+            let port = m.split_ascii_whitespace().nth(1).unwrap();
+            let only = offer && !tagged;
+            assert_eq!(port == "0", only, "MID {mid}");
+            assert_eq!(m.lines().any(|l| l == "a=bundle-only"), only, "MID {mid}");
+            for name in ["a=ice-ufrag:", "a=ice-pwd:", "a=fingerprint:", "a=setup:"] {
+                let times = m.lines().filter(|l| l.starts_with(name)).count();
+                assert_eq!(times, usize::from(tagged), "{mid} {name}");
+            }
+            assert!(!m.lines().any(|l| l.starts_with("a=ice-options:")));
+            if !tagged {
+                assert!(
+                    !m.lines()
+                        .any(|l| l.starts_with("a=candidate:") || l == "a=end-of-candidates")
+                );
+            }
+            if offer {
+                let rtp = !m.starts_with("application ");
+                assert_eq!(m.lines().any(|l| l == "a=rtcp-mux-only"), rtp);
+                assert_eq!(m.lines().any(|l| l == "a=rtcp-mux"), rtp);
+            }
+        }
+        assert_eq!(seen, count);
+    }
+
+    #[test]
+    fn bundle_scope_zero_port_members_require_a_group_with_their_actual_mid() {
+        let client = receive_offer(&[]);
+        let sdp = &client.local_sdp;
+        for group in ["a=group:BUNDLE 0\r\n", ""] {
+            let raw = sdp.replace("a=group:BUNDLE 0 1 2\r\n", group);
+            let offer = Sdp::parse(&raw).unwrap();
+            let prepared = PreparedClientOffer::prepare(&offer, SessionRole::WhepPlay).unwrap();
+            assert_eq!(
+                prepared.playback_capabilities().unwrap(),
+                MediaKinds {
+                    video: true,
+                    audio: false
+                }
+            );
+            let result = prepared.answer(restart_params(IceMode::Lite)).unwrap();
+            assert!(
+                result.video.is_some() && result.audio.is_none() && result.datachannel.is_none()
+            );
+            assert!(result.answer_sdp.contains("a=group:BUNDLE 0\r\n"));
+            assert!(result.answer_sdp.contains("m=audio 0 "));
+            assert!(result.answer_sdp.contains("m=application 0 "));
+        }
+    }
+
+    #[test]
+    fn bundle_scope_answer_cannot_promote_an_unavailable_local_transport() {
+        let (mut client, mut server) = pending_offers();
+        let answer = recvonly_answer(9, 0, "");
+        let bad = answer
+            .lines()
+            .map(|s| {
+                if s.starts_with("a=group:BUNDLE ") {
+                    "a=group:BUNDLE 1"
+                } else {
+                    s
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\r\n")
+            + "\r\n";
+        assert!(apply_client_offer_answer(&mut client, &bad).is_err());
+        assert!(apply_whep_answer(&mut server, &bad).is_err());
+        assert!(client.remote_ufrag.is_empty() && server.remote_ufrag.is_empty());
+        assert!(client.video.is_some() && server.video.is_some());
+        let good = recvonly_answer(0, 9, "");
+        apply_client_offer_answer(&mut client, &good).unwrap();
+        apply_whep_answer(&mut server, &good).unwrap();
+        assert!(client.audio.is_none() && server.audio.is_none());
+    }
+
+    #[test]
+    fn initial_offers_have_one_ice_transport_for_media_and_sctp() {
+        let candidates = build_local_candidates(&[Ipv4Addr::LOCALHOST.into()], 8012, None);
+        let client = receive_offer(&candidates);
+        let (whip, _) = pending_offers();
+        check_transport(&whip.local_sdp, "0", true, 2);
+        check_transport(&client.local_sdp, "0", true, 3);
+        assert_eq!(
+            client.local_sdp.matches("a=candidate:").count(),
+            candidates.len()
+        );
+        for mode in [IceMode::Lite, IceMode::Full] {
+            let server = generate_whep_offer_with_extensions(
+                restart_params(mode),
+                OfferExtensions {
+                    datachannel: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            check_transport(&server.answer_sdp, "0", true, 3);
+            assert_eq!(
+                server.answer_sdp.matches("a=end-of-candidates").count(),
+                usize::from(mode == IceMode::Lite)
+            );
+        }
+    }
+
+    #[test]
+    fn reordered_whip_answer_keeps_ice_only_on_the_negotiated_tag() {
+        let offer = Sdp::parse(&SAMPLE_OFFER.replace("BUNDLE 0 1", "BUNDLE 1 0")).unwrap();
+        for mode in [IceMode::Full, IceMode::Lite] {
+            let answer = PreparedClientOffer::prepare(&offer, SessionRole::WhipPublish)
+                .unwrap()
+                .answer(restart_params(mode))
+                .unwrap();
+            check_transport(&answer.answer_sdp, "1", false, 2);
+        }
+    }
+
+    #[test]
+    fn whep_answers_do_not_repeat_the_selected_ice_transport_on_data_or_audio() {
+        let candidates = build_local_candidates(&[Ipv4Addr::LOCALHOST.into()], 8012, None);
+        let mut client = receive_offer(&candidates);
+        let mut server = PreparedClientOffer::prepare(
+            &Sdp::parse(&client.local_sdp).unwrap(),
+            SessionRole::WhepPlay,
+        )
+        .unwrap()
+        .answer(restart_params(IceMode::Lite))
+        .unwrap();
+        check_transport(&server.answer_sdp, "0", false, 3);
+        assert_eq!(server.remote_candidates, candidates);
+        apply_client_offer_answer(&mut client, &server.answer_sdp).unwrap();
+        assert!(client.video.is_some() && client.audio.is_some() && client.datachannel.is_some());
+        assert!(!client.remote_candidates.is_empty());
+        server = generate_whep_offer_with_extensions(
+            restart_params(IceMode::Lite),
+            OfferExtensions {
+                datachannel: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let params = restart_params(IceMode::Full);
+        let peer = negotiate_whep_server_offer_as_client(WhepClientAnswerParams {
+            server_offer_sdp: &server.answer_sdp,
+            local_ufrag: params.local_ufrag,
+            local_pwd: params.local_pwd,
+            cert_fingerprint: params.cert_fingerprint,
+            local_candidates: &candidates,
+            want_video: true,
+            want_audio: true,
+        })
+        .unwrap();
+        check_transport(&peer.local_sdp, "0", false, 3);
+        apply_whep_answer(&mut server, &peer.local_sdp).unwrap();
+        assert!(server.datachannel.is_some());
+        assert_eq!(server.remote_candidates, candidates);
+    }
+
+    #[test]
+    fn single_audio_selection_retains_the_transport_but_never_selects_video() {
+        let candidates = build_local_candidates(&[Ipv4Addr::LOCALHOST.into()], 8012, None);
+        for mode in [IceMode::Lite, IceMode::Full] {
+            let mut client = receive_offer(&candidates);
+            let mut params = restart_params(mode);
+            params.has_video = false;
+            let session = PreparedClientOffer::prepare(
+                &Sdp::parse(&client.local_sdp).unwrap(),
+                SessionRole::WhepPlay,
+            )
+            .unwrap()
+            .answer(params)
+            .unwrap();
+            check_transport(&session.answer_sdp, "0", false, 3);
+            assert_eq!(session.remote_candidates, candidates);
+            let first = session.answer_sdp.split("\nm=").nth(1).unwrap();
+            assert!(first.starts_with("video ") && first.lines().any(|l| l == "a=inactive"));
+            assert!(
+                !first
+                    .lines()
+                    .any(|l| l.starts_with("a=ssrc:") || l.starts_with("a=msid:"))
+            );
+            assert!(session.video.is_none() && session.audio.is_some());
+            apply_client_offer_answer(&mut client, &session.answer_sdp).unwrap();
+            assert!(client.video.is_none() && client.audio.is_some());
+            assert!(!client.remote_candidates.is_empty());
+            restart_after_rotation(&client.local_ice, "0");
+            let mut server = generate_whep_offer(restart_params(mode)).unwrap();
+            let params = restart_params(IceMode::Full);
+            let peer = negotiate_whep_server_offer_as_client(WhepClientAnswerParams {
+                server_offer_sdp: &server.answer_sdp,
+                local_ufrag: params.local_ufrag,
+                local_pwd: params.local_pwd,
+                cert_fingerprint: params.cert_fingerprint,
+                local_candidates: &candidates,
+                want_video: false,
+                want_audio: true,
+            })
+            .unwrap();
+            assert!(peer.video.is_none() && peer.audio.is_some());
+            assert!(!peer.remote_candidates.is_empty());
+            check_transport(&peer.local_sdp, "0", false, 2);
+            apply_whep_answer(&mut server, &peer.local_sdp).unwrap();
+            assert!(server.video.is_none() && server.audio.is_some());
+            assert_eq!(server.remote_candidates, candidates);
+            restart_after_rotation(&server.local_ice, "0");
+        }
+    }
+}
+
+mod initial_ice {
+    use super::*;
+    use crate::ice::IceCredentials;
+    use webrtc_formats::sdp_extension::rfc8445::{IcePwd, IceUfrag};
+
+    fn host(port: u16) -> Candidate {
+        Candidate::udp_host_indexed(0, Ipv4Addr::LOCALHOST.into(), port)
+    }
+
+    // Separate initial transports make the first m= section distinguishable
+    // from the section eventually selected for BUNDLE.
+    pub(super) fn independent_sections(source: &str) -> (Sdp, [IceCredentials; 2]) {
+        let mut sdp = Sdp::parse(source).unwrap();
+        let credentials = [IceCredentials::generate(), IceCredentials::generate()];
+        sdp.attributes
+            .retain(|a| !matches!(a.name(), "ice-ufrag" | "ice-pwd"));
+        for ((section, creds), port) in sdp
+            .media_description
+            .iter_mut()
+            .zip(&credentials)
+            .zip([49170, 49172])
+        {
+            section
+                .attributes
+                .retain(|a| !matches!(a.name(), "ice-ufrag" | "ice-pwd" | "candidate"));
+            section.attributes.extend([
+                IceUfrag(creds.ufrag.clone()).into_attr(),
+                IcePwd(creds.pwd.clone()).into_attr(),
+                host(port).into_attr(),
+            ]);
+        }
+        (sdp, credentials)
+    }
+
+    fn publish(offer: &Sdp) -> crate::errors::WebRtcProtoResult<NegotiatedSession> {
+        PreparedClientOffer::prepare(offer, SessionRole::WhipPublish)?
+            .answer(restart_params(IceMode::Full))
+    }
+
+    #[test]
+    fn offer_uses_the_selected_bundle_transport_instead_of_the_first_section() {
+        let (offer, [_, audio]) =
+            independent_sections(&SAMPLE_OFFER.replace("BUNDLE 0 1", "BUNDLE 1 0"));
+        let session = publish(&offer).unwrap();
+        assert_eq!(session.local_ice.bundle_tag, "1");
+        assert!(session.remote_ufrag == audio.ufrag && session.remote_pwd == audio.pwd);
+        assert_eq!(session.remote_candidates, [host(49172)]);
+    }
+
+    #[test]
+    fn server_offer_does_not_borrow_candidates_from_a_rejected_video() {
+        let (mut offer, [_, audio]) = independent_sections(SAMPLE_OFFER);
+        let params = restart_params(IceMode::Full);
+        for has_candidate in [true, false] {
+            if !has_candidate {
+                offer.media_description[1]
+                    .attributes
+                    .retain(|a| a.name() != "candidate");
+            }
+            let client = negotiate_whep_server_offer_as_client(WhepClientAnswerParams {
+                server_offer_sdp: &offer.to_string(),
+                local_ufrag: params.local_ufrag,
+                local_pwd: params.local_pwd,
+                cert_fingerprint: params.cert_fingerprint,
+                local_candidates: &[],
+                want_video: false,
+                want_audio: true,
+            })
+            .unwrap();
+            assert_eq!(client.local_ice.bundle_tag, "1");
+            assert!(client.remote_ufrag == audio.ufrag && client.remote_pwd == audio.pwd);
+            assert_eq!(
+                client.remote_candidates,
+                has_candidate.then(|| host(49172)).as_slice()
+            );
+        }
+    }
+
+    #[test]
+    fn answers_inherit_each_credential_only_from_the_session_or_selected_media() {
+        for inherit in ["ice-ufrag", "ice-pwd"] {
+            let (mut answer, [_, mut video]) = independent_sections(&recvonly_answer(0, 9, ""));
+            let defaults = IceCredentials::generate();
+            answer.attributes.extend([
+                IceUfrag(defaults.ufrag.clone()).into_attr(),
+                IcePwd(defaults.pwd.clone()).into_attr(),
+            ]);
+            answer.media_description[1]
+                .attributes
+                .retain(|a| a.name() != inherit);
+            if inherit == "ice-ufrag" {
+                video.ufrag = defaults.ufrag;
+            } else {
+                video.pwd = defaults.pwd;
+            }
+            let (mut client, mut server) = pending_offers();
+            let answer = answer.to_string();
+            apply_client_offer_answer(&mut client, &answer).unwrap();
+            apply_whep_answer(&mut server, &answer).unwrap();
+            assert_eq!(client.local_ice.bundle_tag, "0");
+            assert_eq!(server.local_ice.bundle_tag, "0");
+            assert!(client.remote_ufrag == video.ufrag && client.remote_pwd == video.pwd);
+            assert!(server.remote_ufrag == video.ufrag && server.remote_pwd == video.pwd);
+            assert_eq!(client.remote_candidates, [host(49172)]);
+            assert_eq!(server.remote_candidates, [host(49172)]);
+        }
+    }
+
+    #[test]
+    fn missing_credential_cannot_be_taken_from_another_section_before_commit() {
+        for missing in ["ice-ufrag", "ice-pwd"] {
+            let (mut answer, _) = independent_sections(&recvonly_answer(0, 9, ""));
+            answer.media_description[1]
+                .attributes
+                .retain(|a| a.name() != missing);
+            let answer = answer.to_string();
+            let (mut client, mut server) = pending_offers();
+            assert!(apply_client_offer_answer(&mut client, &answer).is_err());
+            assert!(apply_whep_answer(&mut server, &answer).is_err());
+            assert!(client.remote_ufrag.is_empty() && server.remote_ufrag.is_empty());
+            assert!(client.remote_candidates.is_empty() && server.remote_candidates.is_empty());
+            assert!(client.audio.is_some() && server.audio.is_some());
+        }
+    }
+
+    #[test]
+    fn only_an_accepted_same_generation_bundle_member_can_supply_a_candidate() {
+        for audio_port in [9, 0] {
+            let mut answer = Sdp::parse(&recvonly_answer(audio_port, 9, "")).unwrap();
+            // Shared session credentials. The candidate is on the non-tagged
+            // section, first accepted and then explicitly rejected.
+            answer.media_description[0]
+                .attributes
+                .push(host(49170).into_attr());
+            let (mut client, mut server) = pending_offers();
+            let answer = answer.to_string();
+            apply_client_offer_answer(&mut client, &answer).unwrap();
+            apply_whep_answer(&mut server, &answer).unwrap();
+            let expected = (audio_port != 0).then(|| host(49170));
+            assert_eq!(client.remote_candidates, expected.as_slice());
+            assert_eq!(server.remote_candidates, expected.as_slice());
+        }
+    }
+
+    #[test]
+    fn inactive_answer_tag_supplies_only_transport_for_an_active_group_member() {
+        use sdp_formats::attributes::{SDPAttribute, media_direction::MediaDirection};
+
+        for tag_index in [0, 1] {
+            let (mut answer, credentials) = independent_sections(&recvonly_answer(9, 9, ""));
+            let tag = if tag_index == 0 { "1" } else { "0" };
+            let tagged = &mut answer.media_description[tag_index].attributes;
+            tagged.retain(|a| a.name() != "recvonly");
+            tagged.push(SDPAttribute::MediaDirection(MediaDirection::Inactive));
+            // RFC 9143 §10: the active member need not repeat ICE properties.
+            answer.media_description[1 - tag_index]
+                .attributes
+                .retain(|a| !matches!(a.name(), "ice-ufrag" | "ice-pwd" | "candidate"));
+            let answer = answer.to_string();
+            let (mut client, mut server) = pending_offers();
+            if tag_index == 0 {
+                // The proposed audio transport was bundle-only in our
+                // locally generated offer. An inactive answer cannot create it.
+                let invalid = answer.replace("BUNDLE 0 1", "BUNDLE 1 0");
+                assert!(apply_client_offer_answer(&mut client, &invalid).is_err());
+                assert!(apply_whep_answer(&mut server, &invalid).is_err());
+                assert!(client.remote_ufrag.is_empty() && server.remote_ufrag.is_empty());
+                continue;
+            }
+            apply_client_offer_answer(&mut client, &answer).unwrap();
+            apply_whep_answer(&mut server, &answer).unwrap();
+            assert_eq!(client.local_ice.bundle_tag, tag);
+            assert_eq!(server.local_ice.bundle_tag, tag);
+            assert_eq!(
+                (client.video.is_some(), client.audio.is_some()),
+                (tag_index == 0, tag_index == 1)
+            );
+            assert_eq!(
+                (server.video.is_some(), server.audio.is_some()),
+                (tag_index == 0, tag_index == 1)
+            );
+            let expected = &credentials[tag_index];
+            assert!(client.remote_ufrag == expected.ufrag && client.remote_pwd == expected.pwd);
+            assert!(server.remote_ufrag == expected.ufrag && server.remote_pwd == expected.pwd);
+            let candidate = host([49170, 49172][tag_index]);
+            assert_eq!(client.remote_candidates, std::slice::from_ref(&candidate));
+            assert_eq!(server.remote_candidates, [candidate]);
+        }
+    }
+
+    #[test]
+    fn inactive_non_tag_or_unoffered_mid_cannot_supply_candidates_or_credentials() {
+        let source = recvonly_answer(9, 9, "")
+            .replace("BUNDLE 0 1", "BUNDLE 1 0")
+            .replacen("a=recvonly", "a=inactive", 1);
+        let mut answer = Sdp::parse(&source).unwrap();
+        answer.media_description[0]
+            .attributes
+            .push(host(49170).into_attr());
+        let answer = answer.to_string();
+        for unrelated in [
+            answer.replace("BUNDLE 1 0", "BUNDLE 0 1"),
+            answer
+                .replace("BUNDLE 1 0", "BUNDLE other 0")
+                .replace("a=mid:1", "a=mid:other"),
+            answer.replace("BUNDLE 1 0", "LS 1 0"),
+            answer.replace("opus/48000/2", "PCMU/8000"),
+        ] {
+            let (mut client, mut server) = pending_offers();
+            apply_client_offer_answer(&mut client, &unrelated).unwrap();
+            apply_whep_answer(&mut server, &unrelated).unwrap();
+            assert_eq!(client.local_ice.bundle_tag, "0");
+            assert_eq!(server.local_ice.bundle_tag, "0");
+            assert!(client.remote_candidates.is_empty() && server.remote_candidates.is_empty());
+        }
+        for invalid in [
+            answer.replace("a=mid:1", "a=mid:1\r\na=mid:1"),
+            answer.replace("BUNDLE 1 0", "BUNDLE 1"),
+            answer.replace("a=recvonly", "a=inactive"),
+        ] {
+            let (mut client, mut server) = pending_offers();
+            assert!(apply_client_offer_answer(&mut client, &invalid).is_err());
+            assert!(apply_whep_answer(&mut server, &invalid).is_err());
+            assert!(client.remote_ufrag.is_empty() && server.remote_ufrag.is_empty());
+        }
+    }
+
+    #[test]
+    fn unbundled_single_media_works_but_independent_transports_cannot_be_combined() {
+        let (mut offer, [_, audio]) = independent_sections(SAMPLE_OFFER);
+        offer.attributes.retain(|a| a.name() != "group");
+        assert!(publish(&offer).is_err());
+        offer.media_description.remove(0);
+        offer.media_description[0]
+            .attributes
+            .retain(|a| a.name() != "mid");
+        let session = publish(&offer).unwrap();
+        assert!(session.remote_ufrag == audio.ufrag && session.remote_pwd == audio.pwd);
+        assert_eq!(session.remote_candidates, [host(49172)]);
+    }
+}
+
+mod initial_transport {
+    use super::*;
+    use crate::ice::IceCredentials;
+    use webrtc_formats::sdp_extension::{
+        rfc8122::{Fingerprint, Setup},
+        rfc8445::{IceLite, IceOption, IceOptions},
+    };
+
+    fn audio_offer(source: &str, trickle_index: usize) -> (Sdp, IceCredentials) {
+        let (mut offer, [_, audio]) = initial_ice::independent_sections(source);
+        offer.attributes.retain(|a| a.name() != "ice-options");
+        for (index, media) in offer.media_description.iter_mut().enumerate() {
+            media.media_line.port.port = [49170, 49172][index];
+            media.attributes.retain(|a| a.name() != "fingerprint");
+            let fingerprint = Fingerprint::sha256([["A1", "B2"][index]; 32].join(":"));
+            let options = if index == trickle_index {
+                IceOptions::trickle()
+            } else {
+                IceOptions(vec![IceOption::Ice2])
+            };
+            media
+                .attributes
+                .extend([fingerprint.into_attr(), options.into_attr()]);
+        }
+        (offer, audio)
+    }
+
+    fn receive_audio(offer: &Sdp) -> crate::errors::WebRtcProtoResult<ClientNegotiatedSession> {
+        let params = restart_params(IceMode::Full);
+        negotiate_whep_server_offer_as_client(WhepClientAnswerParams {
+            server_offer_sdp: &offer.to_string(),
+            local_ufrag: params.local_ufrag,
+            local_pwd: params.local_pwd,
+            cert_fingerprint: params.cert_fingerprint,
+            local_candidates: &[],
+            want_video: false,
+            want_audio: true,
+        })
+    }
+
+    #[test]
+    fn reordered_whip_offer_binds_dtls_and_ice_to_one_transport() {
+        let (offer, audio) = audio_offer(&SAMPLE_OFFER.replace("BUNDLE 0 1", "BUNDLE 1 0"), 1);
+        let prepared = PreparedClientOffer::prepare(&offer, SessionRole::WhipPublish).unwrap();
+        assert!(!prepared.ice_lite());
+        let session = prepared.answer(restart_params(IceMode::Full)).unwrap();
+        assert_eq!(session.local_ice.bundle_tag, "1");
+        assert!(session.remote_ufrag == audio.ufrag && session.remote_pwd == audio.pwd);
+        assert!(session.remote_fingerprint == Some(["B2"; 32].join(":")));
+        assert_eq!(session.dtls_setup, SetupRole::Passive);
+        assert!(session.answer_sdp.contains("a=setup:passive"));
+        assert!(session.answer_sdp.contains("a=ice-options:trickle"));
+        assert_eq!(
+            session.local_ice.attributes.ice_options,
+            Some(IceOptions::trickle())
+        );
+    }
+
+    #[test]
+    fn whep_server_offer_signals_trickle_only_for_the_surviving_transport() {
+        for index in [0, 1] {
+            let (mut offer, audio) = audio_offer(SAMPLE_OFFER, index);
+            offer.attributes.push(IceLite.into_attr());
+            let client = receive_audio(&offer).unwrap();
+            assert!(client.remote_ice_lite);
+            assert_eq!(client.local_ice.bundle_tag, "1");
+            assert!(client.remote_ufrag == audio.ufrag && client.remote_pwd == audio.pwd);
+            assert_eq!(
+                client.local_sdp.contains("a=ice-options:trickle"),
+                index == 1
+            );
+            assert_eq!(
+                client.local_ice.attributes.ice_options,
+                (index == 1).then(IceOptions::trickle)
+            );
+            assert!(client.remote_fingerprint == Some(["B2"; 32].join(":")));
+            assert_eq!(client.dtls_setup, SetupRole::Active);
+            assert!(client.local_sdp.contains("a=setup:active"));
+        }
+    }
+
+    #[test]
+    fn rejected_offer_section_cannot_supply_a_required_fingerprint() {
+        let (mut offer, _) = audio_offer(SAMPLE_OFFER, 1);
+        offer.media_description[1]
+            .attributes
+            .retain(|a| a.name() != "fingerprint");
+        assert!(receive_audio(&offer).is_err());
+    }
+
+    fn answer() -> Sdp {
+        // The only transport in both local offers is video (MID 0).
+        // The remote answer lists the audio section before that tag.
+        Sdp::parse(&recvonly_answer(9, 9, "")).unwrap()
+    }
+
+    #[test]
+    fn both_answers_prefer_the_selected_setup_to_the_session_default() {
+        let mut answer = answer();
+        answer.media_description[1]
+            .attributes
+            .push(Setup(SetupRole::Passive).into_attr());
+        let (mut client, mut server) = pending_offers();
+        let raw = answer.to_string();
+        apply_client_offer_answer(&mut client, &raw).unwrap();
+        apply_whep_answer(&mut server, &raw).unwrap();
+        assert_eq!(client.dtls_setup, SetupRole::Active);
+        assert_eq!(server.dtls_setup, SetupRole::Active);
+        assert!(client.remote_fingerprint.is_some() && server.remote_fingerprint.is_some());
+    }
+
+    #[test]
+    fn selected_fingerprint_set_replaces_the_session_set_before_hash_preference() {
+        let mut answer = answer();
+        let selected = Fingerprint {
+            hash_func: "sha-384".into(),
+            value: ["C3"; 48].join(":"),
+        };
+        let mut attributes = vec![selected.clone().into_attr()];
+        for expected in [selected, Fingerprint::sha256(["D4"; 32].join(":"))] {
+            if expected.hash_func == "sha-256" {
+                attributes.push(expected.clone().into_attr());
+            }
+            let tag = &mut answer.media_description[1].attributes;
+            tag.retain(|a| a.name() != "fingerprint");
+            tag.extend(attributes.clone());
+            let (mut client, mut server) = pending_offers();
+            let raw = answer.to_string();
+            apply_client_offer_answer(&mut client, &raw).unwrap();
+            apply_whep_answer(&mut server, &raw).unwrap();
+            assert!(client.remote_fingerprint.as_ref() == Some(&expected.value));
+            assert!(server.remote_fingerprint.as_ref() == Some(&expected.value));
+        }
+    }
+
+    fn assert_answers_rejected(answer: &Sdp) {
+        let (mut client, mut server) = pending_offers();
+        let raw = answer.to_string();
+        assert!(apply_client_offer_answer(&mut client, &raw).is_err());
+        assert!(apply_whep_answer(&mut server, &raw).is_err());
+        assert!(client.remote_ufrag.is_empty() && server.remote_ufrag.is_empty());
+        assert!(client.remote_fingerprint.is_none() && server.remote_fingerprint.is_none());
+        assert_eq!(client.dtls_setup, SetupRole::Active);
+        assert_eq!(server.dtls_setup, SetupRole::Passive);
+        assert!(client.audio.is_some() && server.audio.is_some());
+    }
+
+    #[test]
+    fn selected_invalid_answer_role_is_rejected_before_commit() {
+        let mut answer = answer();
+        answer.media_description[1]
+            .attributes
+            .push(Setup(SetupRole::Actpass).into_attr());
+        assert_answers_rejected(&answer);
+    }
+
+    #[test]
+    fn rejected_answer_section_cannot_supply_a_required_fingerprint() {
+        let mut answer = answer();
+        answer.media_description[0].media_line.port.port = 0;
+        answer.attributes.retain(|a| a.name() != "fingerprint");
+        answer.media_description[0]
+            .attributes
+            .push(Fingerprint::sha256(["E5"; 32].join(":")).into_attr());
+        assert_answers_rejected(&answer);
+    }
+}
+
+#[test]
+fn telephone_event_tracks_the_selected_clock_payload_and_peer_digit_set() {
+    let (mut publisher, mut server) = pending_offers();
+    for offer in [&publisher.local_sdp, &server.answer_sdp] {
+        assert!(offer.contains("a=rtpmap:125 telephone-event/48000"));
+        assert!(!offer.contains("telephone-event/8000"));
+    }
+    let answer = |pt: u8, rate: u32, fmtp: Option<&str>| {
+        let events = fmtp.map_or(String::new(), |list| format!("a=fmtp:{pt} {list}\r\n"));
+        recvonly_answer(9, 9, "")
+            .replace("SAVPF 111\r\n", &format!("SAVPF 111 {pt}\r\n"))
+            .replace(
+                "a=rtpmap:111 opus/48000/2\r\n",
+                &format!(
+                    "a=rtpmap:111 opus/48000/2\r\na=rtpmap:{pt} telephone-event/{rate}\r\n{events}"
+                ),
+            )
+    };
+    let changed = answer(122, 48_000, Some("0-16"));
+    assert!(apply_client_offer_answer(&mut publisher, &changed).is_err());
+    assert!(apply_whep_answer(&mut server, &changed).is_err());
+    assert!(publisher.remote_ufrag.is_empty());
+    assert!(server.remote_ufrag.is_empty());
+    let limited = answer(125, 48_000, Some("0-9,12,15-40,66"));
+    apply_client_offer_answer(&mut publisher, &limited).unwrap();
+    apply_whep_answer(&mut server, &limited).unwrap();
+    for audio in [publisher.audio.unwrap(), server.audio.unwrap()] {
+        let event = audio.telephone_event.unwrap();
+        assert_eq!(event.clock_rate, audio.clock_rate);
+        assert_eq!(event.events.to_string(), "0-9,12,15-16");
+    }
+
+    for (rate, fmtp, expected) in [
+        (48_000, None, Some("0-15")),
+        (48_000, Some("32-36"), None),
+        (8_000, Some("0-16"), None),
+    ] {
+        let (mut publisher, _) = pending_offers();
+        apply_client_offer_answer(&mut publisher, &answer(125, rate, fmtp)).unwrap();
+        let audio = publisher.audio.unwrap();
+        assert_eq!(audio.codec, RtpAudioCodec::Opus);
+        assert_eq!(
+            audio
+                .telephone_event
+                .map(|te| te.events.to_string())
+                .as_deref(),
+            expected
+        );
+    }
 }
 
 #[test]
@@ -1054,11 +2228,17 @@ fn negotiation_debug_omits_both_descriptions_credentials_and_peer_attributes() {
 #[test]
 fn rejected_answer_leaves_both_pending_offers_intact_for_retry() {
     let (mut client, mut server) = pending_offers();
+    let client_ice = client.local_ice.clone();
+    let server_ice = server.local_ice.clone();
     let answer = recvonly_answer(0, 0, "");
     let client_ssrc = client.video.as_ref().unwrap().ssrc;
     let server_ssrc = server.video.as_ref().unwrap().ssrc;
+    let no_tag = recvonly_answer(9, 0, "").replace("BUNDLE 0 1", "BUNDLE 0");
+    assert!(apply_client_offer_answer(&mut client, &no_tag).is_err());
+    assert!(apply_whep_answer(&mut server, &no_tag).is_err());
     assert!(apply_client_offer_answer(&mut client, &answer).is_err());
     assert!(apply_whep_answer(&mut server, &answer).is_err());
+    assert!(client.local_ice == client_ice && server.local_ice == server_ice);
     assert!(client.remote_ufrag.is_empty() && server.remote_ufrag.is_empty());
     assert!(client.audio.is_some() && server.audio.is_some());
     assert_eq!(client.video.as_ref().unwrap().ssrc, client_ssrc);
@@ -1067,6 +2247,8 @@ fn rejected_answer_leaves_both_pending_offers_intact_for_retry() {
     let retry = recvonly_answer(9, 9, "a=rtcp-fb:96 transport-cc\r\n");
     apply_client_offer_answer(&mut client, &retry).unwrap();
     apply_whep_answer(&mut server, &retry).unwrap();
+    assert_eq!(client.local_ice.bundle_tag, "0");
+    assert_eq!(server.local_ice.bundle_tag, "0");
     assert!(client.audio.is_some() && server.audio.is_some());
     assert_eq!(client.video.unwrap().mid, "0");
     assert_eq!(server.video.unwrap().mid, "0");
@@ -1286,6 +2468,95 @@ fn optional_payloads_do_not_block_a_supported_offer_alternative() {
 }
 
 #[test]
+fn rtcp_mux_skips_conflicting_primary_and_optional_payloads_before_selection() {
+    let mut offer = SAMPLE_OFFER
+        .replace("SAVPF 96 102 103", "SAVPF 64 102 95 103")
+        .replace("rtpmap:96 VP8", "rtpmap:64 VP8")
+        .replace(
+            "a=rtpmap:103 rtx/90000",
+            "a=rtpmap:95 rtx/90000\r\na=fmtp:95 apt=102\r\na=rtpmap:103 rtx/90000",
+        )
+        .replace("SAVPF 111\r\n", "SAVPF 94 111 93 125 92 63\r\n");
+    offer.push_str(concat!(
+        "a=rtpmap:94 opus/48000/2\r\n",
+        "a=rtpmap:93 telephone-event/48000\r\na=rtpmap:125 telephone-event/48000\r\n",
+        "a=rtpmap:92 red/48000/2\r\na=fmtp:92 111/111\r\n",
+        "a=rtpmap:63 red/48000/2\r\na=fmtp:63 111/111\r\n",
+    ));
+    let answer = negotiate_whep_server_offer_as_client(WhepClientAnswerParams {
+        server_offer_sdp: &offer,
+        local_ufrag: "playerU",
+        local_pwd: "playerPassword1234567890123",
+        cert_fingerprint: "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00",
+        local_candidates: &[],
+        want_video: true,
+        want_audio: true,
+    })
+    .unwrap();
+    let video = answer.video.unwrap();
+    assert_eq!(
+        (video.payload_type, video.rtx.unwrap().payload_type),
+        (102, 103)
+    );
+    let audio = answer.audio.unwrap();
+    assert_eq!(
+        (
+            audio.payload_type,
+            audio.telephone_event.unwrap().payload_type
+        ),
+        (111, 125)
+    );
+    assert_eq!(answer.audio_fec.unwrap().red_pt, 63);
+    let local = Sdp::parse(&answer.local_sdp).unwrap();
+    assert!(
+        local
+            .media_description
+            .iter()
+            .all(sdp_formats::attributes::rtcp::RtcpMux::offered_by)
+    );
+}
+
+#[test]
+fn rtcp_mux_answer_without_a_safe_payload_preserves_pending_offers_for_retry() {
+    let (mut client, mut server) = pending_offers();
+    let answer = recvonly_answer(0, 9, "").replace("a=mid:0\r\n", "a=mid:0\r\na=rtcp-mux\r\n");
+    let unsafe_only = answer
+        .replace("SAVPF 96\r\n", "SAVPF 64\r\n")
+        .replace("rtpmap:96 H264", "rtpmap:64 H264");
+    assert!(apply_client_offer_answer(&mut client, &unsafe_only).is_err());
+    assert!(apply_whep_answer(&mut server, &unsafe_only).is_err());
+    assert!(client.remote_ufrag.is_empty() && server.remote_ufrag.is_empty());
+
+    let mut retry = answer.replace("SAVPF 96\r\n", "SAVPF 64 96 95 97\r\n");
+    retry.push_str(concat!(
+        "a=rtpmap:64 H264/90000\r\n",
+        "a=rtpmap:95 rtx/90000\r\na=fmtp:95 apt=96\r\n",
+        "a=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\n",
+    ));
+    apply_client_offer_answer(&mut client, &retry).unwrap();
+    apply_whep_answer(&mut server, &retry).unwrap();
+    for video in [client.video.unwrap(), server.video.unwrap()] {
+        assert_eq!(
+            (video.payload_type, video.rtx.unwrap().payload_type),
+            (96, 97)
+        );
+    }
+}
+
+#[test]
+fn rtcp_mux_checks_selected_payloads_even_for_a_single_media_section() {
+    let (client, _) = pending_offers();
+    let mut audio = client.audio.unwrap();
+    for (pt, safe) in [(63, true), (64, false), (95, false), (96, true)] {
+        audio.telephone_event.as_mut().unwrap().payload_type = pt;
+        assert_eq!(
+            super::validate_bundle(None, Some(&audio), None, None).is_ok(),
+            safe
+        );
+    }
+}
+
+#[test]
 fn answer_twcc_requires_feedback_on_the_accepted_payload() {
     for (feedback, expected) in [
         ("", false),
@@ -1309,16 +2580,31 @@ fn answer_twcc_requires_feedback_on_the_accepted_payload() {
 #[test]
 fn rejected_media_cannot_contribute_extensions_to_the_answer() {
     let (mut client, mut server) = pending_offers();
-    let answer = recvonly_answer(
-        9,
-        0,
-        "a=rtcp-fb:96 transport-cc\r\na=rtpmap:96 VP8/90000\r\n",
-    );
+    let answer = recvonly_answer(9, 9, "a=rtcp-fb:96 transport-cc\r\n")
+        .replace("a=recvonly\r\na=rtpmap:96", "a=inactive\r\na=rtpmap:96");
     apply_client_offer_answer(&mut client, &answer).unwrap();
     apply_whep_answer(&mut server, &answer).unwrap();
     assert!(client.video.is_none() && server.video.is_none());
     assert_eq!(client.audio.unwrap().mid, "1");
     assert_eq!(server.audio.unwrap().mid, "1");
+    assert!(client.extmap.is_empty() && server.extmap.is_empty());
+    assert!(!client.transport_cc && !server.transport_cc);
+
+    // A rejected non-tag section must not contribute either extensions or
+    // conflicting payload declarations, even when the tag is active.
+    let (mut client, mut server) = pending_offers();
+    let answer = recvonly_answer(0, 9, "")
+        .replace(&format!("a=extmap:5 {EXTMAP_URI_TRANSPORT_WIDE_CC}\r\n"), "")
+        .replace(
+            "a=rtpmap:111 opus/48000/2\r\n",
+            &format!(
+                "a=rtpmap:111 opus/48000/2\r\na=rtpmap:111 PCMU/8000\r\na=extmap:5 {EXTMAP_URI_TRANSPORT_WIDE_CC}\r\na=rtcp-fb:111 transport-cc\r\n"
+            ),
+        );
+    apply_client_offer_answer(&mut client, &answer).unwrap();
+    apply_whep_answer(&mut server, &answer).unwrap();
+    assert!(client.audio.is_none() && server.audio.is_none());
+    assert!(client.video.is_some() && server.video.is_some());
     assert!(client.extmap.is_empty() && server.extmap.is_empty());
     assert!(!client.transport_cc && !server.transport_cc);
 }
@@ -1343,10 +2629,10 @@ fn inactive_or_unmatched_tracks_do_not_apply_remote_state() {
 #[test]
 fn bundled_only_offer_keeps_its_zero_port_track_without_enabling_unconfirmed_twcc() {
     let (client, _) = pending_offers();
+    assert!(client.local_sdp.contains("m=audio 0 "));
+    assert!(client.local_sdp.contains("a=bundle-only\r\n"));
     let offer = client
         .local_sdp
-        .replace("m=audio 9", "m=audio 0")
-        .replace("a=mid:1\r\n", "a=mid:1\r\na=bundle-only\r\n")
         .replace("a=rtcp-fb:96 transport-cc\r\n", "")
         .replace("a=rtcp-fb:111 transport-cc\r\n", "");
     let answer = negotiate_sdp(NegotiateParams {
@@ -1367,6 +2653,123 @@ fn bundled_only_offer_keeps_its_zero_port_track_without_enabling_unconfirmed_twc
     assert!(answer.video.is_some());
     assert!(!answer.transport_cc);
     assert!(!answer.answer_sdp.contains(EXTMAP_URI_TRANSPORT_WIDE_CC));
+}
+
+#[test]
+fn bundle_664_only_negotiated_telephone_events_reserve_a_payload_on_both_receivers() {
+    use crate::errors::WebRtcProtoError;
+
+    // Both receivers select H264 (102) and its RTX (103).
+    let base = SAMPLE_OFFER
+        .replace("SAVPF 96 102", "SAVPF 102")
+        .replace("a=rtpmap:96 VP8/90000\r\n", "");
+    let fp = "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00";
+    for (pt, rate, conflict) in [
+        (125, 48_000, false),
+        (102, 8_000, false), // wrong clock, so this event is not selected
+        (102, 48_000, true),
+        (103, 48_000, true),
+    ] {
+        let mut offer = base.replace("SAVPF 111\r\n", &format!("SAVPF 111 {pt}\r\n"));
+        offer.push_str(&format!("a=rtpmap:{pt} telephone-event/{rate}\r\n"));
+        let whip = negotiate_sdp(NegotiateParams {
+            role: SessionRole::WhipPublish,
+            offer_sdp: &offer,
+            local_ufrag: "srvU",
+            local_pwd: "srvPassword12345678901234",
+            cert_fingerprint: fp,
+            candidate_ips: &[],
+            udp_port: 8000,
+            tcp_port: None,
+            ice_mode: IceMode::Lite,
+            has_video: true,
+            has_audio: true,
+            whep_msid: WhepMsidConfig::default(),
+        });
+        let whep = negotiate_whep_server_offer_as_client(WhepClientAnswerParams {
+            server_offer_sdp: &offer,
+            local_ufrag: "playerU",
+            local_pwd: "playerPassword1234567890123",
+            cert_fingerprint: fp,
+            local_candidates: &[],
+            want_video: true,
+            want_audio: true,
+        });
+        for result in [
+            whip.map(|s| (s.video, s.audio)),
+            whep.map(|s| (s.video, s.audio)),
+        ] {
+            if conflict {
+                assert!(matches!(result, Err(WebRtcProtoError::Negotiation(reason))
+                    if reason == "conflicting payload types in BUNDLE"));
+            } else {
+                let (video, audio) = result.unwrap();
+                let video = video.unwrap();
+                assert_eq!(video.payload_type, 102);
+                assert_eq!(video.rtx.unwrap().payload_type, 103);
+                assert_eq!(
+                    audio
+                        .unwrap()
+                        .telephone_event
+                        .map(|event| event.payload_type),
+                    (rate == 48_000).then_some(pt)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn bundle_664_rtx_collision_in_answer_preserves_both_pending_offers_for_retry() {
+    use crate::errors::WebRtcProtoError;
+
+    let (mut client, mut server) = pending_offers();
+    let answer = |rtx| {
+        recvonly_answer(
+            9,
+            9,
+            &format!("a=rtpmap:{rtx} rtx/90000\r\na=fmtp:{rtx} apt=96\r\n"),
+        )
+        .replace("SAVPF 96\r\n", &format!("SAVPF 96 {rtx}\r\n"))
+        .replace("SAVPF 111\r\n", "SAVPF 111 125\r\n")
+        .replace(
+            "a=rtpmap:111",
+            "a=rtpmap:125 telephone-event/48000\r\na=rtpmap:111",
+        )
+    };
+    let conflict = answer(125);
+    for result in [
+        apply_client_offer_answer(&mut client, &conflict),
+        apply_whep_answer(&mut server, &conflict),
+    ] {
+        assert!(matches!(result, Err(WebRtcProtoError::Negotiation(reason))
+            if reason == "conflicting payload types in BUNDLE"));
+    }
+    assert!(client.remote_ufrag.is_empty() && server.remote_ufrag.is_empty());
+    let retry = answer(97);
+    apply_client_offer_answer(&mut client, &retry).unwrap();
+    apply_whep_answer(&mut server, &retry).unwrap();
+    for (audio, video) in [(client.audio, client.video), (server.audio, server.video)] {
+        assert_eq!(audio.unwrap().telephone_event.unwrap().payload_type, 125);
+        assert_eq!(video.unwrap().rtx.unwrap().payload_type, 97);
+    }
+}
+
+#[test]
+fn bundle_664_telephone_event_cannot_alias_a_selected_fec_payload() {
+    let (_, offer) = pending_offers();
+    let mut audio = offer.audio.unwrap();
+    let video = offer.video.as_ref();
+    let red = NegotiatedVideoFec::RedUlpFec {
+        red_pt: 116,
+        ulpfec_pt: 117,
+    };
+    let audio_red = NegotiatedAudioFec { red_pt: 63 };
+    super::validate_bundle(video, Some(&audio), Some(red), Some(audio_red)).unwrap();
+    for pt in [116, 117, audio_red.red_pt] {
+        audio.telephone_event.as_mut().unwrap().payload_type = pt;
+        assert!(super::validate_bundle(video, Some(&audio), Some(red), Some(audio_red)).is_err());
+    }
 }
 
 #[test]
@@ -1556,6 +2959,7 @@ fn sdp_datachannel_zero_limit_fail_closed_attrs_unoffered_fec_and_non_colliding_
             datachannel: false,
             video_fec: true,
             audio_red: false,
+            aac: None,
         },
     )
     .unwrap();
@@ -1664,13 +3068,14 @@ fn datachannel_bundle_and_fec_offer_answer_roundtrip() {
             datachannel: true,
             video_fec: true,
             audio_red: true,
+            aac: None,
         },
     )
     .unwrap();
     assert!(
         whip_cli
             .local_sdp
-            .contains("m=application 9 UDP/DTLS/SCTP webrtc-datachannel")
+            .contains("m=application 0 UDP/DTLS/SCTP webrtc-datachannel")
     );
     assert!(whip_cli.local_sdp.contains("a=sctp-port:5000"));
     assert!(whip_cli.local_sdp.contains("a=max-message-size:"));
@@ -1749,6 +3154,86 @@ fn datachannel_bundle_and_fec_offer_answer_roundtrip() {
 }
 
 #[test]
+fn whep_hevc_keeps_rtx_or_flexfec_without_interleaving_red_repair() {
+    let answer = |role, offer_sdp: &str| {
+        negotiate_sdp(NegotiateParams {
+            role,
+            offer_sdp,
+            local_ufrag: "srvU",
+            local_pwd: "srvPassword123456789012",
+            cert_fingerprint: "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00",
+            candidate_ips: &[],
+            udp_port: 8000,
+            tcp_port: None,
+            ice_mode: IceMode::Lite,
+            has_video: true,
+            has_audio: true,
+            whep_msid: WhepMsidConfig::default(),
+        })
+        .unwrap()
+    };
+    let avc = SAMPLE_OFFER
+        .replace("a=sendonly", "a=recvonly")
+        .replace("SAVPF 96 102 103", "SAVPF 96 102 103 116 117")
+        .replace(
+            "a=rtpmap:103 rtx/90000\r\n",
+            "a=rtpmap:103 rtx/90000\r\na=rtpmap:116 red/90000\r\na=rtpmap:117 ulpfec/90000\r\n",
+        );
+    let hevc = avc.replace("H264/90000", "H265/90000").replace(
+        "a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n",
+        "",
+    );
+    let no_rtx = hevc
+        .replace("102 103 116", "102 116")
+        .replace("a=rtpmap:103 rtx/90000\r\n", "")
+        .replace("a=fmtp:103 apt=102;rtx-time=3000\r\n", "")
+        .replace("a=ssrc-group:FID 111111 222222\r\n", "")
+        .replace("a=ssrc:222222 cname:obs-client\r\n", "");
+    for (offer, rtx) in [(&hevc, Some(103)), (&no_rtx, None)] {
+        let session = answer(SessionRole::WhepPlay, offer);
+        let video = session.video.unwrap();
+        assert_eq!(video.codec, RtpVideoCodec::H265);
+        assert_eq!(video.rtx.map(|v| v.payload_type), rtx);
+        assert_eq!(session.video_fec, None);
+        assert_eq!(session.answer_sdp.contains("rtx/90000"), rtx.is_some());
+        assert!(!session.answer_sdp.contains("red/90000"));
+        assert!(!session.answer_sdp.contains("ulpfec/90000"));
+        assert!(session.answer_sdp.contains("H265/90000"));
+    }
+    let flex = hevc.replace("103 116 117", "103 116 117 118").replace(
+        "a=rtpmap:117 ulpfec/90000\r\n",
+        "a=rtpmap:117 ulpfec/90000\r\na=rtpmap:118 flexfec-03/90000\r\na=fmtp:118 repair-window=200000\r\n",
+    );
+    let session = answer(SessionRole::WhepPlay, &flex);
+    assert!(matches!(
+        session.video_fec,
+        Some(NegotiatedVideoFec::FlexFec {
+            payload_type: 118,
+            ..
+        })
+    ));
+    assert!(session.answer_sdp.contains("flexfec-03/90000"));
+    assert!(!session.answer_sdp.contains("red/90000"));
+    for session in [
+        answer(
+            SessionRole::WhipPublish,
+            &hevc.replace("a=recvonly", "a=sendonly"),
+        ),
+        answer(SessionRole::WhepPlay, &avc),
+    ] {
+        assert_eq!(
+            session.video_fec,
+            Some(NegotiatedVideoFec::RedUlpFec {
+                red_pt: 116,
+                ulpfec_pt: 117,
+            })
+        );
+        assert!(session.answer_sdp.contains("red/90000"));
+        assert!(session.answer_sdp.contains("ulpfec/90000"));
+    }
+}
+
+#[test]
 fn sdp_fail_closed_duplicates_bundle_audio_red_mid_dc_only_and_simulcast_fec_fr() {
     let fp = "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00";
     let (client, _) = pending_offers();
@@ -1817,6 +3302,7 @@ fn sdp_fail_closed_duplicates_bundle_audio_red_mid_dc_only_and_simulcast_fec_fr(
             datachannel: true,
             video_fec: false,
             audio_red: false,
+            aac: None,
         },
     )
     .unwrap();
@@ -1898,6 +3384,7 @@ fn sdp_fail_closed_duplicates_bundle_audio_red_mid_dc_only_and_simulcast_fec_fr(
             datachannel: false,
             video_fec: true,
             audio_red: false,
+            aac: None,
         },
     )
     .unwrap();
@@ -1945,6 +3432,8 @@ fn accepted_media_and_datachannel_attrs_fail_closed_and_unbundled_offer_works() 
         good.replace("a=mid:0\r\n", "a=MID:0\r\n"),
         good.replace("a=mid:1\r\n", ""),
         good.replace("a=mid:1\r\n", "a=mid:1\r\na=mid:2\r\n"),
+        good.replace("a=mid:1\r\n", "a=mid: \r\n"),
+        good.replace("a=mid:1\r\n", "a=mid:\t\r\n"),
     ] {
         let mut c = client.clone();
         let mut s = server.clone();
@@ -2016,6 +3505,7 @@ fn accepted_media_and_datachannel_attrs_fail_closed_and_unbundled_offer_works() 
         .replace("a=mid:0\r\n", "")
         .replace("a=mid:1\r\n", "");
     let ans = call_whip(&unbundled).unwrap();
+    assert_eq!(ans.local_ice.bundle_tag, "0");
     assert_eq!(ans.video.unwrap().mid, "0");
     assert_eq!(ans.audio.unwrap().mid, "1");
 }
@@ -2078,6 +3568,8 @@ fn whep_negotiates_pcmu_pcma_and_g722_without_opus_fmtp_and_accepts_static_pts()
         assert_eq!(srv_a.codec, rtp_codec);
         assert_eq!(srv_a.payload_type, pt);
         assert_eq!(srv_a.clock_rate, clock);
+        let event = srv_a.telephone_event.as_ref().unwrap();
+        assert_eq!((event.payload_type, event.clock_rate), (126, 8_000));
         assert!(
             !srv.answer_sdp.contains("useinbandfec"),
             "non-Opus SDP must not emit Opus fmtp: {}",

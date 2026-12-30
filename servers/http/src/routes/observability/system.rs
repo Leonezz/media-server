@@ -3,7 +3,8 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use observability::{ObservabilityCapabilities, ObservabilityError};
+use cluster_types::node::HttpMediaCapabilities;
+use observability::{CpuProfilingUnavailable, ObservabilityCapabilities, ObservabilityError};
 use serde::{Deserialize, Serialize};
 use yams_diagnostics::{Diagnostic, log_failure};
 
@@ -39,14 +40,7 @@ struct ServerInfoResponse {
     #[serde(flatten)]
     protocols: crate::config::ServerProtocolsInfo,
     capabilities: ObservabilityCapabilities,
-    http_media: HttpMediaCapabilities,
-}
-
-/// Route availability, independent of the caller's playback grants.
-#[derive(Serialize, Default)]
-struct HttpMediaCapabilities {
-    playback: Vec<&'static str>,
-    publish: Vec<&'static str>,
+    http_media: HttpMediaCapabilities<&'static str>,
 }
 
 fn refresh_moq_pins(ctx: &HttpServerContext, endpoint: &mut crate::config::MoqEndpointInfo) {
@@ -78,6 +72,10 @@ pub(crate) async fn serve_server_info(State(ctx): State<HttpServerContext>) -> R
         http_media
             .playback
             .extend(Protocol::PLAYBACK.map(Protocol::name));
+        if ctx.cmaf_packager.supports_clear_alternatives() {
+            // Delivery counters remain per protocol. Windows are keyed by format.
+            http_media.playback.extend(["hls-ts", "dash-isoff"]);
+        }
         http_media.publish.push("cmaf");
         if ctx.signaling.is_some() {
             http_media.playback.push("whep");
@@ -119,7 +117,7 @@ fn cpu_response(
             serde_json::json!({
                 "enabled": false,
                 "error": "cpu-stats feature is not enabled in this build",
-                "hint": "cargo build --features cpu-profiling"
+                "hint": "cargo build --features cpu-stats"
             }),
         ),
     }
@@ -177,20 +175,17 @@ pub(crate) async fn serve_cpu_profile(
             },
             _ => json_response(StatusCode::OK, report),
         },
-        Err(ObservabilityError::ProfilingDisabled) if !ctx.observability.is_active() => {
-            json_response(
-                StatusCode::NOT_IMPLEMENTED,
-                serde_json::json!({ "enabled": false, "error": "CPU profiling is disabled for this instance" }),
-            )
-        }
-        Err(ObservabilityError::ProfilingDisabled) => json_response(
-            StatusCode::NOT_IMPLEMENTED,
-            serde_json::json!({
+        Err(ObservabilityError::ProfilingUnavailable(reason)) => {
+            let mut body = serde_json::json!({
                 "enabled": false,
-                "error": "cpu-profiling feature is not enabled in this build",
-                "hint": "RUSTFLAGS=\"-C force-frame-pointers=yes\" cargo run --bin yam_server --features cpu-profiling -- --config config/config.example.ini"
-            }),
-        ),
+                "reason": reason,
+                "error": reason.to_string(),
+            });
+            if reason == CpuProfilingUnavailable::FeatureDisabled {
+                body["hint"] = "RUSTFLAGS=\"-C force-frame-pointers=yes\" cargo run --bin yam_server --features cpu-profiling -- --config config/config.example.ini".into();
+            }
+            json_response(StatusCode::NOT_IMPLEMENTED, body)
+        }
         Err(ObservabilityError::ProfilingBusy) => json_response(
             StatusCode::CONFLICT,
             serde_json::json!({

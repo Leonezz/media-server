@@ -2,11 +2,12 @@
 //! Free text, diagnostic messages and media buffers stay in the session.
 use analyzer_core::{
     AnalysisSession, ByteBacking, EntityAnchor, EvidenceFields, FieldExplanation, FrameId,
-    InspectView, LineageNode,
+    InspectView, LengthRead, LineageNode,
 };
 use serde_json::{Value, json};
 use wire_codec::{
-    BitHit, BitPos, BitSpan, Publisher, SyntaxNode, SyntaxTree, SyntaxValue, ValueKey,
+    BitHit, BitPos, BitSpan, PayloadProgress, Publisher, SyntaxNode, SyntaxTree, SyntaxValue,
+    ValueKey,
 };
 
 use super::Request;
@@ -119,7 +120,7 @@ impl<'a> Output<'a> {
             base,
             None,
             focus,
-            node.frame_id.map(|id| (view, id)),
+            Some((view, node.frame_id)),
         );
         Ok(())
     }
@@ -131,7 +132,7 @@ impl<'a> Output<'a> {
         base: Option<usize>,
         attachment: Option<Value>,
         focus: Option<BitPos>,
-        context: Option<(&InspectView, FrameId)>,
+        context: Option<(&InspectView, Option<FrameId>)>,
     ) {
         let id = self.trees.len();
         let coverage = tree.coverage();
@@ -163,6 +164,9 @@ impl<'a> Output<'a> {
         let cursor = self.request.cursor.unwrap_or(0);
         let limit = self.request.limit.unwrap_or(1000) as usize;
         let mut parent_depth = None;
+        // Bound memory by the requested page. Node ids refer to this tree only,
+        // including when its parent and a decoded attachment share the same ids.
+        let mut page = std::collections::HashMap::new();
         for node_id in tree.preorder_ids() {
             let Some(node) = tree.get(node_id) else {
                 continue;
@@ -191,7 +195,14 @@ impl<'a> Output<'a> {
             if self.matched >= cursor && self.rows.len() < limit {
                 let mut row = node_row(tree, id, node, base);
                 if self.request.explain {
+                    let context = context.and_then(|(view, anchor)| {
+                        let record = view.enclosing_sample(node.id).or(anchor)?;
+                        Some((view, record))
+                    });
                     row["explanation"] = explanation(FieldExplanation::new(node));
+                    if !tree.length_bounds.is_empty() {
+                        page.insert(node_id, self.rows.len());
+                    }
                     if let Some((view, record)) = context {
                         if let Some(clock) = view.composition_clock(self.session, record, node.id) {
                             row["explanation"]["clock"] = json!(clock);
@@ -204,6 +215,16 @@ impl<'a> Output<'a> {
                 self.rows.push(row);
             }
             self.matched += 1;
+        }
+        if !page.is_empty() {
+            for read in LengthRead::in_tree(tree) {
+                for endpoint in [read.prefix.id, read.payload.id] {
+                    if let Some(&index) = page.get(&endpoint) {
+                        self.rows[index]["explanation"]["length_bound"] =
+                            length_bound(id, read, base);
+                    }
+                }
+            }
         }
         // A transformed child owns its own buffer and coordinate system.
         // Neither the outer media base nor the outer focus carries over.
@@ -305,6 +326,22 @@ fn span(bits: BitSpan, base: Option<usize>) -> Value {
         "order":format!("{:?}",bits.bit_order)})
 }
 
+/// The other endpoint need not be on this page. Keep its identity and local
+/// position without expanding children, disclosing bytes or joining domains.
+fn length_bound(tree: usize, read: LengthRead<'_>, base: Option<usize>) -> Value {
+    let endpoint = |node: &SyntaxNode| {
+        json!({"node":node.id.0,"key":node.desc.key,"span":span(node.span,base),
+            "status":format!("{:?}",node.status)})
+    };
+    let progress = match read.progress {
+        PayloadProgress::Consumed(n) => json!({"kind":"consumed","bytes":n}),
+        PayloadProgress::ShortBy(n) => json!({"kind":"short_by","bytes":n}),
+    };
+    json!({"tree":tree,"prefix":endpoint(read.prefix),"payload":endpoint(read.payload),
+        "declared_bytes":read.declared_bytes,"available_bytes":read.available_bytes,
+        "progress":progress})
+}
+
 /// Preserve each association, including references shared by the value table
 /// and the field. A citation makes no assertion about validation coverage.
 fn explanation(reading: FieldExplanation) -> Value {
@@ -337,7 +374,48 @@ fn explanation(reading: FieldExplanation) -> Value {
         .collect::<Vec<_>>();
     json!({"key":field.key,"owner":field.owner.map(|o|o.key),"role":format!("{:?}",field.role),
         "summary":semantics.summary,"note":semantics.note,
+        "value_domain":semantics.domain.map(|d|format!("{d:?}")),
         "quantity":semantics.quantity.map(|q|format!("{q:?}")),
         "citation_policy":format!("{:?}",semantics.citation_policy),
         "table":semantics.values.map(|t|t.name),"value":value,"sources":sources})
+}
+
+#[test]
+fn negotiated_fields_keep_their_domain_with_or_without_a_static_table() {
+    use analyzer_core::{ByteSource, SessionOrigin, inspect::inspect_target_bytes};
+    use analyzer_inputs::{SessionBuilder, formats::RTSP, targets::RTP_PACKET};
+
+    // PCMU in the static profile and one unbound one-byte extension.
+    let raw = [
+        0x90, 0, 0, 1, 0, 0, 0, 7, 0, 0, 0, 9, 0xbe, 0xde, 0, 1, 0x10, 0xaa, 0, 0, 0xff,
+    ];
+    let session = SessionBuilder::new(RTSP, SessionOrigin::LiveTransport)
+        .finish(
+            ByteSource::from_bytes("rtp", raw.to_vec().into()),
+            Default::default(),
+        )
+        .unwrap();
+    let view = inspect_target_bytes(
+        &session,
+        RTP_PACKET,
+        "RTP",
+        ByteBacking::StreamSlice {
+            outer_range: 0..raw.len(),
+            layer_range: 0..raw.len(),
+        },
+        None,
+    )
+    .unwrap();
+    let explain = |path| explanation(FieldExplanation::new(view.tree.find_by_path(path).unwrap()));
+    let pt = explain("header.flags.payload_type");
+    assert_eq!(pt["value_domain"], "Negotiated");
+    assert_eq!(pt["value"]["label"], "PCMU");
+    let id = explain("header.header_extension.extension_data.entry[0].header.id");
+    assert_eq!(id["value_domain"], "Negotiated");
+    assert!(id["table"].is_null() && id["value"].is_null());
+    let payload = explain("header.header_extension.extension_data.entry[0].payload");
+    assert_eq!(payload["value_domain"], "Opaque");
+    assert!(payload["value"].is_null());
+    assert_eq!(explain("header.timestamp")["value_domain"], "Numeric");
+    assert!(explain("header.ssrc")["value_domain"].is_null());
 }

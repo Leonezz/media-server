@@ -14,7 +14,8 @@ fn receive(source: &[(&VvcAccessUnit, u32)], don: bool) -> (Vec<RtpIngestFrame>,
     } else {
         "sprop-sublayer-id=5"
     };
-    let spec = RtpTrackSpec::negotiated(RtpVideoCodec::H266, 117, 90_000, Some(fmtp)).unwrap();
+    let spec =
+        RtpTrackSpec::negotiated(RtpVideoCodec::H266, 117, 90_000, None, Some(fmtp)).unwrap();
     let mut tx = spec.packetizer(7, MTU).unwrap();
     let mut rx = receiver(&spec);
     rx.enable_packet_lineage();
@@ -264,19 +265,32 @@ fn interleaved_audio_and_reordered_vvc_preserve_a_muxable_program_clock() {
                 )
             };
             let mut original = Vec::new();
-            let mut receive = |when: u64, track: &mut RtpIngestTrackEngine, packet| {
-                let now = now + Duration::from_nanos(when);
-                let out = track.push_rtp(now, packet).unwrap();
-                assert!(out.rejected_packets.is_empty() && out.rejected_units.is_empty());
-                original.extend(out.frames.iter().map(|f| stamp(&f.frame)));
-                join.push(
-                    now,
-                    track,
-                    out,
-                    |_| ((), 0),
-                    |_, frame, ()| frames.push(frame),
-                );
-            };
+            let mut receive =
+                |when: u64, track: &mut RtpIngestTrackEngine, packet: Option<RtpTrivialPacket>| {
+                    let now = now + Duration::from_nanos(when);
+                    let eof = packet.is_none();
+                    let mut out = match packet {
+                        Some(packet) => track.push_rtp(now, packet).unwrap(),
+                        None => track.finish(),
+                    };
+                    loop {
+                        assert!(out.rejected_packets.is_empty() && out.rejected_units.is_empty());
+                        original.extend(out.frames.iter().map(|f| stamp(&f.frame)));
+                        join.begin_batch(track, &out);
+                        for item in out.frames {
+                            join.push(now, item.frame, (), 0, |_, frame, ()| frames.push(frame));
+                        }
+                        join.end_batch(track, out.more, |_, frame, ()| frames.push(frame));
+                        if !out.more {
+                            break;
+                        }
+                        out = if eof {
+                            track.finish()
+                        } else {
+                            track.resume_batch(now).unwrap()
+                        };
+                    }
+                };
             let mut audio_sample = 0u64;
             for (i, unit) in source.iter().cycle().take(24).enumerate() {
                 let at = (i as u64) * 1_000_000_000 / fps;
@@ -295,18 +309,25 @@ fn interleaved_audio_and_reordered_vvc_preserve_a_muxable_program_clock() {
                             payload: payload.clone(),
                         })
                         .unwrap();
-                    for packet in audio_tx.take_batch(16, 8192).unwrap() {
-                        receive(ts, &mut audio_rx, packet);
+                    let mut clock = Some(ts);
+                    while audio_tx.has_pending() {
+                        for packet in take_packets(&mut audio_tx, 16, 8192, clock.take()) {
+                            receive(ts, &mut audio_rx, Some(packet));
+                        }
                     }
+                    assert!(clock.is_none());
                     audio_sample += samples;
                 }
                 let rank = (i / source.len() * (source.len() + 1)) as u64
                     + u64::from(unit.picture_header().ph_pic_order_cnt_lsb);
                 for mut packet in packetize(&mut video_tx, unit, 0) {
                     packet.header.timestamp = u32::try_from(rank * 90_000 / fps).unwrap();
-                    receive(at, &mut video_rx, packet);
+                    receive(at, &mut video_rx, Some(packet));
                 }
             }
+            let end = 24 * 1_000_000_000 / fps;
+            receive(end, &mut video_rx, None);
+            receive(end, &mut audio_rx, None);
             join.finish(|_, frame, ()| frames.push(frame));
             assert!(join.poll_timeout().is_none());
             for video in [false, true] {

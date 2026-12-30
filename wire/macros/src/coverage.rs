@@ -1,18 +1,81 @@
 //! Audit the same definitions used by the derive. This intentionally visits
 //! explicit schemas in library sources, including optional feature modules.
-//! It cannot enumerate macro expansions for package-wide collision checks.
+//! Additive cfg_attr declarations are reported separately. Only rustc knows
+//! which declarations and macro expansions exist in an actual build.
 //! Per-definition checks also run at derive time on actual expansions.
 
 use std::{collections::BTreeMap, fs, path::Path, process::Command};
 
 use quote::quote;
-use syn::{Attribute, Item, Meta, Token, punctuated::Punctuated};
+use syn::{Attribute, DeriveInput, Item, Meta, Token, punctuated::Punctuated};
 
-use super::{ItemRole, parse_schema, references::FieldSource};
+use super::{
+    ItemRole, SchemaItem, parse_schema,
+    references::{Domain, FieldSource},
+};
+
+/// A table citation describes a source, not the existence of a lookup.
+/// Keep negotiated fields visible even when they also have static assignments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Category {
+    CodeWithTable,
+    CodeWithoutTable,
+    NegotiatedWithTable,
+    Negotiated,
+    Numeric,
+    Flag,
+    Bitmask,
+    Fixed,
+    Reserved,
+    Identifier,
+    Text,
+    Structure,
+    Bytes,
+    Contextual,
+    Opaque,
+    Scope,
+    Local,
+    TableCitationOnly,
+    Unclassified,
+}
+
+impl Category {
+    fn of(field: &SchemaItem) -> Self {
+        let meta = &field.metadata;
+        if field.role == ItemRole::Scope {
+            return Self::Scope;
+        }
+        if meta.is_local() {
+            return Self::Local;
+        }
+        match meta.domain() {
+            Some(Domain::Code) if meta.has_table() => Self::CodeWithTable,
+            Some(Domain::Code) => Self::CodeWithoutTable,
+            Some(Domain::Negotiated) if meta.has_table() => Self::NegotiatedWithTable,
+            Some(Domain::Negotiated) => Self::Negotiated,
+            Some(Domain::Numeric) => Self::Numeric,
+            Some(Domain::Flag) => Self::Flag,
+            Some(Domain::Bitmask) => Self::Bitmask,
+            Some(Domain::Fixed) => Self::Fixed,
+            Some(Domain::Reserved) => Self::Reserved,
+            Some(Domain::Identifier) => Self::Identifier,
+            Some(Domain::Text) => Self::Text,
+            Some(Domain::Structure) => Self::Structure,
+            Some(Domain::Bytes) => Self::Bytes,
+            Some(Domain::Contextual) => Self::Contextual,
+            Some(Domain::Opaque) => Self::Opaque,
+            None if meta.refs.cites_table() => Self::TableCitationOnly,
+            None => Self::Unclassified,
+        }
+    }
+}
 
 #[derive(Default)]
 struct Inventory {
     keys: BTreeMap<String, String>,
+    categories: BTreeMap<String, Category>,
+    conditional: Vec<Conditional>,
+    deferred: Vec<String>,
     roots: usize,
     local_roots: usize,
     fields: usize,
@@ -28,11 +91,78 @@ struct Inventory {
     problems: Vec<String>,
 }
 
+struct Conditional {
+    key: String,
+    category: Category,
+    predicate: String,
+    origin: String,
+}
+
 impl Inventory {
     fn record(&mut self, key: String, item: String) {
         if let Some(other) = self.keys.insert(key.clone(), item.clone()) {
             self.problems
                 .push(format!("{key} shared by {other} and {item}"));
+        }
+    }
+
+    // Root-level field attributes are additive. Reuse the derive parser for
+    // IDs, roles, inherited sources, and domains. Never guess a host feature
+    // set or merge mutually exclusive attributes into a single schema.
+    fn conditional_fields(&mut self, input: &DeriveInput, root: &str, direct: usize) {
+        for attr in input.attrs.iter().filter(|a| a.path().is_ident("cfg_attr")) {
+            let Ok(args) = attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+            else {
+                self.deferred.push(format!("{root}: {}", quote!(#attr)));
+                continue;
+            };
+            let mut args = args.into_iter();
+            let Some(condition) = args.next() else {
+                continue;
+            };
+            let mut expanded = input.clone();
+            for meta in args {
+                if [
+                    "wire_scope",
+                    "wire_transient",
+                    "wire_opaque",
+                    "wire_computed",
+                ]
+                .iter()
+                .any(|name| meta.path().is_ident(name))
+                {
+                    expanded.attrs.push(syn::parse_quote!(#[#meta]));
+                } else if meta.path().is_ident("wire") || meta.path().is_ident("cfg_attr") {
+                    self.deferred.push(format!("{root}: {}", quote!(#attr)));
+                }
+            }
+            if expanded.attrs.len() == input.attrs.len() {
+                continue;
+            }
+            let predicate = quote!(#condition).to_string();
+            match parse_schema(&expanded) {
+                Ok(schema) => {
+                    for field in schema.items.iter().skip(direct) {
+                        let origin = format!("{root}.{}", field.rust_ident);
+                        for problem in field
+                            .metadata
+                            .definition_problems(field.doc.as_deref(), Some(&schema.root_metadata))
+                        {
+                            self.problems
+                                .push(format!("{origin} cfg({predicate}): {problem}"));
+                        }
+                        self.conditional.push(Conditional {
+                            key: format!("{}.{}", schema.schema_key, field.key()),
+                            category: Category::of(field),
+                            predicate: predicate.clone(),
+                            origin,
+                        });
+                    }
+                }
+                Err(error) => self
+                    .problems
+                    .push(format!("{root} cfg({predicate}): {error}")),
+            }
         }
     }
 
@@ -69,6 +199,7 @@ impl Inventory {
                     .into_iter()
                     .map(|e| format!("{}::{e}", path.display())),
             );
+            self.conditional_fields(&input, &root, schema.items.len());
             let key = schema.schema_key;
             self.roots += 1;
             self.record(key.clone(), root.clone());
@@ -78,7 +209,10 @@ impl Inventory {
             for field in &schema.items {
                 self.fields += 1;
                 let name = format!("{root}.{}", field.rust_ident);
-                self.record(format!("{key}.{}", field.key()), name);
+                let field_key = format!("{key}.{}", field.key());
+                self.categories
+                    .insert(field_key.clone(), Category::of(field));
+                self.record(field_key, name);
                 match field.metadata.field_source(&schema.root_metadata) {
                     Some(FieldSource::Local) => self.local += 1,
                     Some(FieldSource::Direct) => self.direct += 1,
@@ -136,6 +270,127 @@ fn is_schema(attr: &Attribute) -> bool {
                     .last()
                     .is_some_and(|s| s.ident == "WireSchema")
             })
+}
+
+#[test]
+fn additive_cfg_attrs_are_distinct_from_direct_fields_and_build_results() {
+    let file: syn::File = syn::parse_quote! {
+        #[derive(WireSchema)]
+        #[wire(spec = A, id = "record", version = 3)]
+        #[wire_scope(payload, doc = "Payload of this record.")]
+        #[cfg_attr(all(feature = "optional", not(test)),
+            wire_scope(extra, id = "extension", doc = "Optional extension."),
+            wire_transient(kind, values = Codes, doc = "Extension type."))]
+        #[cfg_attr(feature = "alternative", wire_scope(extra, id = "extension", doc = "Alternative extension."))]
+        #[cfg_attr(feature = "nested", cfg_attr(unix, wire_scope(other)))]
+        struct Record;
+    };
+    let mut audit = Inventory::default();
+    audit.items(Path::new("example.rs"), &file.items);
+    assert!(audit.problems.is_empty(), "{:?}", audit.problems);
+    assert_eq!(audit.fields, 1);
+    assert_eq!(audit.categories["record@3.payload"], Category::Scope);
+    assert_eq!(audit.conditional.len(), 3);
+    let field = &audit.conditional[0];
+    assert_eq!(field.key, "record@3.extension");
+    assert_eq!(field.category, Category::Scope);
+    assert!(field.predicate.contains("optional"));
+    assert_eq!(audit.conditional[1].key, "record@3.kind");
+    assert_eq!(audit.conditional[1].category, Category::CodeWithTable);
+    assert_eq!(audit.conditional[2].key, field.key);
+    assert_ne!(audit.conditional[2].predicate, field.predicate);
+    assert_eq!(audit.deferred.len(), 1);
+}
+
+#[test]
+fn domains_follow_declarations_even_when_types_and_units_match() {
+    let file: syn::File = syn::parse_quote! {
+        #[derive(WireSchema)]
+        #[wire(spec = A, id = "header", version = 2)]
+        #[wire_scope(bits, doc = "Header bit fields.")]
+        #[wire_transient(mode, domain = Code, doc = "Mode code.")]
+        #[wire_transient(size, quantity = PayloadBytes, doc = "Payload byte count.")]
+        #[wire_computed(derived, local, doc = "Local projection.")]
+        #[wire_opaque(tail, doc = "Uninterpreted extension.")]
+        struct Header {
+            #[wire(values = Codes, doc = "Format code.")]
+            kind: u8,
+            #[wire(values = Profile, domain = Negotiated, doc = "Payload type.")]
+            pt: u8,
+            #[wire(domain = Negotiated, doc = "Header extension identifier.")]
+            ext: u8,
+            #[wire(table = "Table 2", doc = "Value described in a table.")]
+            cited: u8,
+            #[wire(reference(spec = B, role = value_table), doc = "Referenced value.")]
+            other: u8,
+            #[wire(unit = "ms", domain = Numeric, doc = "Duration.")]
+            duration: u8,
+            #[wire(unit = "ms", id = "raw", doc = "Clock-specific value.")]
+            clock: u8,
+        }
+    };
+    let mut audit = Inventory::default();
+    audit.items(Path::new("example.rs"), &file.items);
+    assert!(audit.problems.is_empty(), "{:?}", audit.problems);
+    assert_eq!(audit.categories.len(), 12);
+    for (key, class) in [
+        ("kind", Category::CodeWithTable),
+        ("mode", Category::CodeWithoutTable),
+        ("pt", Category::NegotiatedWithTable),
+        ("ext", Category::Negotiated),
+        ("size", Category::Numeric),
+        ("duration", Category::Numeric),
+        ("tail", Category::Opaque),
+        ("bits", Category::Scope),
+        ("derived", Category::Local),
+        ("cited", Category::TableCitationOnly),
+        ("other", Category::TableCitationOnly),
+        ("raw", Category::Unclassified),
+    ] {
+        assert_eq!(audit.categories[&format!("header@2.{key}")], class);
+    }
+}
+
+#[test]
+fn audit_and_derive_reject_tables_outside_code_and_negotiated_domains() {
+    let file: syn::File = syn::parse_quote! {
+        #[derive(WireSchema)]
+        #[wire(spec = A, values = Codes)]
+        struct Root;
+
+        #[derive(WireSchema)]
+        #[wire(spec = A)]
+        #[wire_scope(group, values = Codes, doc = "Field group.")]
+        struct Group;
+
+        #[derive(WireSchema)]
+        #[wire(spec = A, variant_scopes)]
+        enum Payload {
+            #[wire(values = Codes, doc = "Audio data.")]
+            Audio,
+        }
+
+        #[derive(WireSchema)]
+        #[wire(spec = A)]
+        struct Clock {
+            #[wire(domain = Numeric, values = Codes, doc = "Clock ticks.")]
+            ticks: u32,
+        }
+
+        #[derive(WireSchema)]
+        #[wire(spec = A)]
+        #[wire_transient(size, values = Codes, quantity = PayloadBytes, doc = "Payload size.")]
+        struct Count;
+    };
+    let mut audit = Inventory::default();
+    audit.items(Path::new("example.rs"), &file.items);
+    assert_eq!(audit.problems.len(), file.items.len());
+    assert!(audit.categories.is_empty());
+    for (item, problem) in file.items.iter().zip(audit.problems) {
+        let input: syn::DeriveInput = syn::parse2(quote!(#item)).unwrap();
+        let error = super::expand_wire_schema(&input).unwrap_err();
+        assert_eq!(problem, format!("example.rs::{}: {error}", input.ident));
+    }
 }
 
 #[test]
@@ -277,8 +532,7 @@ fn audit_requires_a_summary_for_each_field_even_with_a_documented_parent() {
     );
 }
 
-#[test]
-fn schema_ids_are_unique_and_fields_have_sources_and_summaries() {
+fn workspace_inventory() -> BTreeMap<String, Inventory> {
     // Cargo supplies the package prefixes used in generated field keys.
     // Discover new members without a second list of workspace directories.
     let output = Command::new(env!("CARGO"))
@@ -292,9 +546,7 @@ fn schema_ids_are_unique_and_fields_have_sources_and_summaries() {
         String::from_utf8_lossy(&output.stderr)
     );
     let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let mut problems = Vec::new();
-    let mut fields = 0;
-    let mut schemas = 0;
+    let mut workspace = BTreeMap::new();
     for package in metadata["packages"].as_array().unwrap() {
         let name = package["name"].as_str().unwrap();
         let dir = Path::new(package["manifest_path"].as_str().unwrap())
@@ -306,9 +558,58 @@ fn schema_ids_are_unique_and_fields_have_sources_and_summaries() {
         }
         let mut inventory = Inventory::default();
         inventory.directory(&dir);
+        workspace.insert(name.to_owned(), inventory);
+    }
+    workspace
+}
+
+#[test]
+#[ignore = "optional per-definition report, sorted by stable key"]
+fn list_field_domains() {
+    println!("# Source declarations across features, not a compiled descriptor inventory.");
+    println!(
+        "# Three-column rows are direct declarations. Top-level additive cfg_attr fields follow separately."
+    );
+    println!(
+        "# Module/item/field cfg, conditional modifiers, generated code and macro expansion require a build."
+    );
+    for (name, inventory) in workspace_inventory() {
+        assert!(
+            inventory.problems.is_empty(),
+            "{}",
+            inventory.problems.join("\n")
+        );
+        for (key, category) in inventory.categories {
+            println!("{name}/{key}\t{category:?}\t{}", inventory.keys[&key]);
+        }
+        for field in inventory.conditional {
+            println!(
+                "# conditional {name}/{} {:?} cfg({}) {}",
+                field.key, field.category, field.predicate, field.origin
+            );
+        }
+        for deferred in inventory.deferred {
+            println!("# requires expansion {deferred}");
+        }
+    }
+}
+
+#[test]
+fn schema_ids_are_unique_and_fields_have_sources_and_summaries() {
+    let mut problems = Vec::new();
+    let mut fields = 0;
+    let mut schemas = 0;
+    let mut conditional = 0;
+    let mut totals = BTreeMap::<Category, usize>::new();
+    for (name, inventory) in workspace_inventory() {
         if inventory.roots > 0 {
+            let mut counts = BTreeMap::<Category, usize>::new();
+            for category in inventory.categories.values() {
+                *counts.entry(*category).or_default() += 1;
+                *totals.entry(*category).or_default() += 1;
+            }
             eprintln!(
-                "{name}: {} schemas ({} local), {} fields ({} direct, {} inherited, {} local), {} summaries ({} stored, {} transient, {} opaque, {} scopes, {} computed)",
+                "{name}: {} schemas ({} local), {} fields ({} direct, {} inherited, {} local), {} summaries ({} stored, {} transient, {} opaque, {} scopes, {} computed), {counts:?}",
                 inventory.roots,
                 inventory.local_roots,
                 inventory.fields,
@@ -324,10 +625,14 @@ fn schema_ids_are_unique_and_fields_have_sources_and_summaries() {
             );
             fields += inventory.fields;
             schemas += inventory.roots;
+            conditional += inventory.conditional.len();
         }
         problems.extend(inventory.problems);
     }
-    eprintln!("Explicit workspace definitions: {schemas} schemas, {fields} fields");
+    eprintln!(
+        "Source declarations across features: {schemas} schemas, {fields} direct fields, {conditional} conditional additions (excludes macro expansion), {totals:?}"
+    );
     assert!(schemas > 0 && fields > 0);
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+    assert_eq!(totals.values().sum::<usize>(), fields);
 }

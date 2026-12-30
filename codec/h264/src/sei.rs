@@ -1,7 +1,7 @@
 //! AVC-specific supplemental enhancement information (H.264 Annex D).
 //! Payload boundaries and emulation prevention are handled by codec-h26x.
 
-use codec_h26x::{ClockTime, Sei, SeiError, SeiPayload, SeiReader, SeiSyntax};
+use codec_h26x::{ClockTime, Sei, SeiError, SeiPayload, SeiReader, SeiRemainder, SeiSyntax};
 use wire_codec::{
     BitCursor, FieldSpec, InspectReport, WireCodecError, WireCodecResult, WireSchema,
 };
@@ -112,6 +112,8 @@ pub struct RecoveryPoint {
     pub changing_slice_group_idc: u8,
 }
 
+const RECOVERY_POINT: u32 = 6;
+
 /// Only the parts of the SPS that determine the layout of pic_timing().
 /// Two different SPS IDs can legitimately encode the same timing syntax.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -215,7 +217,7 @@ fn decoder(
                 };
                 Payload::PictureTiming(pic_timing(b, layout)?)
             }
-            6 => Payload::RecoveryPoint(recovery_point(b)?),
+            RECOVERY_POINT => Payload::RecoveryPoint(recovery_point(b)?),
             _ => return Ok(SeiSyntax::Opaque),
         };
         Ok(SeiSyntax::Known(value))
@@ -327,6 +329,32 @@ fn recovery_point(b: &mut SeiReader<'_>) -> WireCodecResult<RecoveryPoint> {
         broken_link_flag: b.bit(f.broken_link_flag)?,
         changing_slice_group_idc: bounded(b, f.changing_slice_group_idc, 2, 2)? as u8,
     })
+}
+
+pub(crate) fn immediate_recovery<'a, S: Copy>(
+    messages: impl Iterator<Item = (S, &'a [u8])>,
+) -> Option<S> {
+    let mut recovery = None;
+    for (id, ebsp) in messages {
+        let result = codec_h26x::visit_sei(ebsp, &mut || false, |b, message| {
+            if message.kind != RECOVERY_POINT {
+                return Ok(SeiRemainder::Opaque);
+            }
+            let point = recovery_point(b)?;
+            if recovery
+                .replace((id, point))
+                .is_some_and(|(_, prev)| prev != point)
+            {
+                return Err(WireCodecError::InvalidData(
+                    "conflicting AVC recovery points",
+                ));
+            }
+            Ok(SeiRemainder::Extension)
+        });
+        result.ok()?;
+    }
+    let (source, point) = recovery?;
+    (point.recovery_frame_cnt == 0 && point.changing_slice_group_idc == 0).then_some(source)
 }
 
 #[cfg(test)]
@@ -623,6 +651,51 @@ mod tests {
         assert_eq!(offset.value, SyntaxValue::Int(1));
         assert_eq!(offset.span.effective_bits, 24);
         assert!(!tree.ebsp_escapes.is_empty());
+    }
+
+    #[test]
+    fn immediate_recovery_belongs_to_the_first_picture_and_needs_a_complete_sei() {
+        use crate::nalu::{PictureAccess, is_random_access, picture_access};
+
+        let nal = |bytes: &'static [u8]| NalUnit::decode_exact(bytes).unwrap();
+        // x264 open-gop and intra-refresh respectively, 0 and 14 frames to recovery.
+        let immediate = nal(&[6, 6, 1, 0xc4, 0x80]);
+        let gradual = nal(&[6, 6, 2, 0x1f, 0x10, 0x80]);
+        let non_idr = nal(&[0x41, 0x9a, 0x24, 0x6c]);
+        let idr = nal(&[0x65, 0x88, 0x84, 0, 0x10]);
+        // Equal declarations still have distinct physical origins. The
+        // final matching recovery point is the one retained by the reader.
+        let repeated = [&immediate, &immediate, &non_idr];
+        assert_eq!(
+            picture_access(
+                repeated
+                    .iter()
+                    .enumerate()
+                    .map(|(id, nal)| { (id, nal.header.nal_unit_type, nal.body.as_ref()) })
+            ),
+            Some(PictureAccess {
+                first_vcl: 2,
+                restart: Some(1)
+            })
+        );
+        assert!(is_random_access(&[immediate.clone(), non_idr.clone()]));
+        assert!(is_random_access(std::slice::from_ref(&idr)));
+        assert!(!is_random_access(&[non_idr.clone(), idr]));
+        assert!(!is_random_access(std::slice::from_ref(&immediate)));
+        assert!(!is_random_access(&[non_idr.clone(), immediate.clone()]));
+        assert!(!is_random_access(&[
+            immediate,
+            gradual.clone(),
+            non_idr.clone()
+        ]));
+        for prefix in [
+            gradual,
+            nal(&[6, 6, 1, 0xcc, 0x80]),       // restricted slice group
+            nal(&[6, 6, 1, 0xc4]),             // no RBSP trailing bits
+            nal(&[6, 6, 1, 0xc4, 6, 2, 0x80]), // truncated second message
+        ] {
+            assert!(!is_random_access(&[prefix, non_idr.clone()]));
+        }
     }
 
     #[test]

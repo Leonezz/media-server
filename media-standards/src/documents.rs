@@ -1,3 +1,4 @@
+pub use wire_codec::cicp::{H273_V1, H273_V4, ISO_23001_8_2016};
 use wire_codec::{DocumentKind, Publisher, Spec};
 
 macro_rules! documents {
@@ -12,7 +13,8 @@ macro_rules! documents {
                 kind: DocumentKind::$kind,
             };
         )*
-        pub const DOCUMENTS: &[&Spec] = &[$(&$name),*];
+        // The CICP definitions and their publications live below this crate.
+        pub const DOCUMENTS: &[&Spec] = &[$(&$name,)* &ISO_23001_8_2016, &H273_V1, &H273_V4];
     };
 }
 
@@ -20,7 +22,7 @@ documents! {
     (H222_0_V9, ItuT, Specification, "ITU-T H.222.0", "2023-08", "Generic coding of moving pictures and associated audio information — Systems",
         Some("https://www.itu.int/rec/T-REC-H.222.0-202308-S/en")),
     (H264_V15, ItuT, Specification, "ITU-T H.264", "2024-08", "Advanced video coding for generic audiovisual services",
-        Some("https://www.itu.int/rec/T-REC-H.264-202408-I/en")),
+        Some("https://www.itu.int/rec/T-REC-H.264-202408-S/en")),
     (H264_2026, ItuT, Specification, "ITU-T H.264", "2026-06", "Advanced video coding for generic audiovisual services",
         Some("https://www.itu.int/rec/T-REC-H.264-202606-I/en")),
     (H265_V10, ItuT, Specification, "ITU-T H.265", "2024-07", "High efficiency video coding",
@@ -29,16 +31,14 @@ documents! {
         Some("https://www.itu.int/rec/T-REC-H.265-202601-I/en")),
     (H266_V4, ItuT, Specification, "ITU-T H.266", "2026-01", "Versatile video coding",
         Some("https://www.itu.int/rec/T-REC-H.266-202601-I/en")),
-    (H273_V1, ItuT, Specification, "ITU-T H.273", "2016-12", "Coding-independent code points for video signal type identification",
-        Some("https://www.itu.int/rec/T-REC-H.273-201612-S/en")),
-    (H273_V4, ItuT, Specification, "ITU-T H.273", "2024-07", "Coding-independent code points for video signal type identification",
-        Some("https://www.itu.int/rec/T-REC-H.273-202407-I/en")),
     (H274_V4, ItuT, Specification, "ITU-T H.274", "2026-01", "Versatile supplemental enhancement information messages for coded video bitstreams",
         Some("https://handle.itu.int/11.1002/1000/16664")),
     (T35_2000, ItuT, Specification, "ITU-T T.35", "2000-02", "Procedure for the allocation of ITU-T defined codes for non-standard facilities",
         Some("https://www.itu.int/rec/T-REC-T.35-200002-I/en")),
     (G711_1988, ItuT, Specification, "ITU-T G.711", "1988", "Pulse code modulation (PCM) of voice frequencies", None),
     (G722_1988, ItuT, Specification, "ITU-T G.722", "1988", "7 kHz audio-coding within 64 kbit/s", None),
+    (ATSC_A53_3_2023, Atsc, Specification, "ATSC A/53 Part 3", "2023-02", "Service Multiplex and Transport Subsystem Characteristics",
+        Some("https://www.atsc.org/wp-content/uploads/2023/02/A53-Part-3-2023-02.pdf")),
     // This edition includes the bit-level cc_data() layout in Table 6.7.
     (ATSC_A53_4_2007, Atsc, Specification, "ATSC A/53 Part 4", "2007", "MPEG-2 Video System Characteristics",
         Some("https://www.atsc.org/wp-content/uploads/2021/04/a_53-Part-1-6-2007.pdf")),
@@ -48,6 +48,8 @@ documents! {
         None),
     (SCTE_128_1_2013, Scte, Specification, "ANSI/SCTE 128-1", "2013", "AVC Video Constraints for Cable Television Part 1: Coding",
         Some("https://webstore.ansi.org/standards/scte/ANSISCTE1282013")),
+    (ETSI_EN_300_468_V1161, Etsi, Specification, "ETSI EN 300 468", "V1.16.1", "Digital Video Broadcasting (DVB); Specification for Service Information (SI) in DVB systems",
+        Some("https://www.etsi.org/deliver/etsi_en/300400_300499/300468/01.16.01_60/en_300468v011601p.pdf")),
     (ETSI_TS_102_366_V141, Etsi, Specification, "ETSI TS 102 366", "V1.4.1", "Digital Audio Compression (AC-3, Enhanced AC-3) Standard",
         Some("https://www.etsi.org/deliver/etsi_ts/102300_102399/102366/01.04.01_60/ts_102366v010401p.pdf")),
     (ETSI_TS_103_420_V121, Etsi, Specification, "ETSI TS 103 420", "V1.2.1", "Backwards-compatible object audio carriage using Enhanced AC-3",
@@ -89,6 +91,8 @@ documents! {
         Some("https://www.iso.org/standard/79110.html")),
     (ISO_14496_15_2022, IsoIec, Specification, "ISO/IEC 14496-15", "2022", "Carriage of network abstraction layer (NAL) unit structured video in the ISO base media file format",
         Some("https://www.iso.org/standard/83336.html")),
+    (ISO_14496_15_2024, IsoIec, Specification, "ISO/IEC 14496-15", "2024", "Carriage of network abstraction layer (NAL) unit structured video in the ISO base media file format",
+        Some("https://www.iso.org/standard/89118.html")),
     (ISO_14496_30_2018, IsoIec, Specification, "ISO/IEC 14496-30", "2018", "Coding of audio-visual objects — Part 30: Timed text and other visual overlays in ISO base media file format",
         None),
     (ISO_23001_7_2023, IsoIec, Specification, "ISO/IEC 23001-7", "2023", "Common encryption in ISO base media file format files",
@@ -114,6 +118,24 @@ documents! {
         Some("https://www.mpeg.org/wp-content/uploads/mpeg_meetings/153_OnLine/w25891.zip")),
     (MPEG_W25931, Other("MPEG"), Draft, "MPEG w25931", "153", "Draft text of ISO/IEC 14496-12 8th edition FDAM 1 Tools for enhanced CMAF and DASH integration",
         Some("https://www.mpeg.org/wp-content/uploads/mpeg_meetings/153_OnLine/w25931.zip")),
+    (MP4RA_BOXES_20261120, Other("MP4RA"), Registry, "MP4RA Boxes (Atoms)", "2026-11-20", "Registered boxes (atoms)",
+        Some("https://mp4ra.org/registered-types/boxes")),
+    (MP4RA_BRANDS_20261120, Other("MP4RA"), Registry, "MP4RA Brands", "2026-11-20", "Registered brands",
+        Some("https://mp4ra.org/registered-types/brands")),
+    (MP4RA_HANDLERS_20261120, Other("MP4RA"), Registry, "MP4RA Handlers", "2026-11-20", "Registered handlers",
+        Some("https://mp4ra.org/registered-types/handlers")),
+    (MP4RA_TRACK_REFERENCES_20261120, Other("MP4RA"), Registry, "MP4RA Track References", "2026-11-20", "Registered track references",
+        Some("https://mp4ra.org/registered-types/track-references")),
+    (MP4RA_SAMPLE_GROUPS_20261120, Other("MP4RA"), Registry, "MP4RA Sample Groups", "2026-11-20", "Registered sample groups",
+        Some("https://mp4ra.org/registered-types/sample-groups")),
+    (MP4RA_SCHEMES_20261120, Other("MP4RA"), Registry, "MP4RA Protection and Restricted Schemes", "2026-11-20", "Registered protection and restricted schemes",
+        Some("https://mp4ra.org/registered-types/schemes")),
+    (MP4RA_COLOR_TYPES_20261120, Other("MP4RA"), Registry, "MP4RA Color Types", "2026-11-20", "Registered color types",
+        Some("https://mp4ra.org/registered-types/color-types")),
+    (MP4RA_AUX_INFO_TYPES_20261120, Other("MP4RA"), Registry, "MP4RA Auxiliary Information Types", "2026-11-20", "Registered auxiliary information types",
+        Some("https://mp4ra.org/registered-types/aux-info-types")),
+    (MP4RA_OBJECT_TYPES_20261120, Other("MP4RA"), Registry, "MP4RA Object Types", "2026-11-20", "Registered object type indications and stream types",
+        Some("https://mp4ra.org/registered-types/object-types")),
     (MP4RA_CODECS_20261227, Other("MP4RA"), Registry, "MP4RA Codecs", "2026-12-27", "Registered sample entry codes",
         Some("https://mp4ra.org/registered-types/codecs")),
     (MP4RA_SAMPLE_ENTRY_BOXES_20261227, Other("MP4RA"), Registry, "MP4RA Sample Entry Boxes", "2026-12-27", "Registered boxes in sample entries",
@@ -234,6 +256,8 @@ documents! {
         None),
     (VSF_TR_06_1, Other("VSF"), Specification, "VSF TR-06-1", "2020-06", "Reliable Internet Stream Transport (RIST) Protocol Specification — Simple Profile",
         None),
+    (AACS_BD_PRERECORDED_0953, Other("AACS LA"), Specification, "AACS BD Pre-recorded Book", "0.953", "Advanced Access Content System (AACS) Blu-ray Disc Pre-recorded Book",
+        Some("https://aacsla.com/wp-content/uploads/2019/02/AACS_Spec_BD_Prerecorded_Final_0_953.pdf")),
     (VSF_TR_06_2, Other("VSF"), Specification, "VSF TR-06-2", "2023-08", "Reliable Internet Stream Transport (RIST) Protocol Specification — Main Profile",
         None),
 
@@ -241,6 +265,14 @@ documents! {
     // A table using a registry can cover a subset of the registered code points.
     (IANA_MEDIA_TYPES, Iana, Registry, "IANA Media Types", "2026-12-22", "Media Types",
         Some("https://www.iana.org/assignments/media-types/media-types.xhtml")),
+    (IANA_HTTP3_PARAMETERS, Iana, Registry, "IANA HTTP/3 Parameters", "2023-06-13", "Hypertext Transfer Protocol version 3 (HTTP/3)",
+        Some("https://www.iana.org/assignments/http3-parameters/")),
+    (IANA_ICE, Iana, Registry, "IANA ICE", "2021-01-19", "Interactive Connectivity Establishment (ICE)",
+        Some("https://www.iana.org/assignments/ice/ice.xhtml")),
+    (IANA_SDP_PARAMETERS, Iana, Registry, "IANA SDP Parameters", "2026-10-28", "Session Description Protocol (SDP) Parameters",
+        Some("https://www.iana.org/assignments/sdp-parameters/sdp-parameters.xhtml")),
+    (IANA_SCTP_PARAMETERS, Iana, Registry, "IANA SCTP Parameters", "2026-11-10", "Stream Control Transmission Protocol (SCTP) Parameters",
+        Some("https://www.iana.org/assignments/sctp-parameters/sctp-parameters.xhtml")),
     (IANA_STUN_PARAMETERS, Iana, Registry, "IANA STUN Parameters", "2024-12-20", "Session Traversal Utilities for NAT (STUN) Parameters",
         Some("https://www.iana.org/assignments/stun-parameters/stun-parameters.xhtml")),
     (IANA_PROTOCOL_NUMBERS, Iana, Registry, "IANA Protocol Numbers", "2026-03-09", "Assigned Internet Protocol Numbers",

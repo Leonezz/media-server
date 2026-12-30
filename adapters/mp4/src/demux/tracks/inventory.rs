@@ -2,13 +2,18 @@
 //! or descriptions to be playable. The caller owns the raw index.
 use bytes::Bytes;
 use codec_av2::assembly::Av2TemporalUnit;
+use codec_common::video::{ParameterEffect, ParameterEvent, ParameterPhase, ParameterSetsRef};
+use codec_h264::slice::AvcParameterSets;
+use codec_hevc::slice::HevcParameterSets;
 use media_core::{
     MediaFrame,
     sample::{SamplePayload, SampleSource, SourceSpan},
 };
 use mp4_formats::boxes::{Av2AlphaRole, MovieBox, TrackBox};
 
-use super::{SampleUse, SelectedTrack, decode_description, record_spans, track_defaults};
+use super::{
+    SampleContext, SampleEvidence, SelectedTrack, decode_description, record_spans, track_defaults,
+};
 use crate::{
     errors::{Mp4AdapterError, Mp4AdapterResult},
     fragment::TrackFragmentDefaults,
@@ -39,6 +44,135 @@ pub struct InterpretedSample {
     pub configuration: Option<(SampleSource, MediaFrame)>,
     pub source: SampleSource,
     pub frame: MediaFrame,
+    /// Present for avc3 and hev1, including samples with no changes.
+    pub parameters: Option<SampleParameters>,
+}
+
+/// A committed codec operation. Ordinals identify the original NAL, even
+/// when the codec processes dependencies in a different order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParameterChange {
+    pub phase: ParameterPhase,
+    pub ordinal: usize,
+    pub effect: ParameterEffect,
+}
+
+/// Copy-on-write tables captured at an actual codec boundary.
+#[derive(Clone)]
+pub enum ParameterSnapshot {
+    Avc(AvcParameterSets),
+    Hevc(HevcParameterSets),
+}
+
+/// The selected decoder record has its own ordinal space and evidence
+/// budget. Its operations may already be indexed on a physical config frame.
+#[derive(Clone)]
+pub struct DescriptionParameters {
+    pub snapshot: ParameterSnapshot,
+    pub changes: Vec<ParameterChange>,
+    pub omitted: usize,
+}
+
+/// What the adapter did with the decoder record at the picture boundary.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InbandConfigOutcome {
+    /// No new record was built. Some dependencies may still be pending.
+    #[default]
+    NoCandidate,
+    /// A complete record matched the active one, settling pending inputs.
+    Unchanged,
+    /// A different record started a new configuration generation.
+    Published,
+}
+
+/// One successful sample's parameter decisions, scoped by its SampleSource.
+/// An absent snapshot means the corresponding boundary made no change.
+#[derive(Clone, Default)]
+pub struct SampleParameters {
+    /// Previous state was discarded on a description switch or after loss.
+    pub reset: bool,
+    pub inband_config: InbandConfigOutcome,
+    /// Prefix and tail operations in codec order, excluding initialization.
+    pub changes: Vec<ParameterChange>,
+    /// Trailing operations omitted from changes. Snapshots remain complete.
+    pub omitted: usize,
+    /// Earlier phases still have complete provenance even if a later phase
+    /// exceeded the operation budget.
+    pub first_omitted_phase: Option<ParameterPhase>,
+    /// Actual initialization from the selected description, including startup.
+    pub description: Option<DescriptionParameters>,
+    /// Earliest physical parameter NAL in the tail, including omitted events.
+    pub first_tail_ordinal: Option<usize>,
+    /// State visible to this picture, including any previous deferred update.
+    pub current: Option<ParameterSnapshot>,
+    /// State after the picture, applicable only to subsequent samples.
+    pub deferred: Option<ParameterSnapshot>,
+}
+
+impl SampleParameters {
+    /// Each description and each sample has an independent decision budget.
+    pub const MAX_CHANGES: usize = 4096;
+
+    /// No decision or boundary to add to a sparse history. The enclosing
+    /// sample still came through the in-band parameter interpreter.
+    pub fn is_empty(&self) -> bool {
+        !self.reset
+            && self.inband_config == InbandConfigOutcome::NoCandidate
+            && self.changes.is_empty()
+            && self.omitted == 0
+            && self.first_omitted_phase.is_none()
+            && self.description.is_none()
+            && self.first_tail_ordinal.is_none()
+            && self.current.is_none()
+            && self.deferred.is_none()
+    }
+
+    pub(super) fn record(&mut self, event: ParameterEvent<'_>) {
+        match event {
+            ParameterEvent::Change {
+                phase,
+                ordinal,
+                effect,
+            } => {
+                if phase == ParameterPhase::Tail {
+                    // The codec may install an SPS before an earlier PPS.
+                    let first = self.first_tail_ordinal.get_or_insert(ordinal);
+                    *first = (*first).min(ordinal);
+                }
+                if self.changes.len() < Self::MAX_CHANGES {
+                    self.changes.push(ParameterChange {
+                        phase,
+                        ordinal,
+                        effect,
+                    });
+                } else {
+                    self.first_omitted_phase.get_or_insert(phase);
+                    self.omitted += 1;
+                }
+            }
+            ParameterEvent::Snapshot { phase, sets } => {
+                let snapshot = match sets {
+                    ParameterSetsRef::Avc(sets) => ParameterSnapshot::Avc(sets.clone()),
+                    ParameterSetsRef::Hevc(sets) => ParameterSnapshot::Hevc(sets.clone()),
+                };
+                match phase {
+                    ParameterPhase::Description => {
+                        // from_config_with closes initialization before any
+                        // sample operation. Move the journal, including gaps,
+                        // so the first sample starts with its full budget.
+                        self.description = Some(DescriptionParameters {
+                            snapshot,
+                            changes: std::mem::take(&mut self.changes),
+                            omitted: std::mem::take(&mut self.omitted),
+                        });
+                        self.first_omitted_phase = None;
+                    }
+                    ParameterPhase::Prefix => self.current = Some(snapshot),
+                    ParameterPhase::Tail => self.deferred = Some(snapshot),
+                }
+            }
+        }
+    }
 }
 
 impl SampleInterpreter {
@@ -245,16 +379,15 @@ impl SampleInterpreter {
         let mut candidate = self.track.clone();
         // Container declarations are kept separately, never promoted to
         // codec evidence. Use exactly the player's validated sample mapping.
-        let mut visual_error = None;
+        let mut evidence = SampleEvidence::default();
         let (config, frames) = candidate.build_frame(
             raw,
             sample,
-            SampleUse::Inspect {
-                visual_error: &mut visual_error,
-            },
             timeline_shift_ns,
-            None,
-            false,
+            SampleContext {
+                inspection: Some(&mut evidence),
+                ..Default::default()
+            },
         )?;
         let frame = frames.into_iter().next().ok_or_else(|| {
             Mp4AdapterError::InvalidSampleTable("sample produced no frames".into())
@@ -266,10 +399,11 @@ impl SampleInterpreter {
         });
         self.track = candidate;
         Ok(InterpretedSample {
-            visual_error,
+            visual_error: evidence.visual_error,
             configuration,
             source,
             frame,
+            parameters: evidence.parameters,
         })
     }
 }

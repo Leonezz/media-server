@@ -195,7 +195,7 @@ Full 模式的[会话专用 TURN 套接字](../../servers/webrtc/src/session.rs)
 
 **MoQ 连接回收**　给 `EndpointFeedback` 和任务完成结果关联连接代次，在交给 Endpoint 之前丢弃旧代事件。路由暂时拥塞不归还名额。发生上游 EOF、panic 或 abort 时，监督者检查连接是否仍存活。确认原连接已销毁且缺少正常终结事件时，按 QUIC 的释放契约完成一次清理。迟到的 Drained 与任务回收按同一代次去重，防止复用的连接句柄被误删。
 
-**独立二进制**　[STUN 包装层](../../stun_server/src/lib.rs) 和 [TURN 包装层](../../turn_server/src/lib.rs) 目前在 stop 分支丢弃 run Future，运行错误只写日志。[TURN 入口](../../src/turn_server.rs) 在绑定前就输出 running。改为各自准备、等待就绪、带停止信号运行并返回 Result。共用轻量生命周期原语，不引入媒体服务依赖。
+**独立二进制**　[STUN 包装层](../../stun_server/src/lib.rs)、[TURN 包装层](../../turn_server/src/lib.rs)、Agent 和 Scheduler 共用[服务入口](../../src/service.rs)。入口先监听停止信号，再轮询服务。收到停止请求后取消 `CancellationToken`，等待服务完成清理并根据结果决定退出码。信号监听失败也会触发清理，清理期间的附加错误单独记录。
 
 ### 5.3 客户端工厂只复用拨号部分
 
@@ -205,7 +205,9 @@ HTTP 后端选择、RTSP 传输回退、RTMP 握手和 ICE 候选选择留给调
 
 ## 6. 退出、失败回滚与超时
 
-[当前应用](../../yam_server/src/lib.rs) 给协议与中心顺序退出共用 5 秒。某个协议耗完预算时，中心可能直接进入强制中止。目标使用一个总截止时间，给中心、观测和最后的回收预留时间。启动失败与运行退出共用同一套收尾规则，只处理本代实际取得的资源。
+Media Server、Agent、Scheduler、STUN 和 TURN 共用[宿主信号源](../../src/shutdown.rs)。Unix 监听 `SIGINT` 和 `SIGTERM`，其他平台监听 Ctrl+C。嵌入式宿主调用 [`app_run(config, shutdown)` 或 `app_run_with_observability(config, hub, shutdown)`](../../yam_server/src/lib.rs) 时自行传入 `Future<Output = std::io::Result<()>>`。启动与运行期间持续轮询同一个停止请求，库不安装进程信号处理器。
+
+媒体服务在 5 秒总预算内给协议分配最多 4 秒，至少为中心保留最后 1 秒。提前结束的阶段把剩余时间留给后续清理。启动失败与运行退出都只清理本代实际取得的资源。
 
 | 顺序 | 必须执行的操作 | 此时仍需保留的依赖 |
 | --- | --- | --- |
@@ -215,7 +217,7 @@ HTTP 后端选择、RTSP 传输回退、RTMP 握手和 ICE 候选选择留给调
 | 4. 完成观测 | 结算最后一批资源，排空本实例输出，宿主决定是否关闭共享导出器 | 宿主 Runtime 和日志 |
 | 5. 报告结果 | 返回主要终止原因、附加清理错误与尚未确认的资源 | 宿主决定退出码或是否创建新实例 |
 
-- 例如总预算 5 秒，协议最迟第 2.5 秒升级为强停，第 3 秒停止等待协议回收，给中心、观测与最终结算留出 2 秒。每阶段都要同时限定优雅退出和强停后等待的时间，提前完成则立即进入下一阶段。具体数值由负载测试决定。停服重复触发不能延长期限。
+- 协议和中心各自从本阶段预算中预留 100 毫秒，用于中止并回收超时任务。重复触发停服不能延长期限。
 - `JoinSet` 由直接拥有任务的上级持有。超时后调用 [abort_all](https://docs.rs/tokio/latest/tokio/task/struct.JoinSet.html#method.abort_all) 并继续收取退出结果。先让下级有机会回收自己的任务，上级最后才中止失去响应的下级。上层持有跨阶段的派生任务完成记录。父任务退出不能证明子任务已结束。到阶段截止时仍未确认的子任务留在记录里，继续中心收尾，最终截止仍未确认则报告 `Incomplete`。仅丢弃 [JoinHandle](https://docs.rs/tokio/latest/tokio/task/struct.JoinHandle.html) 会让任务继续运行。不能在 Drop 里派生无人管理的清理任务。
 - 显式停服并等待完成，才能确认资源回收。宿主直接丢弃运行 Future 时，Guard 同步使发现失效并触发子级停止，无法在 Drop 内承诺排空。任务长期不让出执行权、阻塞工作未返回或中心已故障时，报告未确认的部分，禁止输出正常停服。宿主未确认资源回收前不能推断原端口已可复用。
 - 扩展 [AppError](../../yam_server/src/errors.rs)，保留服务身份、代次、失败阶段、错误来源和清理报告。服务提前正常返回、panic、入口永久故障、明确停服和截止时间到达分别记录。保持第一项致命故障，后续关闭错误追加。禁止在诊断中输出凭据、私钥或原始请求。

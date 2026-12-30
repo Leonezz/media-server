@@ -93,6 +93,11 @@ pub enum Mp4AdapterError {
     )]
     MissingMoof,
 
+    #[error(
+        "MP4 layout requires random access ({layout}). Use a file path or stream fragmented MP4"
+    )]
+    SeekRequired { layout: &'static str },
+
     #[error("invalid fragmented MP4 stream: {0}")]
     InvalidFragment(String),
 
@@ -129,8 +134,14 @@ pub enum Mp4AdapterError {
     #[error("no supported video or audio tracks found in MP4 file")]
     NoSupportedTracks,
 
+    #[error("MP4 {kind} sample has no track configuration")]
+    MissingTrackConfiguration { kind: &'static str },
+
     #[error("requested track_id {0} was not found in MP4 moov")]
     TrackNotFound(u32),
+
+    #[error("MP4 track {0} contains no samples")]
+    EmptyTrack(u32),
 
     #[error("video sample entry changed after the track was committed")]
     VideoConfigurationChanged,
@@ -140,6 +151,19 @@ pub enum Mp4AdapterError {
 
     #[error("unsupported MP4 codec or track configuration: {0}")]
     UnsupportedCodec(String),
+
+    #[error("incompatible {box_type} brands for ISO BMFF live DASH MPEG audio")]
+    DashAudioBrand {
+        box_type: mp4_formats::fourcc::FourCC,
+    },
+
+    #[error(
+        "track {track_id} description {description_index} conflicts with the DASH MPEG audio declaration"
+    )]
+    DashAudioDescription {
+        track_id: u32,
+        description_index: usize,
+    },
 
     #[error("unsupported mp4a objectTypeIndication {oti:#04x}")]
     UnsupportedEsdsObjectType { oti: u8 },
@@ -251,6 +275,7 @@ impl Diagnostic for Mp4AdapterError {
             Self::AudioConfigMismatch { codec } => reason!("mp4.audio_config_mismatch", codec),
             Self::MissingMoov => reason!("mp4.missing_moov"),
             Self::MissingMoof => reason!("mp4.missing_moof"),
+            Self::SeekRequired { layout } => reason!("mp4.seek_required", layout),
             Self::InvalidFragment(_) => reason!("mp4.invalid_fragment"),
             Self::TruncatedBox { offset, buffered } => {
                 reason!("mp4.truncated_box", offset, buffered)
@@ -272,7 +297,11 @@ impl Diagnostic for Mp4AdapterError {
                 reason!("mp4.track_handler_mismatch", track_id, expected)
             }
             Self::NoSupportedTracks => reason!("mp4.no_supported_tracks"),
+            Self::MissingTrackConfiguration { kind } => {
+                reason!("mp4.missing_track_configuration", kind)
+            }
             Self::TrackNotFound(track_id) => reason!("mp4.track_not_found", track_id),
+            Self::EmptyTrack(track_id) => reason!("mp4.empty_track", track_id),
             Self::UnsupportedEsdsObjectType { oti } => {
                 reason!("mp4.unsupported_esds_object_type", oti)
             }
@@ -288,6 +317,15 @@ impl Diagnostic for Mp4AdapterError {
                 grouping_type = grouping_type.to_be_u32()
             ),
             Self::UnsupportedCodec(_) => reason!("mp4.unsupported_codec"),
+            Self::DashAudioBrand { box_type } => {
+                reason!("mp4.dash_audio_brand", box_type = box_type.to_be_u32())
+            }
+            Self::DashAudioDescription {
+                track_id,
+                description_index,
+            } => {
+                reason!("mp4.dash_audio_description", track_id, description_index)
+            }
             Self::VideoConfigurationChanged => reason!("mp4.video_configuration_changed"),
             Self::AudioConfigurationChanged => reason!("mp4.audio_configuration_changed"),
             Self::NonLocalData { track_id, index } => {

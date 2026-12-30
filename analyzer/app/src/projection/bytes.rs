@@ -59,6 +59,9 @@ pub struct ByteProjection {
     pub alternative: Option<ByteDomain>,
     pub source: ByteSource,
     segments: Arc<[Segment]>,
+    // Usually both domains are monotonic. Interleaved HTTP response bytes
+    // can precede the end of a box that completed earlier in media order.
+    by_display: Option<Arc<[usize]>>,
 }
 
 impl ByteProjection {
@@ -71,13 +74,33 @@ impl ByteProjection {
                 local: 0..display.len(),
                 display,
             }]),
+            by_display: None,
+        }
+    }
+
+    fn received(source: ByteSource, segments: Arc<[Segment]>) -> Self {
+        let by_display = (!segments.is_sorted_by_key(|s| s.display.start)).then(|| {
+            let mut order: Vec<_> = (0..segments.len()).collect();
+            order.sort_unstable_by_key(|&i| segments[i].display.start);
+            order.into()
+        });
+        Self {
+            domain: ByteDomain::Received,
+            alternative: Some(ByteDomain::Media),
+            source,
+            segments,
+            by_display,
         }
     }
 
     pub fn to_local(&self, byte: usize) -> Option<usize> {
-        let part = self
-            .segments
-            .get(self.segments.partition_point(|p| p.display.end <= byte))?;
+        let index = match &self.by_display {
+            Some(order) => {
+                *order.get(order.partition_point(|&i| self.segments[i].display.end <= byte))?
+            }
+            None => self.segments.partition_point(|p| p.display.end <= byte),
+        };
+        let part = self.segments.get(index)?;
         Some(part.local.start + byte.checked_sub(part.display.start)?)
     }
 
@@ -92,7 +115,7 @@ impl ByteProjection {
         let first = self
             .segments
             .partition_point(|p| p.local.end <= field.start);
-        self.segments[first..]
+        let mut ranges: Vec<_> = self.segments[first..]
             .iter()
             .take_while(|s| s.local.start < field.end)
             .filter_map(|s| {
@@ -103,7 +126,11 @@ impl ByteProjection {
                 let start = s.display.start + (part.start - s.local.start);
                 Some(start..start + part.len())
             })
-            .collect()
+            .collect();
+        if self.by_display.is_some() {
+            ranges.sort_unstable_by_key(|r| r.start);
+        }
+        ranges
     }
 
     /// A gap in a field never absorbs framing. Preserve even a one-byte split.
@@ -149,6 +176,7 @@ impl SessionState {
                 alternative: None,
                 source: self.session.source.clone(),
                 segments: Arc::from([]),
+                by_display: None,
             },
         }
     }
@@ -209,12 +237,7 @@ impl SessionState {
                                 display: s.wire,
                             })
                             .collect();
-                        return ByteProjection {
-                            domain: ByteDomain::Received,
-                            alternative: Some(ByteDomain::Media),
-                            source: rx,
-                            segments,
-                        };
+                        return ByteProjection::received(rx, segments);
                     }
                     projection.alternative = Some(ByteDomain::Received);
                 }
@@ -225,15 +248,15 @@ impl SessionState {
                     && let Some(source) = session.wire_stream(dir) =>
             {
                 let mut projection = ByteProjection::contiguous(dir.into(), source, range.clone());
-                if let Some(media) = session
+                if let Some(wire) = session
                     .transport_event(*transport_id)
                     .and_then(|e| e.wire.as_ref())
-                    .and_then(|h| h.media_range())
+                    .filter(|w| w.media_spans().next().is_some())
                 {
                     if requested == Some(ByteDomain::Media) {
-                        let segments = session
-                            .wire_media_spans(media)
-                            .into_iter()
+                        let segments = wire
+                            .media_spans()
+                            .flat_map(|(_, media)| session.wire_media_spans(media))
                             .filter(|s| s.record == *transport_id)
                             .map(|s| Segment {
                                 local: s.wire.start - range.start..s.wire.end - range.start,
@@ -245,6 +268,7 @@ impl SessionState {
                             alternative: Some(dir.into()),
                             source: session.source.clone(),
                             segments,
+                            by_display: None,
                         };
                     }
                     projection.alternative = Some(ByteDomain::Media);
@@ -335,5 +359,39 @@ impl SessionState {
             return effects;
         }
         vec![]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interleaved_wire_lookup_keeps_both_offset_orders_and_excludes_framing() {
+        let projection = ByteProjection::received(
+            ByteSource::from_bytes("Wire Rx", Vec::from(*b"#cd##abef").into()),
+            Arc::new([
+                Segment {
+                    local: 0..2,
+                    display: 5..7,
+                },
+                Segment {
+                    local: 2..4,
+                    display: 1..3,
+                },
+                Segment {
+                    local: 4..6,
+                    display: 7..9,
+                },
+            ]),
+        );
+        for (local, byte) in [5, 6, 1, 2, 7, 8].into_iter().enumerate() {
+            assert_eq!(projection.to_display(local), Some(byte));
+            assert_eq!(projection.to_local(byte), Some(local));
+        }
+        for byte in [0, 3, 4, 9] {
+            assert_eq!(projection.to_local(byte), None);
+        }
+        assert_eq!(projection.display_ranges(1..5), [1..3, 6..7, 7..8]);
     }
 }

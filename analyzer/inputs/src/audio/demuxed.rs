@@ -185,7 +185,7 @@ pub(super) fn opus(
     }
 }
 
-pub(super) fn fixed(
+pub(super) fn inband(
     provider: &Binding,
     config: Option<&AudioConfig>,
     data: Option<&Bytes>,
@@ -197,7 +197,10 @@ pub(super) fn fixed(
         Ok(info) => {
             record.rate = info.rate;
             record.channels = info.channels.into();
-            record.damaged = config.is_some_and(|c| !c.same_decoder_config(&info.config));
+            record.damaged = config.is_some_and(|c| match c {
+                AudioConfig::Eac3(_) => !c.matches_inband(&info.config),
+                _ => !c.same_decoder_config(&info.config),
+            });
             record.duration_ms = record
                 .duration_ms
                 .or_else(|| Some(i64::from(info.samples * 1000 / info.rate)));

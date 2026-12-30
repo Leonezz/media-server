@@ -45,15 +45,20 @@ impl TextInspect for RedFmtp {
                 if idx as usize >= MAX_RED_BLOCKS {
                     return Err(RtpError::FecPacket("RED fmtp exceeds MAX_RED_BLOCKS"));
                 }
-                let pt = c.try_map_uint_str(Self::F.encodings, part, |s| {
-                    let v: u8 = s
-                        .parse()
-                        .map_err(|_| RtpError::FecPacket("invalid RED fmtp payload type"))?;
-                    if v > 127 {
-                        return Err(RtpError::FecPacket("RED payload type must be 0..=127"));
-                    }
-                    Ok((u64::from(v), v))
-                })?;
+                let pt = c.try_map_checked_uint_str(
+                    Self::F.encodings,
+                    part,
+                    |s| {
+                        s.parse::<u8>()
+                            .map_err(|_| RtpError::FecPacket("invalid RED fmtp payload type"))
+                    },
+                    |v| {
+                        if v > 127 {
+                            return Err(RtpError::FecPacket("RED payload type must be 0..=127"));
+                        }
+                        Ok(v)
+                    },
+                )?;
                 encodings.push(pt);
                 idx += 1;
             }
@@ -275,7 +280,9 @@ pub fn wrap_red_packet(
         RedPacket::encode_blocks(redundant, primary.header.payload_type(), &primary.payload)?;
     let mut header = primary.header.clone();
     header.set_payload_type(red_pt);
-    Ok(RtpTrivialPacket::new(header, payload))
+    // RED changes the payload length. Re-aligning it would change the P bit
+    // or trailer of the primary packet used for FEC.
+    Ok(RtpTrivialPacket::new(header, payload).with_padding(primary.padding_len()))
 }
 
 /// Redundant RFC 2198 block tuple `(payload_type, timestamp_offset, payload)`.
@@ -299,7 +306,10 @@ pub fn unwrap_red_packet(
         .into_iter()
         .map(|b| (b.pt, b.timestamp_offset.unwrap_or(0), b.payload))
         .collect();
-    Ok((RtpTrivialPacket::new(header, primary.payload), redundant))
+    Ok((
+        RtpTrivialPacket::new(header, primary.payload).with_padding(red_pkt.padding_len()),
+        redundant,
+    ))
 }
 
 #[cfg(test)]
@@ -307,7 +317,56 @@ mod tests {
     use wire_codec::{BitHit, BitPos, TextInspect, WireDecode, WireInspect};
 
     use super::*;
-    use crate::header::RtpHeaderBuilder;
+    use crate::header::{ONE_BYTE_EXTENSION_PROFILE, RtpHeaderBuilder, RtpHeaderExtension};
+
+    #[test]
+    fn red_wire_roundtrip_preserves_primary_padding_and_packet_bytes() {
+        let audio_history: &[(u8, u16, &[u8])] = &[(111, 960, b"prev")];
+        let data = Bytes::from_static(b"abcdefg");
+        for (primary_pt, red_pt, history, overhead) in
+            [(96u8, 116u8, &[][..], 1usize), (111, 63, audio_history, 9)]
+        {
+            let red_pt = PayloadType::try_from(red_pt).unwrap();
+            let extension = RtpHeaderExtension::try_new(
+                ONE_BYTE_EXTENSION_PROFILE,
+                Bytes::from_static(&[0x31, 1, 2, 0]),
+            )
+            .unwrap();
+            let header = RtpHeaderBuilder::new(PayloadType::try_from(primary_pt).unwrap())
+                .marker(true)
+                .sequence_number(42)
+                .timestamp(9_000)
+                .ssrc(7)
+                .extension(extension)
+                .build();
+            for len in 4..=7 {
+                for padding in [None, Some(0), Some(1), Some(5)] {
+                    let mut primary = RtpTrivialPacket::new(header.clone(), data.slice(..len));
+                    if let Some(count) = padding {
+                        primary = primary.with_padding(count);
+                    }
+                    let original = primary.encode_to_bytes().unwrap();
+                    let red = wrap_red_packet(&primary, red_pt, history).unwrap();
+                    let wire = red.encode_to_bytes().unwrap();
+                    assert_eq!(wire[0], original[0]);
+                    assert_eq!(wire.len(), original.len() + overhead);
+                    let received = RtpTrivialPacket::decode_exact(wire).unwrap();
+                    assert_eq!(received.padding_len(), primary.padding_len());
+                    let (media, blocks) = unwrap_red_packet(&received).unwrap();
+                    assert_eq!(blocks.len(), history.len());
+                    for ((pt, offset, bytes), &(want_pt, want_offset, want_bytes)) in
+                        blocks.iter().zip(history)
+                    {
+                        assert_eq!(
+                            (*pt, *offset, bytes.as_ref()),
+                            (want_pt, want_offset, want_bytes)
+                        );
+                    }
+                    assert_eq!(media.encode_to_bytes().unwrap(), original);
+                }
+            }
+        }
+    }
 
     #[test]
     fn red_packet_roundtrip_inspect_and_bounds() {

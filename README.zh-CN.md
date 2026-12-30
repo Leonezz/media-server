@@ -13,6 +13,7 @@
 | 你想做什么？ | 从哪个工具开始？ |
 | --- | --- |
 | 接收摄像头或编码器的推流，保留原始编码，分发给浏览器和播放器 | [YAMS Server](#yams-server) · `yam_server`（可选用 [Studio 控制台](#yams-studio)） |
+| 在两个节点间验证 RTMP 推流与 HTTP-FLV 播放调度 | [集群调度 POC](docs/reference.md#集群调度-poc) · 从源码构建 `yam_agent` 和 `yam_scheduler` |
 | 用文件推流、录制直播，或在 CI 里验证多种推拉流组合 | [YAMS Client](#yams-client) · `yam_client` |
 | 对照同一时刻的时序、参考画面、码流和声音 | [YAMS Analyzer](#yams-analyzer) · 桌面应用 |
 | 在终端里逐帧检查、抓取直播或生成 JSON 诊断报告 | [yams-probe](#yams-probe) · CLI 和 TUI |
@@ -32,6 +33,8 @@
 ```
 
 本机 Agent 可以通过 `GET /rest/v1/node` [读取节点状态](docs/reference.md#节点状态与实时同步)，或通过 `GET /rest/v1/node/watch` 订阅发布、订阅数与中继任务的实时变化。
+
+在本机验证调度链路时，先执行 `cargo build -p yams --bin yam_server --bin yam_agent --bin yam_scheduler`，安装 FFmpeg 后运行 `python3 tests/cluster_poc.py`。每个 Agent 通过 HTTP 自动发现媒体端口，客户端向调度器获取地址后直连选中的媒体服务器。调度器没有鉴权，仅限可信测试网络。
 
 <a id="yams-studio"></a>
 
@@ -55,6 +58,10 @@ Studio 是 YAMS Server 的浏览器控制台。服务启动后，在同一台电
 <summary>测试 WebRTC、离线试用 Client 或检查已有直播地址</summary>
 
 保持服务端运行，执行 `./yam_client --format json matrix --ingest whip --egress whep` 验证 WebRTC 推拉流。追加 `--include-advanced` 还会测试 Simulcast 切层、ICE 重启、ICE over TCP 和 MoQ FETCH。
+
+MoQ 推流端、服务端和播放端请一起升级。Rust 与 Studio 改用 MSF `draft-02` 目录、`initRef` 初始化引用和有序增量，拒绝旧的数字版本 1。目录格式与 FETCH 互通范围见[技术参考](docs/reference.md)。
+
+排查 MoQ 直播拉流时，先看矩阵中每个用例的 `playback.moq.setup_progress`，再用 `stats.video_frames` 和 `stats.audio_frames` 确认媒体是否到达。收发字节包含握手和控制报文。矩阵还会检查合成源的轨内 PTS 回退和较旧组的迟到对象丢弃数 `playback.moq.late_objects`。
 
 在本机生成合计 60 帧的音视频。JSON 报告中的 `frames_forwarded` 应为 60。
 
@@ -138,6 +145,7 @@ HTTP 和 HTTPS 地址需要显式指定协议。拉流时还可按实际情况�
 ```sh
 ./yams-probe doctor train-passage.mp4 --format json
 ./yams-probe inspect train-passage.mp4 --frame 453
+./yams-probe query units train-passage.mp4 --record 453 --format json
 ./yams-probe extract train-passage.mp4 --start 428 --end 570 --output train-clip.mp4
 ```
 
@@ -189,13 +197,15 @@ MoQ 使用 MOQT-23、MSF-02 轨道目录和 LOC-05 媒体对象。原生 QUIC �
 
 在[服务端的 Studio 控制台](#yams-studio)中，可以查看 RTMP 和 RTSP 会话、生成客户端命令，通过 WHIP 推流，上传 CMAF 分片 MP4。推拉 MoQ 流需要浏览器支持上述 WebTransport 特性和相应的 WebCodecs 编码器或解码器。播放器支持 WHEP 选层，以及 HTTP-FLV、HTTP-fMP4、HLS 和 DASH 播放。
 
-**Server 重新封装已编码的媒体帧，不做转码。** HLS 和 DASH 复用同一组 CMAF 分片。能否播放取决于目标协议、容器和播放器是否都支持源编码。以列车样片为例，HTTP-fMP4 可以保留 H.264 和 AAC 两轨。WHEP 音频使用 Opus，因此播放同一来源时只有视频。
+**Server 重新封装已编码的媒体帧，不做转码。** 列车样片经 HTTP-fMP4 可以保留 H.264 和 AAC 两轨。若 WHEP 播放器只为音频提供 Opus，播放这份样片时只有视频。原生 WHIP 和 WHEP 两端还可以协商参数匹配的 AAC-LC。浏览器互通建议使用 Opus。
 
-项目支持 H.264、HEVC、VP8、VP9 和 AV1 视频，各链路按封装支持 AAC、Opus、MP3 和 AC-3 音频。Analyzer 还能打开 MP4、FLV、IVF、MP3、AC-3 和本地 HLS/DASH 录制等[文件和裸码流](docs/reference.md#analyzer)。
+HLS 和 DASH 默认共享 CMAF 分片窗口。明文流含 MP3 时，可单独请求 MPEG-TS 播放列表 `index-ts.m3u8` 或 ISO BMFF 清单 `manifest-isoff.mpd`。这两个入口都提供完整分片，选用前请确认播放器支持源编码。
+
+项目支持 H.264、HEVC、VP8、VP9 和 AV1 视频，各链路按封装支持 AAC、Opus、MP3、AC-3 和 E-AC-3 音频。Analyzer 还能打开 MP4、FLV、IVF、MP3、AC-3、E-AC-3 和本地 HLS/DASH 录制等[文件和裸码流](docs/reference.md#analyzer)。
 
 | 视频 | 接入与分发 | Analyzer 输入与限制 |
 | --- | --- | --- |
-| H.266 / VVC | 单层 VVC 可通过 RTSP 推拉，支持 RTP 交织收发。也可用 SRT 或 RIST（Simple 和 Main）传输 MPEG-TS。用 `push --source ts` 或 `pipe --in-format ts` 读取录像，录制选 `.ts`。MPEG-TS 支持用多个 PID 传输不同时间层。客户端也能从外部 HLS 媒体清单拉取 TS 分片和低延迟部分分片。 | 可预览 Annex B、MPEG-TS 和 RTSP 抓取中受支持的画面。测试样本覆盖单色、4:2:0、4:2:2 和 4:4:4 各自的 8、10、12 位组合。MP4 和 Matroska 仅提供轨道与样本信息。 |
+| H.266 / VVC | 单层 VVC 可通过 RTSP 推拉，支持 RTP 交织收发。也可用 SRT 或 RIST（Simple 和 Main）传输 MPEG-TS。用 `push --source ts` 或 `pipe --in-format ts` 读取录像，录制选 `.ts`。MPEG-TS 支持用多个 PID 传输不同时间层。客户端也能从外部 HLS 媒体清单拉取 TS 分片和低延迟部分分片。服务端用 `index-ts.m3u8` 向兼容播放器提供 TS 分片。 | 可预览 Annex B、MPEG-TS 和 RTSP 抓取中受支持的画面。测试样本覆盖单色、4:2:0、4:2:2 和 4:4:4 各自的 8、10、12 位组合。MP4 和 Matroska 仅提供轨道与样本信息。 |
 | AV2（[实验性 MP4 封装](docs/reference.md#av2-isobmff)） | 将 MP4 或明确指定解码时序的 `AV02` IVF 中的一条纹理流通过 CMAF 发布，用 HTTP-fMP4、HLS 或 DASH 拉流。同一时间单元内的嵌入层共用一个时间戳。HLS 和 DASH 所选清单条目的编码声明必须与视频轨匹配。 | 可打开带长度前缀的 OBU 流、`AV02` IVF 以及使用 `av02` 或 `au02` 的 MP4/fMP4。可预览受支持的 8 位或 10 位单色、4:2:0、4:2:2 和 4:4:4 码流，包括多个扩展层和嵌入层。按显示事件查看时会应用胶片颗粒。Analyzer 可预览带内嵌透明度层或独立透明度轨的 MP4。导出 MP4 片段时可保留受支持的多层样本。若透明度来自关联轨，会同时保留两条轨道。 |
 
 项目尚未取得 ISO/IEC 14496-15:2024 正文，暂不支持将 VVC 封装到 MP4 或从 MP4 解码 VVC。YAMS 尚未采用 AV2 的 RTP 载荷标准。

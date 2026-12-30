@@ -7,7 +7,7 @@ mod streams;
 mod tests;
 mod upstream;
 
-use super::delivery::Live;
+use super::delivery::{Live, UpstreamUpdate};
 use super::*;
 use handoff::Handoff;
 pub(super) use handoff::OfferBudget;
@@ -15,7 +15,7 @@ use moq_formats::{
     primitives::{GroupId, ObjectId, SubgroupId},
     transport::messages::{PublishRequest, RequestUpdateMessage, SubscribeRequest},
 };
-use moq_proto::moqt_engine::{DeliveryTimeouts, ObjectDelivery};
+use moq_proto::moqt_engine::{DeliveryTimeouts, ForwardingDeadlines, ObjectDelivery};
 use streams::{Close, Forward, Inputs, Origin, Outputs, Subgroup};
 
 pub(super) struct Publication {
@@ -55,9 +55,39 @@ impl SourceScope {
 }
 
 enum SourcePhase {
-    Subscribing(Deadline),
+    Subscribing(Deadline, GroupRequests),
     Confirming(Snapshot, Deadline),
     Established(Snapshot),
+}
+
+/// §9.19.19. Coalesce demand per publisher. An accepted control update and
+/// a group being produced are independent events, possibly in either order.
+#[derive(Default)]
+pub(super) struct GroupRequests {
+    outstanding: Option<u64>,
+    queued: Option<u64>,
+}
+
+impl GroupRequests {
+    fn queue(&mut self, request: Option<u64>) {
+        if request > self.outstanding {
+            self.queued = self.queued.max(request);
+        }
+    }
+
+    fn sent(&mut self, request: u64) {
+        self.outstanding = Some(request);
+        if self.queued <= self.outstanding {
+            self.queued = None;
+        }
+    }
+}
+
+struct PendingUpdate {
+    change: UpstreamUpdate,
+    // Assigned by the session only after send_request_update commits.
+    id: Option<RequestId>,
+    deadline: Deadline,
 }
 
 struct Snapshot {
@@ -65,7 +95,8 @@ struct Snapshot {
     properties: Properties,
     summary: TrackPropertySummary,
     settings: SubscriptionSettings,
-    resuming: Option<Deadline>,
+    groups: GroupRequests,
+    updating: Option<PendingUpdate>,
 }
 
 impl Snapshot {
@@ -86,12 +117,43 @@ impl Snapshot {
             properties,
             summary,
             settings,
-            resuming: None,
+            groups: GroupRequests::default(),
+            updating: None,
         })
     }
 
     fn unrestricted(&self) -> bool {
         !self.settings.paused && self.settings.filter == LocationFilter::None
+    }
+
+    fn observe_largest(&mut self, at: Location) {
+        if self.largest.is_none_or(|old| at.group > old.group) {
+            self.groups.outstanding = None;
+            // A now-stale upgrade must not mask a fresh zero while the
+            // response to our previous REQUEST_UPDATE is still in flight.
+            self.groups.queued = self.groups.queued.filter(|&n| n == 0 || n > at.group.0);
+        }
+        self.largest = self.largest.max(Some(at));
+    }
+
+    fn next_update(&mut self) -> Option<UpstreamUpdate> {
+        if self.updating.is_some() {
+            return None;
+        }
+        let group = self.groups.queued.take().filter(|&n| {
+            self.summary.dynamic_groups && (n == 0 || self.largest.is_none_or(|at| n > at.group.0))
+        });
+        let change = if self.unrestricted() {
+            UpstreamUpdate::NewGroup(group?)
+        } else {
+            UpstreamUpdate::Resume(group)
+        };
+        self.updating = Some(PendingUpdate {
+            change,
+            id: None,
+            deadline: Deadline::now() + TIMEOUT,
+        });
+        Some(change)
     }
 }
 
@@ -113,7 +175,6 @@ pub(super) struct Reader {
     pub(super) watch: Option<Key>,
     pub(super) settings: SubscriptionSettings,
     pub(super) grant: Grant,
-    priority: SubscriberPriority,
     include_properties: bool,
     explicit_order: bool,
     fill: Option<Fill>,
@@ -126,6 +187,7 @@ enum ReaderPhase {
     Waiting {
         deadline: Deadline,
         rendezvous: bool,
+        new_group: Option<u64>,
     },
     Offered {
         deadline: Deadline,
@@ -138,29 +200,29 @@ enum ReaderPhase {
 #[derive(Clone, Copy)]
 struct Fill {
     settings: FillSettings,
-    priority: SubscriberPriority,
+    explicit_order: bool,
     timeout: Option<Duration>,
 }
 
-fn priority(params: &[Param]) -> Option<SubscriberPriority> {
+fn explicit_order(params: &[Param]) -> bool {
+    params.iter().any(|p| matches!(p, Param::GroupOrder(_)))
+}
+
+fn new_group(params: &[Param]) -> Option<u64> {
     params.iter().find_map(|param| match param {
-        Param::SubscriberPriority(value) => Some(*value),
+        Param::NewGroupRequest(value) => Some(*value),
         _ => None,
     })
 }
 
-fn fill(
-    settings: SubscriptionSettings,
-    priority_default: SubscriberPriority,
-    params: &[Param],
-) -> Option<Fill> {
+fn fill(settings: SubscriptionSettings, params: &[Param]) -> Option<Fill> {
     let nested = params.iter().find_map(|p| match p {
         Param::FillParameters(nested) => Some(nested.as_slice()),
         _ => None,
     })?;
     Some(Fill {
         settings: settings.fill(Some(nested))?,
-        priority: priority(nested).unwrap_or(priority_default),
+        explicit_order: explicit_order(nested),
         timeout: nested.iter().find_map(|p| match p {
             Param::FillTimeout(d) => Some(*d),
             _ => None,
@@ -171,12 +233,10 @@ fn fill(
 impl Reader {
     fn new(track: FullTrackName, grant: Grant, params: &[Param], phase: ReaderPhase) -> Self {
         let settings = SubscriptionSettings::from_parameters(params);
-        let priority = priority(params).unwrap_or_default();
         Self {
             track,
             watch: None,
             grant,
-            priority,
             settings,
             phase,
             streams: Outputs::default(),
@@ -184,8 +244,8 @@ impl Reader {
             include_properties: !params
                 .iter()
                 .any(|p| matches!(p, Param::IncludeProperties(false))),
-            explicit_order: params.iter().any(|p| matches!(p, Param::GroupOrder(_))),
-            fill: fill(settings, priority, params),
+            explicit_order: explicit_order(params),
+            fill: fill(settings, params),
         }
     }
 
@@ -326,9 +386,24 @@ impl Router {
             return self.reject(key, None, Code::DoesNotExist, "no matching publisher");
         }
         let name = request.track;
+        // A second publisher can be behind the largest group already known
+        // for this track. Do not ask that publisher for a stale group either.
+        let new_group = new_group(&request.parameters).filter(|&group| {
+            group == 0
+                || !self.sources.iter().any(|(key, source)| {
+                    scope.includes(*key)
+                        && source.track == name
+                        && !source.grant.is_expired()
+                        && source
+                            .usable()
+                            .and_then(|state| state.largest)
+                            .is_some_and(|at| at.group.0 >= group)
+                })
+        });
         let phase = ReaderPhase::Waiting {
             deadline: Deadline::now() + if rendezvous { timeout } else { TIMEOUT },
             rendezvous,
+            new_group,
         };
         self.readers.insert(
             key,
@@ -358,6 +433,13 @@ impl Router {
                 && let Ok(summary) = TrackPropertySummary::parse(&properties)
             {
                 reader.settings.order = summary.default_group_order;
+                // The track preference is only known at acceptance. A nested
+                // GROUP_ORDER overrides it for this fill alone (§§3.4, 9.19.8).
+                if let Some(fill) = &mut reader.fill
+                    && !fill.explicit_order
+                {
+                    fill.settings.order = reader.settings.order;
+                }
             }
             if !reader.include_properties {
                 properties.clear();
@@ -416,7 +498,7 @@ impl Router {
                 filter: LocationFilter::AbsoluteRange { start, end },
                 ..fill.settings
             };
-            self.fill(key, parent, frozen, fill.priority, fill.timeout);
+            self.fill(key, parent, frozen, fill.timeout);
         }
     }
 
@@ -443,7 +525,6 @@ impl Router {
             return;
         };
         reader.grant = grant;
-        reader.priority = priority(&update.parameters).unwrap_or(reader.priority);
         reader.settings = reader.settings.updated(&update);
         reader.delivery = reader.delivery.updated(&update.parameters);
         if update
@@ -453,14 +534,20 @@ impl Router {
         {
             *range = SubscriptionRange::new(reader.settings.filter, largest);
         }
-        let fill = fill(reader.settings, reader.priority, &update.parameters);
+        let fill = fill(reader.settings, &update.parameters);
         let expiry = reader.grant.expires_at;
+        let request_group = new_group(&update.parameters)
+            .filter(|&n| n == 0 || largest.is_none_or(|at| n > at.group.0))
+            .map(|group| (reader.track.clone(), group));
         self.send_until(
             parent.peer,
             Action::Update(parent.id, key.id, largest),
             expiry,
         );
         self.start_fill(key, parent, fill, largest);
+        if let Some((track, group)) = request_group {
+            self.connect_with_request(&track, Some((parent, group)));
+        }
     }
 
     pub(super) fn receive(&mut self, key: Key, event: ObjectEvent) {
@@ -475,19 +562,21 @@ impl Router {
             return;
         };
         let limit = state.summary.max_cache_duration;
-        let (forward, properties) = match track.cache.inspect(&event, None, limit, Instant::now()) {
+        let now = Instant::now();
+        let (forward, properties) = match track.cache.inspect(&event, None, limit, now) {
             Ok(forward) => forward,
             Err(_) => return self.malformed(&name),
         };
         match event {
+            ObjectEvent::Started { location } => state.observe_largest(location),
             ObjectEvent::Live {
                 object,
                 stream_id,
                 header_received_at,
-                ..
+                received_at,
             } => {
                 if object.status == moq_formats::transport::data_streams::ObjectStatus::Normal {
-                    state.largest = state.largest.max(Some(object.location));
+                    state.observe_largest(object.location);
                 }
                 // Even a duplicate advances its own upstream predecessor. It
                 // never takes ownership of a reader's current output stream.
@@ -528,28 +617,48 @@ impl Router {
                 if !forward {
                     return;
                 }
+                // Cache duration starts at the first byte, independently of
+                // header completion and the reader's delivery deadlines.
+                let start_by = limit.and_then(|duration| received_at.checked_add(duration));
+                let stale = start_by.is_some_and(|end| end <= now);
                 self.distribute(&name, Some(key), |reader, range| {
                     let plan = match segment {
                         Some(segment) => {
-                            reader.streams.route(segment, range, reader.settings.paused)
+                            reader
+                                .streams
+                                .route(segment, range, stale || reader.settings.paused)
                         }
-                        None => (!reader.settings.paused
+                        None => (!stale
+                            && !reader.settings.paused
                             && range.permits(object.location, object.location))
                         .then_some(Forward::Send),
                     };
                     let send = || {
                         Live::Object(
                             object.clone(),
-                            reader.priority,
+                            reader.settings.priority,
                             reader.settings.order,
                             reader.grant.expires_at,
-                            publisher.limited_by(reader.delivery).object_deadline(
-                                header_received_at,
-                                matches!(object.delivery, ObjectDelivery::Datagram { .. }),
-                            ),
+                            ForwardingDeadlines {
+                                start_by,
+                                finish_by: publisher.limited_by(reader.delivery).object_deadline(
+                                    header_received_at,
+                                    matches!(object.delivery, ObjectDelivery::Datagram { .. }),
+                                ),
+                            },
                         )
                     };
-                    let reset = |group| Live::Boundary(group, None, Some(Reset::Cancelled));
+                    let reset = |group| {
+                        Live::Boundary(
+                            group,
+                            None,
+                            Some(if stale {
+                                Reset::DeliveryTimeout
+                            } else {
+                                Reset::Cancelled
+                            }),
+                        )
+                    };
                     match plan {
                         Some(Forward::Send) => [Some(send()), None],
                         Some(Forward::Restart(group)) => [Some(reset(group)), Some(send())],

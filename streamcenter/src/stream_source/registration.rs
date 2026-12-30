@@ -5,13 +5,13 @@ use crate::{
     delivery::{self, ReplayCursor},
     errors::{StreamCenterError, StreamCenterResult},
     events::{
-        Registration, ResourceOwner, StreamDescription, SubscribeCondition, SubscribeRequest,
-        Subscription,
+        Registration, RegistrationLayer, ResourceOwner, StreamDescription, SubscribeCondition,
+        SubscribeRequest, Subscription,
     },
     stream_center::{Charged, CleanupTicket, Dispatch, charge_reply},
 };
 use std::sync::{Arc, Weak};
-use stream_types::{SubscriptionId, TrackState};
+use stream_types::{LayerSelection, SubscriptionId, TrackState};
 
 impl StreamSource {
     pub(super) fn describe(
@@ -87,7 +87,6 @@ impl StreamSource {
             }
         };
         let snapshot = view.snapshot();
-        let rid = view.rid.map(str::to_owned);
         if let Some(plan) = &negotiation {
             plan.validate(&snapshot, view.rid)?;
         }
@@ -96,6 +95,11 @@ impl StreamSource {
             .unwrap_or_else(|| delivery::default_policy(&request.protocol));
         let mut replay = ReplayCursor::new(self.sequence);
         view.replay(&options, policy, &mut replay)?;
+        let initial_layer = match options.layer() {
+            LayerSelection::Auto => RegistrationLayer::Auto(view.rid.map(str::to_owned)),
+            LayerSelection::Fixed(rid) => RegistrationLayer::Fixed(rid.clone()),
+        };
+        let rid = initial_layer.resolved();
         let started = replay.has_keyframe();
         let video = options.tracks().video() && snapshot.video != TrackState::Absent;
         let announced_video = video && (rid.is_some() || snapshot.video.codec().is_some());
@@ -122,9 +126,9 @@ impl StreamSource {
             play_protocol: request.protocol,
             layer_state: SubscriberLayerState {
                 preferred_layer: options.preferred_layer().map(str::to_owned),
-                active_layer: rid.clone().filter(|_| started),
-                pending_layer: rid.clone().filter(|_| !started),
-                codec: rid.as_ref().and_then(|_| snapshot.video.codec()),
+                active_layer: rid.filter(|_| started).map(str::to_owned),
+                pending_layer: rid.filter(|_| !started).map(str::to_owned),
+                codec: rid.and_then(|_| snapshot.video.codec()),
                 ..Default::default()
             },
             options,
@@ -148,7 +152,7 @@ impl StreamSource {
             &self.subscribers,
         );
         if announced_video && !started {
-            self.request_keyframe(rid.clone());
+            self.request_keyframe(rid.map(str::to_owned));
         }
         let data_rx = self
             .data_hub
@@ -163,7 +167,7 @@ impl StreamSource {
             control: self.subscriber_control_sender.clone(),
             tracks: self.observe_tracks(),
             snapshot,
-            selected_layer: rid,
+            initial_layer,
             available_layers: if self.request.track_ids.simulcast_rids.is_empty() {
                 let layers = self.timeline.layers.ordered();
                 if layers.len() > 1 { layers } else { Vec::new() }

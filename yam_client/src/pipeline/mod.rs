@@ -27,38 +27,118 @@ pub(crate) fn validate_timeout(name: &str, duration: Duration) -> ClientResult<(
     })
 }
 
-/// Keep loopback WebRTC endpoints on loopback sockets while binding non-loopback
-/// targets to active host interfaces (avoiding Linux `EINVAL` when sending from
-/// `127.0.0.1` to a LAN or remote address).
-pub(crate) fn configure_webrtc_interfaces(
-    mut config: webrtc_client::client::WebRtcClientConfig,
-    raw_url: &str,
-) -> webrtc_client::client::WebRtcClientConfig {
-    let Ok(url) = url::Url::parse(raw_url) else {
-        return config;
-    };
-    let Some(host) = url.host_str() else {
-        return config;
-    };
-    if host.eq_ignore_ascii_case("localhost") {
-        return config;
-    }
-    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
-        let canonical = ip.to_canonical();
-        if canonical.is_loopback() {
-            if canonical.is_ipv6() {
-                config.bind_address = canonical;
-                config.candidate_ips = vec![canonical];
-            }
-            return config;
-        }
-    }
-    config.with_auto_host_interfaces()
-}
 use sinks::{
     recording::{PreparedRecording, publish_recordings},
     stats::StatsSnapshot,
 };
+
+fn webrtc_track_detail(report: &webrtc_client::WebRtcSessionReport) -> serde_json::Value {
+    use client_utils::sink::RtpSync;
+    let sync = report.rtp_sync.map(|sync| match sync {
+        RtpSync::Waiting => serde_json::json!({ "state": "waiting" }),
+        RtpSync::Aligned {
+            audio_minus_video_ns,
+        } => serde_json::json!({
+            "state": "aligned", "audio_minus_video_ns": audio_minus_video_ns,
+        }),
+        RtpSync::Fallback { reason } => serde_json::json!({
+            "state": "fallback", "reason": reason.as_str(),
+        }),
+    });
+    let layer = |progress: webrtc_client::client::WhepLayerProgress| {
+        serde_json::json!({
+            "started": progress.started,
+            "confirmed": progress.confirmed,
+            "video_delivered": progress.video_delivered,
+        })
+    };
+    let mut detail = serde_json::json!({
+        "webrtc_sync": sync,
+        "rtp_sequence_gaps": report.rtp_sequence_gaps,
+        "webrtc_layers": {
+            "fixed": layer(report.fixed_layer),
+            "auto": layer(report.auto_layer),
+        },
+        "webrtc_ice": {
+            "restarts_started": report.ice_restarts_started,
+            "restarts": report.ice_restarts,
+            "restarts_renominated": report.ice_restarts_renominated,
+            "restarts_video_delivered": report.ice_restarts_video_delivered,
+            "selected_pair": report.selected_ice_pair.map(|p| serde_json::json!({
+                "transport": p.transport,
+                "family": p.family,
+                "local_type": p.local_type,
+                "remote_type": p.remote_type,
+                "nominated": p.nominated,
+            })),
+        },
+        "webrtc_tracks": {
+            "offered": report.offered,
+            "selected": report.selected(),
+            "codecs": {
+                "video": report.video_codec.map(|c| c.as_sdp_name()),
+                "audio": report.audio_codec.map(|c| c.as_sdp_name()),
+            },
+            "received": report.received,
+            "packetized": report.packetized,
+            "omitted": report.omitted(),
+        }
+    });
+    if report.rtp_sequence_gaps != 0 {
+        let track = |gaps: webrtc_client::engine::RtpGapSummary| {
+            serde_json::json!({
+                "events": gaps.events,
+                "last": gaps.last.map(|gap| serde_json::json!({
+                    "expected": gap.expected,
+                    "received": gap.received,
+                })),
+            })
+        };
+        detail["webrtc_rtp_gaps"] = serde_json::json!({
+            "audio": track(report.audio_rtp_gaps),
+            "video": track(report.video_rtp_gaps),
+        });
+    }
+    detail
+}
+
+/// Keep setup distinct from delivery. The latter includes initialization
+/// records and only the downstream statistics identify actual media samples.
+fn moq_detail(report: &moq_client::MoqSessionReport) -> serde_json::Value {
+    use moq_client::engine::MoqSetupProgress;
+    let progress = match report.setup_progress {
+        MoqSetupProgress::BeforeSession => "before_session",
+        MoqSetupProgress::Connecting => "connecting",
+        MoqSetupProgress::QuicConnected => "quic_connected",
+        MoqSetupProgress::TransportReady => "transport_ready",
+        MoqSetupProgress::SetupComplete => "setup_complete",
+        MoqSetupProgress::CatalogReceived => "catalog_received",
+        MoqSetupProgress::Subscribed => "subscribed",
+        MoqSetupProgress::PublishReady => "publish_ready",
+        MoqSetupProgress::FetchReady => "fetch_ready",
+    };
+    let first_late_object = report.first_late_object.map(|late| {
+        serde_json::json!({
+            "track": late.track.map_or("unknown", |kind| kind.track_name()),
+            "alias": late.alias.0,
+            "group": late.location.group.0,
+            "subgroup": late.subgroup.map(|id| id.0),
+            "object": late.location.object.0,
+            "newer_group": late.newer_group.0,
+        })
+    });
+    serde_json::json!({
+        "moq": {
+            "setup_progress": progress,
+            "late_objects": report.late_objects,
+            "first_late_object": first_late_object,
+            "bytes_sent": report.bytes_sent,
+            "bytes_received": report.bytes_received,
+            "frames_delivered": report.frames_delivered,
+            "frames_published": report.frames_published,
+        }
+    })
+}
 
 /// Measured summary emitted by the input source driver.
 ///
@@ -225,7 +305,7 @@ fn with_controls<T, C>(
     // Pin once per session, before building the scheduler future. Keeping
     // a large protocol future inline in each select branch can exhaust a
     // worker's stack during nested SDP and codec parsing in debug builds.
-    let mut session = Box::pin(session);
+    let session = Box::pin(session);
     async move {
         if controls.is_empty() {
             drop(tx);
@@ -249,11 +329,18 @@ fn with_controls<T, C>(
                 }
             }
         };
-        tokio::select! {
-            biased;
-            result = &mut session => result,
-            () = schedule => session.await,
-        }
+        with_control_schedule(session, schedule).await
+    }
+}
+
+async fn with_control_schedule<T>(
+    mut session: std::pin::Pin<Box<impl Future<Output = T>>>,
+    schedule: impl Future<Output = ()>,
+) -> T {
+    tokio::select! {
+        biased;
+        result = &mut session => result,
+        () = schedule => session.await,
     }
 }
 

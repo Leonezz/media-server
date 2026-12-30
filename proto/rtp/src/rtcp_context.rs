@@ -11,7 +11,7 @@ use rtp_formats::rtcp::{
 use utils::random::{random_u32, uniform_random_f64};
 
 use crate::{
-    clock::ClockAnchor,
+    clock::{ClockAnchor, SenderClock},
     errors::{RtpSessionError, RtpSessionResult},
     participant::RtpParticipant,
     rtcp_observer::RtcpObserver,
@@ -29,6 +29,7 @@ pub struct PreparedReport {
 pub struct RtcpContext {
     ssrc: u32,
     anchor: ClockAnchor,
+    pub(crate) sender_clock: Option<SenderClock>,
     tp: Instant,
     tn: Instant,
     pmembers: u64,
@@ -152,6 +153,7 @@ impl RtcpContext {
         let mut ctx = RtcpContext {
             ssrc,
             anchor,
+            sender_clock: None,
             tp: anchor.mono,
             tn: anchor.mono,
             pmembers: 0,
@@ -196,6 +198,7 @@ impl RtcpContext {
     ) {
         self.ssrc = ssrc.unwrap_or_else(random_u32);
         self.anchor = anchor;
+        self.sender_clock = None;
         self.tp = anchor.mono;
         self.pmembers = 1;
         // Clamp `rtcp_bw >= 1` so low SDP `b=AS:` values never divide by zero.
@@ -243,6 +246,19 @@ impl RtcpContext {
     ) -> RtpSessionResult<PreparedReport> {
         self.prune_timed_out_participants(now, jitter);
         let packet = self.generate_rtcp_compound_packet(now, false, None, extra)?;
+        Ok(self.snapshot_report(packet, jitter))
+    }
+
+    pub(crate) fn prepare_bye(
+        &self,
+        now: Instant,
+        reason: Option<String>,
+    ) -> RtpSessionResult<PreparedReport> {
+        let packet = self.generate_rtcp_compound_packet(now, true, reason, Vec::new())?;
+        Ok(self.snapshot_report(packet, 1.0))
+    }
+
+    fn snapshot_report(&self, packet: RtcpCompoundPacket, jitter: f64) -> PreparedReport {
         let intervals = self
             .participants
             .iter()
@@ -250,11 +266,11 @@ impl RtcpContext {
             .take(31)
             .map(|(&ssrc, p)| (ssrc, p.report_interval()))
             .collect();
-        Ok(PreparedReport {
+        PreparedReport {
             packet,
             intervals,
             jitter,
-        })
+        }
     }
 
     pub(crate) fn finish_report(&mut self, report: PreparedReport, now: Instant, sent: bool) {
@@ -263,6 +279,14 @@ impl RtcpContext {
             return;
         }
         self.commit_sent(&report.packet, now, report.jitter);
+        // A previously prepared RR can complete after the first RTP write.
+        // It cannot satisfy a pending synchronization report.
+        if self.sr_tx_count == 0
+            && self.sender_clock.is_some()
+            && self.self_participant().is_some_and(|p| p.is_sender())
+        {
+            self.request_initial_sr(now);
+        }
         for (ssrc, interval) in report.intervals {
             if let Some(p) = self.participants.get_mut(&ssrc) {
                 p.commit_interval(interval);
@@ -300,6 +324,10 @@ impl RtcpContext {
     #[inline]
     pub fn poll_timeout(&self) -> Instant {
         self.tn
+    }
+
+    pub(crate) fn request_initial_sr(&mut self, now: Instant) {
+        self.tn = self.tn.min(now);
     }
 
     #[inline]
@@ -535,9 +563,15 @@ impl RtcpContext {
                 p_self.first_rtp_sent_timestamp_rtp(),
             )
         {
-            let elapsed_secs = now.saturating_duration_since(first_at).as_secs_f64();
-            let delta_ticks = (elapsed_secs * (self.rtp_clockrate as f64)) as u64;
-            let rtp_timestamp = first_rtp.wrapping_add(delta_ticks as u32);
+            let rtp_timestamp = match self.sender_clock {
+                Some(clock) => clock.timestamp_at(now, self.rtp_clockrate),
+                None => rtp_formats::packet::packetizer::rtp_timestamp_from_pts_ns(
+                    now.saturating_duration_since(first_at).as_nanos() as u64,
+                    0,
+                    u64::from(first_rtp),
+                    self.rtp_clockrate,
+                ),
+            };
             builder = builder.packet(RtcpPacket::SenderReport(
                 self.generate_sender_report(rtp_timestamp, now)?,
             ));

@@ -15,8 +15,11 @@ use std::{
 };
 
 use observability::ObservabilityHub;
-use rtp_adapter::{RtpEgressTrackEngine, sdp::RtpTrackSpec};
-use rtp_session::{clock::ClockAnchor, track_engine::RtpTrackEngine};
+use rtp_adapter::RtpEgressTrackEngine;
+use rtp_session::{
+    clock::{ClockAnchor, SenderTimeline, local_cname},
+    track_engine::RtpTrackEngine,
+};
 use sdp_formats::{
     attributes::{fmtp::FormatParameters, rtpmap::RtpMap},
     session::SDPMediaType,
@@ -335,6 +338,7 @@ impl MulticastRegistry {
                 negotiation,
                 options,
                 tracks: prepared_tracks,
+                timeline: SenderTimeline::default(),
                 shutdown: self.shutdown.clone(),
             };
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -524,22 +528,16 @@ fn prepare_broadcaster_tracks(
 ) -> RtspServerResult<Vec<BroadcasterTrack>> {
     let now = Instant::now();
     let anchor = ClockAnchor::now();
+    let cname = local_cname();
     let mut out = Vec::with_capacity(specs.len());
     for ((spec, assign), sock) in specs.iter().zip(assignments).zip(sockets) {
-        let packetizer = RtpTrackSpec::negotiated(
-            spec.rtpmap
-                .encoding_name
-                .parse::<rtp_formats::payload_types::RtpCodec>()?,
-            spec.rtpmap.payload_type,
-            spec.rtpmap.clock_rate as u32,
-            spec.fmtp.as_ref().map(|f| f.params.as_str()),
-        )?
-        .packetizer(assign.ssrc, 1400)?;
+        let packetizer =
+            RtpEgressTrackEngine::from_sdp(assign.ssrc, &spec.rtpmap, spec.fmtp.as_ref(), 1400)?;
         let rtcp = RtpTrackEngine::new_with_jitter(
             assign.ssrc,
             spec.rtpmap.clock_rate,
             250_000,
-            Some(crate::SERVER_AGENT.to_owned()),
+            Some(cname.clone()),
             0,
             anchor.reanchor_at(now),
             uniform_random_f64(0.5, 1.5),
@@ -578,6 +576,7 @@ struct MulticastBroadcaster {
     negotiation: NegotiationSnapshot,
     options: PlaybackOptions,
     tracks: Vec<BroadcasterTrack>,
+    timeline: SenderTimeline,
     shutdown: CancellationToken,
 }
 
@@ -844,12 +843,21 @@ impl MulticastBroadcaster {
         let now = tokio::time::Instant::now().into_std();
         while track.packetizer.has_pending() {
             match track.packetizer.take_transport_batch() {
-                Ok(packets) => {
-                    for pkt in packets {
+                Ok(batch) => {
+                    if let Some(sample) = batch.clock {
+                        let clock = self
+                            .timeline
+                            .sample(now, sample.pts_ns, sample.rtp_timestamp);
+                        track.rtcp.set_sender_clock(clock);
+                    }
+                    for pkt in batch.packets {
                         if let Ok(raw) = pkt.encode_to_bytes() {
                             match track.sockets.rtp_tx.send_to(&raw, track.rtp_dest).await {
                                 Ok(n) if n == raw.len() => {
-                                    track.rtcp.on_outbound_rtp(now, &pkt);
+                                    track.rtcp.on_outbound_rtp(
+                                        tokio::time::Instant::now().into_std(),
+                                        &pkt,
+                                    );
                                 }
                                 Ok(short) => {
                                     if let Some(count) = track.rtp_send_failures.record() {

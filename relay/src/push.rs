@@ -155,12 +155,13 @@ impl Push {
                 .await?;
             }
             Destination::Whip(url) => {
-                let client = crate::endpoint::webrtc_client(url, Default::default());
+                let client = crate::endpoint::webrtc_client(Default::default());
                 let tracks = self.playback.tracks();
                 let probe = webrtc_client::client::WhipProbe {
                     audio: source.codecs.audio.filter(|_| tracks.audio()),
                     video: source.codecs.video.filter(|_| tracks.video()),
                     keyframe_request_tx: Some(feedback),
+                    ..Default::default()
                 };
                 Box::pin(client.push_with_probe(url.as_str(), rx, Some(controls), probe)).await?;
             }

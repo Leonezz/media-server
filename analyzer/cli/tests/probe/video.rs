@@ -2008,6 +2008,58 @@ fn vvc_delayed_output_keeps_the_original_slice_and_both_motion_slots() {
 }
 
 #[test]
+fn uninterpreted_mp4_samples_limit_empty_queries_and_known_parameter_users() {
+    // The generated movie has a truncated avcC and two independent audio tracks.
+    let samples = wire_codec::DEFAULT_TABLE_INLINE_LIMIT + 1;
+    let (opaque, _) = analyzer_inputs::demo::build_three_track_large_ctts_mp4(samples);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("incomplete.mp4");
+    std::fs::write(&path, &opaque).unwrap();
+    let file = path.to_str().unwrap();
+    let partial = |entity: &str| {
+        let result = json_status(
+            &["query", entity, file, "--track", "0", "--require-complete"],
+            5,
+        );
+        assert_eq!(result["status"], "partial");
+        assert_eq!(result["coverage"]["complete"], false);
+        assert_eq!(
+            result["coverage"]["parameters"]["uninterpreted_samples"],
+            samples
+        );
+        assert_eq!(
+            result["diagnostics"][0]["code"],
+            "parameter_evidence_incomplete"
+        );
+        result
+    };
+    for entity in ["parameters", "parameter-changes", "units", "configs"] {
+        assert_eq!(partial(entity)["data"]["rows"], json!([]));
+    }
+
+    // The HEVC fixture has a trailing moov, so put it first. Each generated
+    // track has one chunk. Move all three offsets past the clear prefix.
+    let clear = include_bytes!("../../../decode/tests/nclx-hevc.mp4");
+    let mut joined = [clear.as_slice(), opaque.as_ref()].concat();
+    for (pos, _) in opaque.windows(4).enumerate().filter(|(_, v)| *v == b"stco") {
+        let count = clear.len() + pos + 8;
+        assert_eq!(&joined[count..count + 4], &1_u32.to_be_bytes());
+        let chunk = count + 4;
+        let offset = u32::from_be_bytes(joined[chunk..chunk + 4].try_into().unwrap());
+        joined[chunk..chunk + 4].copy_from_slice(&(offset + clear.len() as u32).to_be_bytes());
+    }
+    std::fs::write(&path, joined).unwrap();
+    // Selecting just the healthy track must not erase a snapshot-wide gap.
+    let result = partial("parameters");
+    let rows = result["data"]["rows"].as_array().unwrap();
+    assert!(!rows.is_empty());
+    for row in rows {
+        assert_eq!(row.get("users"), Some(&Value::Null));
+        assert_eq!(row["known_users"], 1);
+    }
+}
+
+#[test]
 fn candidate_slots_are_queryable_without_decoding() {
     let capabilities = report(&["capabilities", "--codec", "hevc"]);
     let video = &capabilities["data"]["codecs"][0]["video"];
@@ -2359,6 +2411,72 @@ fn fmo_capabilities_match_decode_and_explicit_group_membership() {
             counts[address] += 1;
         }
         assert_eq!(counts, [if operation == "blocks" { 1 } else { 16 }; 16]);
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn avc_block_and_pixel_probes_change_units_at_the_slice_boundary() {
+    let file = "../decode/tests/avc_cavlc.h264";
+    let session = analyzer_inputs::Inputs::open_file(file).unwrap();
+    let id = session
+        .frames
+        .iter()
+        .rfind(|f| f.kind == analyzer_inputs::FrameKind::VideoKey)
+        .unwrap()
+        .id
+        .0
+        .to_string();
+    let blocks = report(&["video", "blocks", file, "--record", &id]);
+    let rows = blocks["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 16);
+    let mut units = Vec::new();
+    for (xy, address, slice, y) in [("63,31", 7, 0, 80), ("63,32", 11, 1, 160)] {
+        let query = |op| report(&["video", op, file, "--record", &id, "--xy", xy]);
+        let selected = query("blocks");
+        let row = &selected["data"]["rows"][0];
+        assert_eq!(row["address"], address);
+        assert_eq!(row["slice"], slice);
+        let unit = row["unit_id"].as_u64().unwrap();
+        assert_eq!(rows[address]["unit_id"], unit);
+        assert!(!units.contains(&unit));
+        units.push(unit);
+        let pixel = query("pixel");
+        assert_eq!(pixel["data"]["unit_id"], unit);
+        assert_eq!(pixel["data"]["samples"]["value"], y);
+        let trace = query("trace");
+        assert_eq!(trace["data"]["unit_id"], unit);
+        let node = &trace["data"]["graph"]["nodes"][0];
+        let native = &pixel["data"]["native"];
+        assert_eq!(node["value"], y);
+        assert_eq!(native["slice"], unit);
+        assert_eq!(node["slice"], unit);
+        assert_eq!(native["origin"]["unit"], unit);
+        assert_eq!(native["origin"]["bits"], node["origin"]["bits"]);
+        assert_eq!(native["slice_bytes"], node["slice_bytes"]);
+        let syntax = report(&[
+            "inspect",
+            file,
+            "--record",
+            &id,
+            "--layer",
+            "unit",
+            "--sub-unit",
+            &slice.to_string(),
+            "--deep",
+            "--path",
+            &format!("macroblock[{address}]"),
+            "--depth",
+            "0",
+        ]);
+        assert_eq!(syntax["data"]["layers"][0]["unit_id"], unit);
+        let span = &syntax["data"]["rows"][0]["span"];
+        let base = 8 * native["slice_bytes"]["start"].as_u64().unwrap();
+        for (index, bound) in ["start", "end"].into_iter().enumerate() {
+            let bit = native["origin"]["bits"][bound].as_u64().unwrap();
+            assert_eq!(span["bits"][index], bit);
+            assert_eq!(span["media_bits"][index], base + bit);
+        }
     }
 }
 

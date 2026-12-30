@@ -307,6 +307,7 @@ impl Router {
                 continue;
             };
             let Some((largest, mut properties)) = self.snapshot(key.peer, &track) else {
+                self.resume_for_discovery(key.peer, &track);
                 continue;
             };
             watch.seen.insert(generation);
@@ -374,7 +375,7 @@ impl Router {
             }
         }
         for id in cancelled {
-            self.remove_reader(id, Done::GoingAway);
+            self.remove_reader(id, Done::InternalError);
         }
     }
 }

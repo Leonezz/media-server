@@ -151,6 +151,18 @@ pub(super) fn uint<'a, T: Deserialize<'a> + InspectLabel + Into<u64> + Copy>(
     c.try_map_uint_str(field, raw, |_| Ok((value.into(), value)))
 }
 
+pub(super) fn group_id<'a>(
+    c: &mut impl TextCursor<'a>,
+    field: FieldSpec,
+    raw: &'a str,
+) -> MoqFormatResult<MsfGroupId> {
+    let group: MsfGroupId = scalar(c, field, raw)?;
+    c.try_map_int_str(field, raw, |_| {
+        Ok::<_, MoqFormatError>((group.get(), group.get()))
+    })?;
+    Ok(group)
+}
+
 pub(super) fn number<'a>(
     c: &mut impl TextCursor<'a>,
     field: FieldSpec,

@@ -133,9 +133,9 @@ fn path_identity(path: &str) -> Vec<Cow<'_, [u8]>> {
 }
 
 impl<'a> Remote<'a> {
-    fn new(host: &str, port: u16, resource: Resource<'a>) -> Self {
+    fn new(host: impl Into<TargetHost>, port: u16, resource: Resource<'a>) -> Self {
         Self {
-            host: TargetHost::from(host),
+            host: host.into(),
             port,
             resource,
         }
@@ -148,7 +148,7 @@ impl<'a> Remote<'a> {
             .next()
             .expect("split returns a prefix");
         Self::new(
-            &target.host,
+            target.host.as_str(),
             target.port,
             Resource::Rtmp(
                 percent_decode_str(&target.app).into(),

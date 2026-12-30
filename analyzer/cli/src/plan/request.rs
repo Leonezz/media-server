@@ -10,7 +10,7 @@ use serde::{
 };
 use serde_json::Value;
 
-use crate::{Cli, Command, ProbeError};
+use crate::{Cli, Command, ProbeError, query::Entity};
 
 pub(super) struct Spec(BTreeMap<String, Value>);
 
@@ -98,9 +98,9 @@ impl Spec {
         match (root, operation) {
             ("info" | "capabilities" | "inspect" | "doctor", None) => {}
             ("extract", Some("plan")) => args.push("--dry-run".into()),
-            ("query", Some(entity)) if crate::query::Entity::from_str(entity, false).is_ok() => {
-                args.push(entity.to_owned());
-            }
+            // Share the CLI's entity names, including multi-word ones, without
+            // accepting arbitrary option-shaped input in a positional slot.
+            ("query", Some(op)) if Entity::from_str(op, false).is_ok() => args.push(op.to_owned()),
             ("video" | "audio", Some(op))
                 if !op.is_empty() && op.bytes().all(|c| c.is_ascii_lowercase()) && op != "wav" =>
             {
@@ -209,5 +209,23 @@ fn allow_unbuilt(result: Result<(), ProbeError>) -> Result<(), ProbeError> {
     match result {
         Err(ProbeError::Unavailable(_)) => Ok(()),
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_query_entity_has_the_same_name_in_read_only_plans() {
+        for &entity in Entity::value_variants() {
+            let value = entity.to_possible_value().unwrap();
+            let spec: Spec = serde_json::from_value(serde_json::json!({
+                "id": "test", "command": "query", "entity": value.get_name(),
+            }))
+            .unwrap();
+            let step = spec.compile(1).unwrap();
+            assert!(matches!(step.command, Command::Query(q) if q.entity == entity));
+        }
     }
 }

@@ -6,7 +6,7 @@ use wire_codec::{InspectLabel, StructSchema, TextCursor, TextInspect, WireSchema
 
 use crate::{
     errors::{SipFormatError, SipFormatResult},
-    id::SipUri,
+    id::{SipUri, split_host_port},
 };
 
 const SIP_VERSION: &str = "SIP/2.0";
@@ -113,18 +113,27 @@ fn is_content_length(name: &str) -> bool {
 }
 
 fn parse_content_length(value: &str, previous: Option<usize>) -> SipFormatResult<usize> {
-    let invalid = SipFormatError::InvalidHeader {
-        header: "Content-Length",
-    };
+    validate_content_length(content_length_digits(value)?, previous)
+}
+
+fn content_length_digits(value: &str) -> SipFormatResult<u64> {
     let value = value.trim();
     if !value.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(invalid);
+        return Err(SipFormatError::InvalidHeader {
+            header: "Content-Length",
+        });
     }
-    let len = value
-        .parse::<usize>()
+    value
+        .parse::<u64>()
         .map_err(|_| SipFormatError::InvalidHeader {
             header: "Content-Length",
-        })?;
+        })
+}
+
+fn validate_content_length(raw: u64, previous: Option<usize>) -> SipFormatResult<usize> {
+    let len = usize::try_from(raw).map_err(|_| SipFormatError::InvalidHeader {
+        header: "Content-Length",
+    })?;
     if len > MAX_SIP_CONTENT_LENGTH {
         return Err(SipFormatError::ContentLengthTooLarge {
             len,
@@ -132,7 +141,9 @@ fn parse_content_length(value: &str, previous: Option<usize>) -> SipFormatResult
         });
     }
     if previous.is_some_and(|prev| prev != len) {
-        return Err(invalid);
+        return Err(SipFormatError::InvalidHeader {
+            header: "Content-Length",
+        });
     }
     Ok(len)
 }
@@ -207,7 +218,8 @@ impl TextInspect for SipVia {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or(SipFormatError::InvalidHeader { header: "Via" })?;
-        let (host_slice, port_slice) = split_sent_by(sent_by)?;
+        let (host_slice, port_slice) =
+            split_host_port(sent_by).ok_or(SipFormatError::InvalidHeader { header: "Via" })?;
         c.record_str(f.host, host_slice);
         let port = match port_slice {
             Some(ps) => Some(c.try_map_uint_str(f.port, ps, |raw| {
@@ -267,28 +279,6 @@ impl TextInspect for SipVia {
             rport,
         })
     }
-}
-
-fn split_sent_by(raw: &str) -> SipFormatResult<(&str, Option<&str>)> {
-    if let Some(rest) = raw.strip_prefix('[') {
-        let (addr, tail) = rest
-            .split_once(']')
-            .ok_or(SipFormatError::InvalidHeader { header: "Via" })?;
-        let port = if tail.is_empty() {
-            None
-        } else if let Some(p) = tail.strip_prefix(':') {
-            Some(p)
-        } else {
-            return Err(SipFormatError::InvalidHeader { header: "Via" });
-        };
-        return Ok((addr, port));
-    }
-    if let Some((h, p)) = raw.rsplit_once(':')
-        && !h.contains(':')
-    {
-        return Ok((h, Some(p)));
-    }
-    Ok((raw, None))
 }
 
 /// Parsed `From`, `To`, or `Contact` address header with optional `tag`.
@@ -982,10 +972,12 @@ impl SipMessage {
                 }
                 hc.record_str(f.name, name);
                 if is_content_length(name) {
-                    content_length = Some(hc.try_map_uint_str(f.value, value, |tok| {
-                        let parsed = parse_content_length(tok, content_length)?;
-                        Ok::<_, SipFormatError>((parsed as u64, parsed))
-                    })?);
+                    content_length = Some(hc.try_map_checked_uint_str(
+                        f.value,
+                        value,
+                        content_length_digits,
+                        |n| validate_content_length(n, content_length),
+                    )?);
                 } else {
                     // Headers are interpreted lazily. Even extensions may carry credentials.
                     hc.try_map_redacted_str(f.value, value, |_| Ok::<_, SipFormatError>(()))?;
@@ -1057,15 +1049,21 @@ fn parse_start_line<'a, C: TextCursor<'a>>(
         let f = StatusLine::F;
         let version = c.try_map_str(f.version, first, parse_version)?;
         let (code_str, reason) = rest.split_once(' ').unwrap_or((rest, &rest[rest.len()..]));
-        let status_code = c.try_map_uint_str(f.status_code, code_str, |raw| {
-            let code = raw
-                .parse::<u16>()
-                .map_err(|_| SipFormatError::InvalidStatusCode)?;
-            if raw.len() != 3 || !(100..=699).contains(&code) {
-                return Err(SipFormatError::InvalidStatusCode);
-            }
-            Ok((u64::from(code), code))
-        })?;
+        let status_code = c.try_map_checked_uint_str(
+            f.status_code,
+            code_str,
+            |raw| {
+                if raw.len() != 3 || raw.starts_with('+') {
+                    return Err(SipFormatError::InvalidStatusCode);
+                }
+                raw.parse::<u16>()
+                    .map_err(|_| SipFormatError::InvalidStatusCode)
+            },
+            |code| match code {
+                100..=699 => Ok(code),
+                _ => Err(SipFormatError::InvalidStatusCode),
+            },
+        )?;
         let reason =
             c.try_map_redacted_str(f.reason, reason, |v| Ok::<_, SipFormatError>(v.to_owned()))?;
         return Ok(StatusLine {
@@ -1253,6 +1251,42 @@ mod field_tests {
             let input = &wire[..prefix];
             assert!(SipMessage::parse_text(input).is_err(), "{prefix}");
             assert!(SipMessage::inspect_text(input).parsed.is_err(), "{prefix}");
+        }
+    }
+
+    #[test]
+    fn checked_numbers_distinguish_incomplete_statuses_from_domain_errors() {
+        use wire_codec::SyntaxValue;
+        for (input, path, value) in [
+            (
+                "SIP/2.0 777 PRIVATE\r\n\r\n",
+                "start_line.status_code",
+                SyntaxValue::UInt(777),
+            ),
+            (
+                "SIP/2.0 77 PRIVATE\r\n\r\n",
+                "start_line.status_code",
+                SyntaxValue::Text("77".into()),
+            ),
+            (
+                "SIP/2.0 200 PRIVATE\r\nContent-Length: 65537\r\n\r\n",
+                "header[0].header_value",
+                SyntaxValue::UInt(65537),
+            ),
+            (
+                "SIP/2.0 200 PRIVATE\r\nContent-Length: 2\r\nl: 3\r\n\r\n123",
+                "header[1].header_value",
+                SyntaxValue::UInt(3),
+            ),
+        ] {
+            let report = SipMessage::inspect_text(input);
+            let error = SipMessage::parse_text(input).unwrap_err();
+            assert_eq!(report.parsed.unwrap_err().to_string(), error.to_string());
+            let node = report.tree.find_by_path(path).unwrap();
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(node.value, value);
+            assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+            assert!(!format!("{:?}", report.tree).contains("PRIVATE"));
         }
     }
 

@@ -50,7 +50,7 @@ fn hex<const N: usize>(
 fn number<'a, N>(
     cursor: &mut impl TextCursor<'a>,
     field: FieldSpec,
-    value: &'a str,
+    token: &'a str,
     max: u64,
     wrap: Wrap,
 ) -> Result<N, H264SDPError>
@@ -59,30 +59,36 @@ where
 {
     let root = cursor.root_str();
     cursor
-        .try_map_uint_str(field, value, |s| {
-            let raw: N = fmtp::decimal(field, root, s)
-                .ctx(wrap, |e| frame!("h264.fmtp").with_reason(e.diagnostic()))?;
-            let value = raw.into();
-            if value > max {
-                return Err(FmtpRangeError { value, max }).ctx(wrap, |_| {
-                    let mut r = reason!(
-                        "h264.fmtp_range",
-                        field = field.descriptor().name,
-                        value,
-                        max
-                    );
-                    if let Some(range) =
-                        wire_codec::subslice_byte_range(root.as_bytes(), s.as_bytes())
-                    {
-                        r = r
-                            .field("byte_offset", range.start)
-                            .field("bytes", range.len());
-                    }
-                    frame!("h264.fmtp").with_reason(r)
-                });
-            }
-            Ok((value, raw))
-        })
+        .try_map_checked_uint_str(
+            field,
+            token,
+            |s| {
+                fmtp::decimal::<N>(field, root, s)
+                    .ctx(wrap, |e| frame!("h264.fmtp").with_reason(e.diagnostic()))
+            },
+            |raw| {
+                let value = raw.into();
+                if value > max {
+                    return Err(FmtpRangeError { value, max }).ctx(wrap, |_| {
+                        let mut r = reason!(
+                            "h264.fmtp_range",
+                            field = field.descriptor().name,
+                            value,
+                            max
+                        );
+                        if let Some(range) =
+                            wire_codec::subslice_byte_range(root.as_bytes(), token.as_bytes())
+                        {
+                            r = r
+                                .field("byte_offset", range.start)
+                                .field("bytes", range.len());
+                        }
+                        frame!("h264.fmtp").with_reason(r)
+                    });
+                }
+                Ok(raw)
+            },
+        )
         .here()
 }
 

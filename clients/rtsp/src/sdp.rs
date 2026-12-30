@@ -12,7 +12,7 @@ use rtsp_formats::sdp_extension::{control::RtspSDPControl, presentation_sdp};
 use sdp_formats::{
     attributes::{
         SDPAttribute, crypto::SdpCryptoAttribute, fmtp::FormatParameters, rfc5576::Ssrc,
-        rtpmap::RtpMap,
+        rtcp::RtcpMux, rtpmap::RtpMap,
     },
     session::{
         SDPAttrManager, SDPBandwidthType, SDPMediaDescription, SDPMediaProtocol, SDPMediaType, Sdp,
@@ -37,6 +37,7 @@ pub struct RtspTrackDescriptor {
     pub bandwidth_kbps: Option<u64>,
     pub crypto: Option<SdpCryptoAttribute>,
     pub remote_ssrcs: Vec<u32>,
+    pub rtcp_mux_offered: bool,
 }
 
 impl std::fmt::Debug for RtspTrackDescriptor {
@@ -172,6 +173,7 @@ pub fn parse_describe_presentation(
             bandwidth_kbps,
             crypto,
             remote_ssrcs,
+            rtcp_mux_offered: RtcpMux::offered_by(media),
         });
     }
 

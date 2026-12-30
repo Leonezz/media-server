@@ -8,11 +8,14 @@ authors.workspace = true
 
 [features]
 test-support = []
+tls-test-support = ["dep:p256", "dep:rcgen"]
 media-lineage = ["dep:media-core"]
-mpegts-lineage = ["media-lineage", "dep:mpegts-formats"]
+rtp-lineage = ["media-lineage", "dep:codec-h26x"]
+mpegts-lineage = ["media-lineage", "dep:mpegts-formats", "dep:codec-h26x"]
 dtls = ["dep:dimpl", "dep:p256", "dep:rcgen"]
 
 [dependencies]
+codec-h26x = { workspace = true, optional = true }
 media-core = { workspace = true, optional = true }
 mpegts-formats = { workspace = true, optional = true }
 bytes = { workspace = true }

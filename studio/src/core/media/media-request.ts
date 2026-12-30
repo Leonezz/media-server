@@ -4,12 +4,19 @@ import type { MoqEndpointInfo, ServerProtocolsInfo } from '../../types/common';
 
 export type TrackSelection = 'auto' | 'audio' | 'video';
 export type FlvMode = 'enhanced' | 'standard' | 'enhanced-modex';
+/** Resource URLs select a packaging profile. Delivery counters remain grouped by protocol. */
+export const SEGMENT_PLAYBACK = {
+  hls: { label: 'HLS', hint: 'M3U8 · LL-HLS', format: 'cmaf', delivery: 'hls', replay: false, layer: true, path: (p: string) => `hls/v1/${p}/master.m3u8` },
+  'hls-ts': { label: 'HLS-TS', hint: 'M3U8 · MPEG-TS', format: 'mpegts', delivery: 'hls', replay: false, layer: true, path: (p: string) => `hls/v1/${p}/index-ts.m3u8` },
+  dash: { label: 'DASH', hint: 'MPD · CMAF', format: 'cmaf', delivery: 'dash', replay: false, layer: true, path: (p: string) => `dash/v1/${p}/manifest.mpd` },
+  'dash-isoff': { label: 'DASH ISO BMFF', hint: 'MPD · 完整分片', format: 'dash-isoff', delivery: 'dash', replay: false, layer: true, path: (p: string) => `dash/v1/${p}/manifest-isoff.mpd` },
+} as const;
+
 /** The same catalogue drives launch controls, URL generation, preview and comparison. */
 export const HTTP_PLAYBACK = {
   httpflv: { label: 'HTTP-FLV', hint: 'FLV · MSE', replay: true, layer: true, path: (p: string) => `live_stream/v1/${p}.flv` },
   httpfmp4: { label: 'HTTP-fMP4', hint: '连续分片 · MSE', replay: true, layer: true, path: (p: string) => `fmp4/v1/${p}.mp4` },
-  hls: { label: 'HLS', hint: 'M3U8 · LL-HLS', replay: false, layer: true, path: (p: string) => `hls/v1/${p}/master.m3u8` },
-  dash: { label: 'DASH', hint: 'MPD · CMAF', replay: false, layer: true, path: (p: string) => `dash/v1/${p}/manifest.mpd` },
+  ...SEGMENT_PLAYBACK,
 } as const;
 export const PLAYBACK = {
   whep: { label: 'WHEP', hint: 'WebRTC · UDP', replay: true, layer: true, path: (p: string) => `webrtc/v1/whep/${p}` },

@@ -34,6 +34,124 @@ pub enum ColourType {
     },
 }
 
+// These 16-bit indices belong to the pinned QuickTime specification.
+// Do not truncate to CICP bytes or reject values assigned in later profiles.
+mod nclc {
+    use wire_codec::{InspectValues, RefRole, ValueInfo, ValueKey, ValueStatus, ValueTable};
+
+    const UNKNOWN: ValueInfo = ValueInfo {
+        key: ValueKey::Exact(2),
+        label: "Unknown",
+        summary: Some("The colour parameter is explicitly unknown."),
+        status: ValueStatus::Unspecified,
+        refs: &[],
+    };
+
+    const fn assigned(code: u16, label: &'static str, summary: &'static str) -> ValueInfo {
+        ValueInfo {
+            key: ValueKey::Exact(code as u64),
+            label,
+            summary: Some(summary),
+            status: ValueStatus::Assigned,
+            refs: &[],
+        }
+    }
+
+    const fn reserved(first: u16, last: u16) -> ValueInfo {
+        ValueInfo {
+            key: if first == last {
+                ValueKey::Exact(first as u64)
+            } else {
+                ValueKey::Range(first as u64, last as u64)
+            },
+            label: "Reserved (QTFF 2016)",
+            summary: Some("This QuickTime edition assigns no meaning to the index."),
+            status: ValueStatus::Reserved,
+            refs: &[],
+        }
+    }
+
+    macro_rules! index {
+        ($name:ident, $id:literal, $field:literal, $($entry:expr),+ $(,)?) => {
+            pub(super) struct $name;
+            impl InspectValues for $name {
+                const TABLE: &'static ValueTable = {
+                    static TABLE: ValueTable = ValueTable::new(
+                        $id,
+                        &[media_standards::QTFF.reference(
+                            RefRole::ValueTable,
+                            Some(concat!("Color parameter atom ('colr'), ", $field)),
+                        )],
+                        &[$($entry),+],
+                    );
+                    &TABLE
+                };
+            }
+        };
+    }
+
+    index!(
+        Primaries,
+        "quicktime.nclc.primaries",
+        "Primaries index",
+        reserved(0, 0),
+        assigned(1, "BT.709", "HDTV primaries with a D65 white point."),
+        UNKNOWN,
+        reserved(3, 4),
+        assigned(
+            5,
+            "BT.601 (625-line)",
+            "625-line primaries with a D65 white point."
+        ),
+        assigned(
+            6,
+            "BT.601 (525-line)",
+            "525-line primaries with a D65 white point."
+        ),
+        reserved(7, 8),
+        assigned(9, "BT.2020", "UHDTV primaries with a D65 white point."),
+        reserved(10, 10),
+        assigned(
+            11,
+            "DCI P3",
+            "P3 primaries with the SMPTE RP 431-2 white point."
+        ),
+        assigned(12, "Display P3", "P3 primaries with a D65 white point."),
+        reserved(13, u16::MAX),
+    );
+    index!(
+        Transfer,
+        "quicktime.nclc.transfer",
+        "Transfer function index",
+        reserved(0, 0),
+        assigned(1, "BT.709", "BT.709 nonlinear encoding of RGB components."),
+        UNKNOWN,
+        reserved(3, 6),
+        assigned(7, "SMPTE 240M", "SMPTE 240M transfer function."),
+        reserved(8, 16),
+        assigned(17, "SMPTE ST 428-1", "Digital cinema transfer function."),
+        reserved(18, u16::MAX),
+    );
+    index!(
+        Matrix,
+        "quicktime.nclc.matrix",
+        "Matrix index",
+        reserved(0, 0),
+        assigned(1, "BT.709", "HDTV luma and colour difference coefficients."),
+        UNKNOWN,
+        reserved(3, 5),
+        assigned(
+            6,
+            "BT.601",
+            "Standard-definition luma and colour difference coefficients."
+        ),
+        assigned(7, "SMPTE 240M", "SMPTE 240M matrix coefficients."),
+        reserved(8, 8),
+        assigned(9, "BT.2020 NCL", "BT.2020 non-constant luminance matrix."),
+        reserved(10, u16::MAX),
+    );
+}
+
 /// `ColourInformationBox` (`colr`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "colr", spec = media_standards::ISO_14496_12_2026, syntax = "12.1.5.2")]
@@ -44,18 +162,48 @@ pub enum ColourType {
 )]
 #[wire_transient(
     colour_primaries,
-    reference(spec = media_standards::QTFF, role = syntax),
-    doc = "Chromaticity coordinates code for `nclx` or `nclc` colour information."
+    values = wire_codec::cicp::CicpColorPrimariesV4,
+    semantics = "12.1.5.3",
+    doc = "Chromaticity coordinates code for the nclx source primaries."
 )]
 #[wire_transient(
     transfer_characteristics,
-    reference(spec = media_standards::QTFF, role = syntax),
-    doc = "Opto-electronic transfer function code for `nclx` or `nclc` colour information."
+    values = wire_codec::cicp::CicpTransferCharacteristicsV4,
+    semantics = "12.1.5.3",
+    doc = "Transfer characteristic of the nclx colour signal."
 )]
 #[wire_transient(
     matrix_coefficients,
-    reference(spec = media_standards::QTFF, role = syntax),
-    doc = "Matrix coefficients code used to derive luma and chroma signals for `nclx` or `nclc` colour information."
+    values = wire_codec::cicp::CicpMatrixCoefficientsV4,
+    semantics = "12.1.5.3",
+    doc = "Matrix coefficients for luma and chroma derivation in nclx."
+)]
+#[wire_transient(
+    nclc_colour_primaries,
+    id = "nclc_colour_primaries",
+    rename = "colour_primaries",
+    values = nclc::Primaries,
+    direct_only,
+    spec = media_standards::QTFF,
+    doc = "QuickTime nclc primary colour index."
+)]
+#[wire_transient(
+    nclc_transfer_characteristics,
+    id = "nclc_transfer_characteristics",
+    rename = "transfer_characteristics",
+    values = nclc::Transfer,
+    direct_only,
+    spec = media_standards::QTFF,
+    doc = "QuickTime nclc transfer function index."
+)]
+#[wire_transient(
+    nclc_matrix_coefficients,
+    id = "nclc_matrix_coefficients",
+    rename = "matrix_coefficients",
+    values = nclc::Matrix,
+    direct_only,
+    spec = media_standards::QTFF,
+    doc = "QuickTime nclc matrix index."
 )]
 #[wire_scope(
     nclx_flags,
@@ -89,19 +237,16 @@ impl WireInspect for ColourInformationBox {
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let cc = FourCC::from_be_u32(c.u32_be(f.colour_type)?);
-        let colour_type = if matches!(cc, FourCC::NCLX | FourCC::NCLC) {
+        let colour_type = if cc == FourCC::NCLC {
+            ColourType::Nclc {
+                colour_primaries: c.u16_be(f.nclc_colour_primaries)?,
+                transfer_characteristics: c.u16_be(f.nclc_transfer_characteristics)?,
+                matrix_coefficients: c.u16_be(f.nclc_matrix_coefficients)?,
+            }
+        } else if cc == FourCC::NCLX {
             let colour_primaries = c.u16_be(f.colour_primaries)?;
             let transfer_characteristics = c.u16_be(f.transfer_characteristics)?;
             let matrix_coefficients = c.u16_be(f.matrix_coefficients)?;
-            if cc == FourCC::NCLC {
-                return Ok(Self {
-                    colour_type: ColourType::Nclc {
-                        colour_primaries,
-                        transfer_characteristics,
-                        matrix_coefficients,
-                    },
-                });
-            }
             let full_range_flag =
                 c.msb_fields::<1, _, _, Mp4FormatError, _>(f.nclx_flags, |b| {
                     let flag = b.bit(f.full_range_flag)?;

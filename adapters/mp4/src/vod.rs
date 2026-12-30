@@ -355,20 +355,12 @@ fn extract_moov_metadata(
             for trak in &moov.tracks {
                 for entry in &trak.mdia.minf.stbl.stsd.entries {
                     if let Some(info) = CencTrackInfo::from_sample_entry(entry)? {
-                        let mut pssh_boxes = Vec::with_capacity(moov.pssh.len());
-                        for p in &moov.pssh {
-                            pssh_boxes.push(encode_box(FourCC::PSSH, p)?);
-                        }
                         let constant_iv = info
                             .constant_iv
                             .as_deref()
                             .and_then(|b| <[u8; 16]>::try_from(b).ok());
                         cenc = Some(VodCencInfo {
-                            init: CencInitMetadata {
-                                scheme: info.scheme,
-                                kid: info.kid,
-                                pssh_boxes,
-                            },
+                            init: CencInitMetadata::try_new(info.scheme, info.kid, &moov.pssh)?,
                             constant_iv,
                         });
                         break;

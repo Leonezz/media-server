@@ -27,7 +27,7 @@ use crate::{
             FramePackets, RtpPacketizerItem, RtpPacketizerVideoItem, RtpTrivialPacketPacketizer,
             RtpTrivialPacketizerVvcItem,
         },
-        sequencer::{RtpBufferItem, RtpBufferVideoItem, RtpBufferedSequencer},
+        sequencer::{PacketOrigins, RtpBufferItem, RtpBufferVideoItem, RtpBufferedSequencer},
     },
     payload_types::RtpVideoCodec,
 };
@@ -316,6 +316,8 @@ pub struct RtpVvcBufferItem {
     pub supplied_suffixes: Option<Arc<[RtpVvcApsSource]>>,
     /// Earlier packet ranges selected by this picture's active configuration.
     pub inherited_suffixes: Option<Arc<[RtpVvcApsSource]>>,
+    /// Frozen before the supplying AU leaves the decoding-order window.
+    pub inherited_origins: Option<PacketOrigins>,
     /// The assembler restarted with the trusted SDP sets. A downstream
     /// reader needs a fresh declaration even if the active bytes match.
     pub sdp_restart: bool,
@@ -342,7 +344,7 @@ impl RtpVvcBufferItem {
 enum Receiver {
     InOrder {
         depacketizer: VvcDepacketizer,
-        capture: bool,
+        capture: Option<Vec<u16>>,
     },
     Interleaved(Interleaved),
 }
@@ -358,7 +360,7 @@ pub struct RtpVvcSequencer {
     assembler: VvcAccessUnitAssembler<()>,
     pending_opi: Option<RtpHeader>,
     snapshot: Option<Snapshot>,
-    suffix_sources: Vec<RtpVvcApsSource>,
+    suffix_sources: Vec<(RtpVvcApsSource, PacketOrigins)>,
     ready: Vec<RtpBufferItem>,
     // Several packets can be enqueued before the adapter drains the batch.
     pending_rejections: Vec<(RtpHeader, RtpError)>,
@@ -398,7 +400,7 @@ impl RtpVvcSequencer {
             receiver: match binding.interleaving() {
                 None => Receiver::InOrder {
                     depacketizer: VvcDepacketizer::default(),
-                    capture: false,
+                    capture: None,
                 },
                 Some(limits) => Receiver::Interleaved(Interleaved::new(limits)),
             },
@@ -514,6 +516,7 @@ impl RtpVvcSequencer {
             packet_sequences: None,
             supplied_suffixes: None,
             inherited_suffixes: None,
+            inherited_origins: None,
             sdp_restart,
             config,
         })
@@ -522,7 +525,7 @@ impl RtpVvcSequencer {
     fn trace_suffixes(&mut self, item: &mut RtpVvcBufferItem, supplied: Vec<RtpVvcApsSource>) {
         // At most one origin per APS slot. A picture activates previous
         // suffixes before replacing them with its own, never the reverse.
-        self.suffix_sources.retain(|source| {
+        self.suffix_sources.retain(|(source, _)| {
             item.unit
                 .config()
                 .aps()
@@ -530,12 +533,25 @@ impl RtpVvcSequencer {
                 .any(|set| source.selected_by(set))
         });
         if !self.suffix_sources.is_empty() {
-            item.inherited_suffixes = Some(Arc::from(self.suffix_sources.as_slice()));
+            item.inherited_suffixes = Some(
+                self.suffix_sources
+                    .iter()
+                    .map(|(source, _)| *source)
+                    .collect(),
+            );
+            let mut origins = self.suffix_sources.iter().map(|(_, origins)| origins);
+            let mut inherited = origins.next().expect("nonempty suffix table").clone();
+            for later in origins {
+                inherited.append(later);
+            }
+            item.inherited_origins = Some(inherited);
         }
         if !supplied.is_empty() {
             for source in &supplied {
-                self.suffix_sources.retain(|old| !old.same_slot(source));
-                self.suffix_sources.push(*source);
+                self.suffix_sources
+                    .retain(|(old, _)| !old.same_slot(source));
+                let origins = suffix_origins(item, source);
+                self.suffix_sources.push((*source, origins));
             }
             item.supplied_suffixes = Some(Arc::from(supplied));
         }
@@ -556,7 +572,47 @@ impl RtpVvcSequencer {
     }
 }
 
+// The header's origins and the AU's media sequences have the same
+// transmission order. Resolve only a complete one-to-one mapping, before
+// either timestamp or sequence numbers can be reused by another AU.
+fn suffix_origins(item: &RtpVvcBufferItem, source: &RtpVvcApsSource) -> PacketOrigins {
+    let origins = &item.rtp_header.origins;
+    if !origins.observed() {
+        return PacketOrigins::default();
+    }
+    let sequences = item.packet_sequences.as_deref().unwrap_or_default();
+    if sequences.len() != origins.units().len() {
+        return PacketOrigins::unmapped();
+    }
+    let mut matched = sequences
+        .iter()
+        .zip(origins.units())
+        .filter_map(|(&seq, &unit)| {
+            (seq.wrapping_sub(source.first_sequence)
+                <= source.last_sequence.wrapping_sub(source.first_sequence))
+            .then_some(PacketOrigins::single(unit))
+        });
+    let Some(mut result) = matched.next() else {
+        return PacketOrigins::unmapped();
+    };
+    for fragment in matched {
+        result.append(&fragment);
+    }
+    result
+}
+
 impl RtpBufferedSequencer for RtpVvcSequencer {
+    fn account_non_media(&mut self, ssrc: u32, sequence: u16) {
+        // Follow padding both within an AU and across its marker. Never
+        // mask an unaccounted prefix that could have changed the active APS.
+        if self.next_packet == Some((ssrc, sequence)) {
+            self.next_packet = Some((ssrc, sequence.wrapping_add(1)));
+            if let Receiver::InOrder { depacketizer, .. } = &mut self.receiver {
+                depacketizer.account_non_media(ssrc, sequence);
+            }
+        }
+    }
+
     fn enqueue(&mut self, packet: RtpTrivialPacket) -> RtpResult<()> {
         self.check_boundary(Some(&packet.header));
         let ssrc = packet.header.ssrc;
@@ -580,6 +636,14 @@ impl RtpBufferedSequencer for RtpVvcSequencer {
                 depacketizer,
                 capture,
             } => {
+                if let Some(sequences) = capture {
+                    if depacketizer.pending_timestamp() != Some(packet.header.timestamp) {
+                        sequences.clear();
+                    }
+                    // Only payload-bearing packets reach the reader. Padding
+                    // occupies a transport slot but contributes no NAL bytes.
+                    sequences.push(received);
+                }
                 let Some((first, units)) =
                     depacketizer.push_with_header(&packet).inspect_err(|_| {
                         self.gap
@@ -588,7 +652,7 @@ impl RtpBufferedSequencer for RtpVvcSequencer {
                 else {
                     return Ok(());
                 };
-                (first, units, *capture)
+                (first, units, capture.as_mut().map(std::mem::take))
             }
             Receiver::Interleaved(order) => {
                 let reception = order.receive(&packet).inspect_err(|_| {
@@ -605,16 +669,7 @@ impl RtpBufferedSequencer for RtpVvcSequencer {
             self.gap
                 .get_or_insert(ReassemblyError::RejectedPrefix { sequence: received });
         })?;
-        if capture {
-            // In-order reassembly already checked continuity and the packet
-            // budget through M. A later AU can reuse the same timestamp.
-            let first = item.rtp_header.sequence_number;
-            item.packet_sequences = Some(
-                (0..=received.wrapping_sub(first))
-                    .map(|offset| first.wrapping_add(offset))
-                    .collect(),
-            );
-        }
+        item.packet_sequences = capture.map(Arc::from);
         self.ready
             .push(RtpBufferItem::Video(RtpBufferVideoItem::Vvc(item)));
         Ok(())
@@ -671,7 +726,9 @@ impl RtpBufferedSequencer for RtpVvcSequencer {
 
     fn enable_packet_lineage(&mut self) {
         match &mut self.receiver {
-            Receiver::InOrder { capture, .. } => *capture = true,
+            Receiver::InOrder { capture, .. } => {
+                capture.get_or_insert_with(Vec::new);
+            }
             Receiver::Interleaved(order) => order.enable_lineage(),
         }
     }

@@ -81,7 +81,8 @@ impl ParameterSetInAvcDecoderConfigurationRecord<Pps> {
     doc = "Raw NAL unit bytes of one sequence parameter set extension, sized by the preceding 16-bit length."
 )]
 pub struct SpsExtRelated {
-    /// Chroma subsampling format indicator (0 = monochrome, 1 = 4:2:0, 2 = 4:2:2, 3 = 4:4:4).
+    /// Two-bit chroma format indicator using the SPS chroma_format_idc code points.
+    #[wire(values = ChromaFormatIdc)]
     pub chroma_format_idc: ChromaFormatIdc,
     /// Luma sample bit depth minus 8, encoded in 3 bits (actual luma bit depth is value + 8).
     bit_depth_luma_minus8: u8,
@@ -214,6 +215,11 @@ pub struct AvcDecoderConfigurationRecord {
 }
 
 impl AvcDecoderConfigurationRecord {
+    /// ISO/IEC 14496-15, 5.3.3.1. These are counts, unlike the inclusive
+    /// SPS and PPS identifiers carried by an H.264 bitstream.
+    pub const MAX_SEQUENCE_PARAMETER_SETS: usize = 31;
+    pub const MAX_PICTURE_PARAMETER_SETS: usize = u8::MAX as usize;
+
     /// The convenience SPS belongs to the first picture's dependency chain.
     pub fn primary_sps(&self) -> Option<&Sps> {
         let first = self.picture_parameter_sets.first();
@@ -226,15 +232,46 @@ impl AvcDecoderConfigurationRecord {
     }
 
     pub(crate) fn counts(sequences: usize, pictures: usize) -> H264CodecResult<(u8, u8)> {
-        let sps = u8::try_from(sequences).ok().filter(|n| *n <= 31).ok_or(
-            H264CodecError::ParameterField {
+        if sequences > Self::MAX_SEQUENCE_PARAMETER_SETS {
+            return Err(H264CodecError::ParameterField {
                 field: "num_of_sequence_parameter_sets",
-            },
-        )?;
-        let pps = u8::try_from(pictures).map_err(|_| H264CodecError::ParameterField {
+            });
+        }
+        if pictures > Self::MAX_PICTURE_PARAMETER_SETS {
+            return Err(H264CodecError::ParameterField {
+                field: "num_of_picture_parameter_sets",
+            });
+        }
+        Ok((sequences as u8, pictures as u8))
+    }
+
+    /// Build a decoder record from the in-band tables. The first picture
+    /// selects the primary sequence, regardless of the order of SPS entries.
+    pub fn try_from_inband_parameter_sets(
+        sequences: &[Sps],
+        pictures: &[Pps],
+    ) -> H264CodecResult<Self> {
+        let primary = pictures.first().ok_or(H264CodecError::ParameterField {
             field: "num_of_picture_parameter_sets",
         })?;
-        Ok((sps, pps))
+        let sps = sequences
+            .iter()
+            .find(|s| s.seq_parameter_set_id == primary.seq_parameter_set_id)
+            .ok_or(H264CodecError::MissingSps {
+                id: primary.seq_parameter_set_id,
+            })?;
+        let compat = (u8::from(sps.constraint_set0_flag) << 7)
+            | (u8::from(sps.constraint_set1_flag) << 6)
+            | (u8::from(sps.constraint_set2_flag) << 5)
+            | (u8::from(sps.constraint_set3_flag) << 4)
+            | (u8::from(sps.constraint_set4_flag) << 3)
+            | (u8::from(sps.constraint_set5_flag) << 2);
+
+        Self::try_from_parameter_sets(
+            [sps.profile_idc, compat, sps.level_idc],
+            sequences,
+            pictures,
+        )
     }
 
     /// Construct avcC from the advertised profile, compatibility and level bytes.
@@ -305,25 +342,17 @@ impl TryFrom<(&Sps, &Pps)> for AvcDecoderConfigurationRecord {
     type Error = H264CodecError;
 
     fn try_from((sps, pps): (&Sps, &Pps)) -> H264CodecResult<Self> {
-        let compat = (u8::from(sps.constraint_set0_flag) << 7)
-            | (u8::from(sps.constraint_set1_flag) << 6)
-            | (u8::from(sps.constraint_set2_flag) << 5)
-            | (u8::from(sps.constraint_set3_flag) << 4)
-            | (u8::from(sps.constraint_set4_flag) << 3)
-            | (u8::from(sps.constraint_set5_flag) << 2);
-
-        Self::try_from_parameter_sets(
-            [sps.profile_idc, compat, sps.level_idc],
-            std::slice::from_ref(sps),
-            std::slice::from_ref(pps),
-        )
+        Self::try_from_inband_parameter_sets(std::slice::from_ref(sps), std::slice::from_ref(pps))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
-    use wire_codec::{NodeStatus, WireCodecError, WireDecode, WireEncode, WireInspect};
+    use wire_codec::{
+        ByteReader, NodeStatus, PayloadProgress, SyntaxValue, WireCodecError, WireDecode,
+        WireEncode, WireInspect,
+    };
 
     use super::*;
     use crate::nalu_type::NALUType;
@@ -382,6 +411,27 @@ mod tests {
             assert_eq!(&encoded[..3], &[0xff, 0xff, 0xfe]);
             assert_eq!(usize::from(encoded[3]), count);
             let decoded = SpsExtRelated::decode_exact(encoded.clone()).unwrap();
+            let report = SpsExtRelated::inspect_bytes(encoded.clone());
+            assert_eq!(report.parsed.unwrap().extensions().len(), count);
+            assert_eq!(report.tree.length_bounds.len(), count);
+            for bound in &report.tree.length_bounds {
+                let prefix = report.tree.get(bound.prefix).unwrap();
+                let payload = report.tree.get(bound.payload).unwrap();
+                let range = payload.span.byte_range();
+                assert_eq!(prefix.span.byte_range().end, range.start);
+                assert_eq!(prefix.value, SyntaxValue::UInt(range.len() as u64));
+                assert_eq!(
+                    bound.progress,
+                    PayloadProgress::Consumed(range.len() as u32)
+                );
+                assert_eq!(
+                    payload.value,
+                    SyntaxValue::BytesRange {
+                        start: range.start as u32,
+                        len: range.len() as u32,
+                    }
+                );
+            }
             assert_eq!(decoded.bit_depth_luma_minus8(), 7);
             assert_eq!(decoded.bit_depth_chroma_minus8(), 6);
             assert_eq!(decoded.extensions().len(), count);
@@ -411,9 +461,7 @@ mod tests {
 
         let pps_nalu = NalUnit::decode_exact(pps_ebsp.clone()).unwrap();
         let sps = Sps::try_from(&sps_nalu).unwrap();
-        let chroma = sps
-            .get_chroma_format_idc()
-            .unwrap_or(ChromaFormatIdc::Chroma420);
+        let chroma = sps.effective_chroma_format();
         let pps = Pps::try_from((chroma, &pps_nalu)).unwrap();
         assert_eq!(sps.profile_idc, 100);
         assert_eq!(sps.get_video_width(), 1280);
@@ -446,6 +494,20 @@ mod tests {
             lengths,
             [6..8, (entries[1].2.start - 2)..entries[1].2.start]
         );
+        assert_eq!(report.tree.length_bounds.len(), entries.len());
+        for (bound, (_, _, range)) in report.tree.length_bounds.iter().zip(&entries) {
+            let prefix = report.tree.get(bound.prefix).unwrap();
+            let nalu = report.tree.get(bound.payload).unwrap();
+            assert_eq!(prefix.span.byte_range(), range.start - 2..range.start);
+            assert_eq!(prefix.value, SyntaxValue::UInt(range.len() as u64));
+            assert_eq!(nalu.span.byte_range(), *range);
+            assert_eq!(nalu.status, NodeStatus::Ok);
+            assert_eq!(report.tree.length_bound(nalu.id), Some(bound));
+            assert_eq!(
+                bound.progress,
+                PayloadProgress::Consumed(range.len() as u32)
+            );
+        }
         assert_eq!(decoded.avc_profile_indication, 100);
         assert_eq!(decoded.sequence_parameter_sets.len(), 1);
         assert_eq!(decoded.picture_parameter_sets.len(), 1);
@@ -476,8 +538,125 @@ mod tests {
         assert_eq!(decoded.encode_to_bytes().unwrap(), wire);
     }
 
+    const CHROMA_PATH: &str = "sps_ext_related.chroma_format_byte.chroma_format_idc";
+
+    #[test]
+    fn avcc_chroma_format_uses_sps_values_at_the_packed_wire_bits() {
+        use ChromaFormatIdc::*;
+        use wire_codec::{BitHit, BitPos, InspectLabel, RefOrigin, RefRole, ValueKey};
+
+        // High 4:4:4 Predictive profile with empty SPS and PPS arrays.
+        for (packed, expected) in [
+            (0xfc, Monochrome),
+            (0xfd, Chroma420),
+            (0xfe, Chroma422),
+            (0xff, Chroma444),
+        ] {
+            let data = [1, 244, 0, 31, 0xff, 0xe0, 0, packed, 0xf8, 0xf8, 0];
+            let plain = AvcDecoderConfigurationRecord::decode_exact(&data[..]).unwrap();
+            let report = AvcDecoderConfigurationRecord::inspect_slice(&data);
+            for record in [plain, report.parsed.unwrap()] {
+                assert_eq!(
+                    record.sps_ext_related.as_ref().unwrap().chroma_format_idc,
+                    expected
+                );
+                assert_eq!(record.encode_to_bytes().unwrap().as_ref(), &data);
+            }
+
+            let node = report.tree.find_by_path(CHROMA_PATH).unwrap();
+            assert_eq!(node.span.start, BitPos::new(7, 6));
+            assert_eq!(node.span.end, BitPos::new(8, 0));
+            assert_eq!(node.span.effective_bits, 2);
+            assert_eq!(&data[node.span.byte_range()], &[packed]);
+            for bit in [6, 7] {
+                assert_eq!(
+                    report.tree.node_at_bit(BitPos::new(7, bit)),
+                    BitHit::Node(node.id)
+                );
+            }
+            assert_eq!(node.value_info(), expected.value_info());
+            assert_eq!(
+                node.value_info().unwrap().key,
+                ValueKey::Exact(u64::from(packed & 3))
+            );
+            let semantics = node.semantics();
+            assert!(semantics.sources().any(|(origin, source)| {
+                origin == RefOrigin::Schema
+                    && *source
+                        == media_standards::ISO_14496_15_2022
+                            .reference(RefRole::Syntax, Some("5.3.3.1"))
+            }));
+            assert!(semantics.sources().any(|(origin, source)| {
+                origin == RefOrigin::Table
+                    && *source
+                        == media_standards::H264_V15
+                            .reference(RefRole::ValueTable, Some("Table 6-1"))
+            }));
+        }
+    }
+
+    #[test]
+    fn configuration_bounds_distinguish_short_payloads_from_rejected_nal_headers() {
+        // The ordinary arrays decode a bounded child. An SPS extension consumes
+        // the raw field first and validates its NAL separately.
+        let sps = &[1u8, 66, 0, 31, 0xff, 0xe1][..];
+        let pps = &[1u8, 66, 0, 31, 0xff, 0xe0, 1][..];
+        let ext = &[1u8, 100, 0, 31, 0xff, 0xe0, 0, 0xfd, 0xf8, 0xf8, 1][..];
+        for header in [sps, pps, ext] {
+            let data = Bytes::from([header, &[0, 2, 0x80, 0xab, 0xcd]].concat());
+            let start = header.len() + 2;
+            for end in header.len()..=data.len() {
+                let input = data.slice(..end);
+                let mut plain = ByteReader::new(input.clone());
+                let error = AvcDecoderConfigurationRecord::decode(&mut plain).unwrap_err();
+                let (report, tail) = AvcDecoderConfigurationRecord::inspect_prefix(input.clone());
+                let traced = report.parsed.unwrap_err();
+                assert_eq!(error.to_string(), traced.to_string());
+                assert_eq!(tail, plain.into_inner());
+                if end < start {
+                    assert!(report.tree.length_bounds.is_empty());
+                    assert_eq!(tail, input.slice(header.len()..));
+                    continue;
+                }
+                let [bound] = report.tree.length_bounds.as_slice() else {
+                    panic!("a complete length must identify exactly one payload");
+                };
+                let prefix = report.tree.get(bound.prefix).unwrap();
+                let payload = report.tree.get(bound.payload).unwrap();
+                assert_eq!(prefix.span.byte_range(), header.len()..start);
+                assert_eq!(payload.name(), "nalu_bytes");
+                if end < start + 2 {
+                    assert!(matches!(
+                        error,
+                        H264CodecError::Wire(WireCodecError::UnexpectedEof { .. })
+                    ));
+                    assert_eq!(tail, input.slice(start..));
+                    assert_eq!(payload.status, NodeStatus::Truncated);
+                    assert_eq!(payload.span.byte_range(), start..end);
+                    assert_eq!(
+                        bound.progress,
+                        PayloadProgress::ShortBy((start + 2 - end) as u32)
+                    );
+                } else {
+                    assert!(matches!(error, H264CodecError::ForbiddenZeroBitSet(0x80)));
+                    assert_eq!(tail, input.slice(start + 2..));
+                    if header == ext {
+                        assert_eq!(payload.status, NodeStatus::Ok);
+                        assert_eq!(payload.span.byte_range(), start..start + 2);
+                        assert_eq!(bound.progress, PayloadProgress::Consumed(2));
+                    } else {
+                        assert_eq!(payload.status, NodeStatus::Invalid);
+                        assert_eq!(bound.progress, PayloadProgress::Consumed(1));
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn high_profile_tail_truncation_and_non_high_profile_encode_validation() {
+        use wire_codec::InspectLabel;
+
         let full_wire: &[u8] = &[
             0x01, 0x64, 0x00, 0x1f, 0xff, 0xe0, 0x00, // High profile (100), 0 SPS, 0 PPS
             0xfd, 0xf8, 0xf8, 0x00, // 4-byte SpsExtRelated
@@ -489,6 +668,7 @@ mod tests {
         assert!(decoded.sps_ext_related.is_none());
         let report_ok = AvcDecoderConfigurationRecord::inspect_bytes(omitted);
         assert!(report_ok.is_ok());
+        assert!(report_ok.tree.find_by_path(CHROMA_PATH).is_none());
 
         // 1..=3 trailing bytes -> enters SpsExtRelated::decode_wire and fails with UnexpectedEof.
         for tail_len in 1..=3 {
@@ -502,7 +682,12 @@ mod tests {
                 "expected UnexpectedEof for tail_len={tail_len}, got {err:?}"
             );
             let report = AvcDecoderConfigurationRecord::inspect_bytes(truncated);
-            assert!(report.parsed.is_err());
+            assert!(matches!(
+                report.parsed,
+                Err(H264CodecError::Wire(WireCodecError::UnexpectedEof { .. }))
+            ));
+            let chroma = report.tree.find_by_path(CHROMA_PATH).unwrap();
+            assert_eq!(chroma.value_info(), ChromaFormatIdc::Chroma420.value_info());
             assert!(
                 report
                     .tree

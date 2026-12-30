@@ -757,3 +757,39 @@ fn a_client_must_not_redirect_a_server_to_another_session() {
         }]
     ));
 }
+
+#[test]
+fn a_malformed_publish_retires_existing_sources_only_for_that_track() {
+    let (_, mut server) = pair();
+    for (i, name) in [(0, b't'), (1, b'u')] {
+        let stream = StreamId::new(Side::Client, Dir::Bi, i);
+        let id = RequestId(2 * i);
+        server.handle_bi_stream_data(
+            stream,
+            &[0x1d, 6, id.0 as u8, 0, 1, name, i as u8 + 1, 0],
+            false,
+        );
+        assert_eq!(server.poll().events.len(), 1);
+        let track = FullTrackName::new(TrackNamespace(vec![]), vec![name]);
+        server.accept_publish(id, track, TrackAlias(i + 1));
+        server.poll();
+    }
+    let stream = StreamId::new(Side::Client, Dir::Bi, 2);
+    server.handle_bi_stream_data(
+        stream,
+        &[0x1d, 10, 4, 0, 1, b't', 3, 0, 0x30, 1, 0, 1],
+        false,
+    );
+    let poll = server.poll();
+    assert!(poll.actions.iter().any(|a| matches!(a, MoqtTransportAction::ResetStream { stream_id,code: StreamResetErrorCode::MalformedTrack } if stream_id.index() == 0)), "{poll:?}");
+    server.handle_datagram(Bytes::from_static(&[0x0c, 1, 2, b'x']));
+    server.handle_datagram(Bytes::from_static(&[0x0c, 2, 2, b'y']));
+    assert!(matches!(
+        server.drain_events().as_slice(),
+        [MoqtSessionEvent::InboundObject {
+            request_id: RequestId(2),
+            ..
+        }]
+    ));
+    assert!(!server.is_closed());
+}

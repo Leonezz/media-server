@@ -104,10 +104,23 @@ pub struct Signal {
 #[wire(spec = media_standards::H265_V10, syntax = "Annex E.2.1", semantics = "Annex E.3.1")]
 pub struct Colour {
     /// 8-bit CICP colour primaries code specifying source chromaticity coordinates.
+    #[wire(
+        values = wire_codec::cicp::CicpColorPrimariesV4,
+        reference(spec = media_standards::H265_V10, clause = "Table E.3", role = value_table),
+    )]
     pub colour_primaries: u8,
     /// 8-bit CICP transfer characteristics code specifying the opto-electronic transfer function.
+    #[wire(
+        values = wire_codec::cicp::CicpTransferCharacteristicsV4,
+        reference(spec = media_standards::H265_V10, clause = "Table E.4", role = value_table),
+    )]
     pub transfer_characteristics: u8,
     /// Identifies the matrix used to derive luma and chroma from the colour components.
+    #[wire(
+        values = wire_codec::cicp::CicpMatrixCoefficientsV4,
+        reference(spec = media_standards::H265_V10, clause = "Table E.5", role = value_table),
+        note = "Codes 0, 16 and 17 require equal luma and chroma bit depths and 4:4:4 chroma.",
+    )]
     pub matrix_coeffs: u8,
 }
 
@@ -679,6 +692,15 @@ mod tests {
             assert_eq!(node.span.end, BitPos::new(start as u32 + 1, 1));
             assert_eq!(node.span.effective_bits, 8);
             assert_eq!(
+                node.value_info().unwrap().label,
+                ["BT.2020", "PQ (SMPTE 2084)", "BT.2020 NCL"][i]
+            );
+            assert!(
+                node.semantics()
+                    .refs()
+                    .any(|r| r.spec == &media_standards::H273_V4)
+            );
+            assert_eq!(
                 tree.node_at_bit(BitPos::new(start as u32 + 1, 0)),
                 BitHit::Node(node.id)
             );
@@ -688,6 +710,7 @@ mod tests {
             assert!(cut.parsed.is_err());
             let partial = cut.tree.find_by_path(field).unwrap();
             assert_eq!(partial.status, NodeStatus::Truncated);
+            assert!(partial.value_info().is_none());
             assert_eq!(partial.span.start, node.span.start);
         }
         for (field, value) in [

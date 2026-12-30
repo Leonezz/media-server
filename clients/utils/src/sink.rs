@@ -14,7 +14,11 @@ use media_core::MediaFrame;
 
 use crate::errors::ClientUtilsError;
 mod driver;
+#[cfg(feature = "rtp-playout")]
+mod rtp;
 pub use driver::{DeliveryDriver, DeliveryProgress, SessionOptions, settle_delivery};
+#[cfg(feature = "rtp-playout")]
+pub use rtp::{RtpPlayout, RtpPlayoutMedia, RtpPlayoutTrack, RtpSync, RtpSyncFallback};
 /// Bound shared by the five protocol drivers. Acceptance and flush semantics
 /// come exclusively from futures::Sink.
 pub trait FrameSink:
@@ -22,6 +26,14 @@ pub trait FrameSink:
 {
 }
 impl<S: Sink<SequencedMediaFrame, Error: Into<ClientUtilsError>> + Send + Unpin> FrameSink for S {}
+
+/// Media kinds accepted for playback. Negotiation and transport fallback use
+/// `None` until the active session has confirmed its selection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlaybackTracks {
+    pub audio: bool,
+    pub video: bool,
+}
 
 /// Assembled [`MediaFrame`] tagged with its session-monotonic `frame_seq` (correlating 1:1 with
 /// [`crate::tap::TapQosEvent::FrameLineage::frame_seq`]) and monotonic receipt timestamp.

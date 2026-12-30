@@ -152,7 +152,7 @@ fn parse_request(
 
 fn source_hint(tab: &SessionState, av2_stream: bool) -> String {
     let session = &tab.session;
-    let format = session.format.short_label();
+    let format = session.summary.source_label();
     let source = match session.export_capability() {
         ExportCapability::Reconstructed => t!("export_flv"),
         ExportCapability::Remux if av2_stream => t!("export_av2"),

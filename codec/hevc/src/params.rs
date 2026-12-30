@@ -334,14 +334,19 @@ impl InspectLabel for HevcExtraSliceHeaderBits {}
 /// ITU-T H.265 Table 6-1 `chroma_format_idc` (`0..=3`).
 #[repr(u8)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+#[inspect(table = "hevc.chroma_format_idc", spec = media_standards::H265_V10, clause = "Table 6-1")]
 pub enum HevcChromaFormatIdc {
+    /// Monochrome sampling with only a luma array.
     #[inspect(label = "4:0:0 (Monochrome)")]
     Monochrome = 0,
+    /// Chroma arrays have half the luma width and half the luma height.
     #[default]
     #[inspect(label = "4:2:0")]
     Chroma420 = 1,
+    /// Chroma arrays have half the luma width and the full luma height.
     #[inspect(label = "4:2:2")]
     Chroma422 = 2,
+    /// All three arrays have the same resolution and may be coded as separate planes.
     #[inspect(label = "4:4:4")]
     Chroma444 = 3,
 }
@@ -353,10 +358,10 @@ impl HevcChromaFormatIdc {
 
     pub fn try_from_u64(val: u64) -> HevcCodecResult<Self> {
         match val {
-            0 => Ok(Self::Monochrome),
-            1 => Ok(Self::Chroma420),
-            2 => Ok(Self::Chroma422),
-            3 => Ok(Self::Chroma444),
+            v if v == Self::Monochrome as u64 => Ok(Self::Monochrome),
+            v if v == Self::Chroma420 as u64 => Ok(Self::Chroma420),
+            v if v == Self::Chroma422 as u64 => Ok(Self::Chroma422),
+            v if v == Self::Chroma444 as u64 => Ok(Self::Chroma444),
             other => Err(HevcCodecError::InvalidParameterSet {
                 context: "SPS chroma_format_idc",
                 reason: format!("value {other} out of range 0..=3"),
@@ -671,7 +676,8 @@ pub struct HevcSps {
     /// Sequence parameter set identifier (ue(v), 0..=15) referenced by PPSs and SEI messages.
     #[wire(rename = "sps_seq_parameter_set_id")]
     pub sps_id: HevcSpsId,
-    /// Chroma subsampling format (ue(v), 0 = 4:0:0, 1 = 4:2:0, 2 = 4:2:2, 3 = 4:4:4). 3 enables separate_colour_plane_flag.
+    /// Chroma sampling format. Only 4:4:4 signals separate_colour_plane_flag.
+    #[wire(values = HevcChromaFormatIdc)]
     pub chroma_format_idc: HevcChromaFormatIdc,
     /// Conditional 1-bit flag (present only when chroma_format_idc is 3) indicating independent coding of the three 4:4:4 colour planes.
     pub separate_colour_plane_flag: bool,
@@ -736,7 +742,8 @@ impl HevcSps {
         }
     }
 
-    /// Shared RBSP parser serving both production `RbspBitReader` and traced `InspectBitReader`.
+    /// Read the configuration prefix through bit_depth_chroma_minus8.
+    /// The slice parameter reader continues on this same cursor.
     pub fn decode_rbsp<C: BitCursor>(br: &mut C) -> HevcCodecResult<Self> {
         let f = &Self::F;
         let cwf = &HevcConformanceWindow::F;
@@ -820,6 +827,8 @@ impl HevcSps {
         Ok(sps)
     }
 
+    /// Extract hvcC metadata without requiring a supported SPS tail.
+    /// Use [`WireInspect::decode_wire`] to validate the full parameter-set syntax.
     pub fn from_nalu(nalu: &HevcNalUnit) -> HevcCodecResult<Self> {
         if nalu.header.nal_unit_type != HevcNaluType::SpsNut {
             return Err(HevcCodecError::UnexpectedNaluType {
@@ -915,6 +924,8 @@ impl HevcSps {
     }
 }
 
+/// Read one bounded SPS NAL through its RBSP trailing bits and return the
+/// configuration summary. Syntax acceptance alone does not establish decodability.
 impl WireInspect for HevcSps {
     type Error = HevcCodecError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
@@ -927,14 +938,9 @@ impl WireInspect for HevcSps {
                 actual: header.nal_unit_type,
             });
         }
-        let rem = c.remaining();
-        if C::TRACING {
-            c.rbsp_bits(Self::F.sps_rbsp, rem, |b| {
-                SliceSps::decode_rbsp(b).map(|record| record.sps)
-            })
-        } else {
-            c.rbsp_bits(Self::F.sps_rbsp, rem, Self::decode_rbsp)
-        }
+        c.rbsp_bits(Self::F.sps_rbsp, c.remaining(), |b| {
+            SliceSps::decode_rbsp(b).map(|record| record.sps)
+        })
     }
 }
 
@@ -993,6 +999,8 @@ pub struct HevcPps {
 }
 
 impl HevcPps {
+    /// Extract hvcC metadata without requiring a supported PPS tail.
+    /// Use [`WireInspect::decode_wire`] to validate the full parameter-set syntax.
     pub fn from_nalu(nalu: &HevcNalUnit) -> HevcCodecResult<Self> {
         if nalu.header.nal_unit_type != HevcNaluType::PpsNut {
             return Err(HevcCodecError::UnexpectedNaluType {
@@ -1004,6 +1012,8 @@ impl HevcPps {
         Self::decode_rbsp(&mut br)
     }
 
+    /// Read the configuration prefix through num_extra_slice_header_bits.
+    /// The slice parameter reader continues on this same cursor.
     pub fn decode_rbsp<C: BitCursor>(b: &mut C) -> HevcCodecResult<Self> {
         let f = &Self::F;
         let pps_id = b.try_map_ue(f.pps_id, HevcPpsId::try_from_u64)?;
@@ -1064,6 +1074,8 @@ impl HevcPps {
     }
 }
 
+/// Read one bounded PPS NAL through its RBSP trailing bits and return the
+/// configuration summary. Resolution against an SPS is a separate operation.
 impl WireInspect for HevcPps {
     type Error = HevcCodecError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
@@ -1076,14 +1088,9 @@ impl WireInspect for HevcPps {
                 actual: header.nal_unit_type,
             });
         }
-        let rem = c.remaining();
-        if C::TRACING {
-            c.rbsp_bits(Self::F.pps_rbsp, rem, |b| {
-                SlicePps::decode_rbsp(b).map(|record| record.pps)
-            })
-        } else {
-            c.rbsp_bits(Self::F.pps_rbsp, rem, Self::decode_rbsp)
-        }
+        c.rbsp_bits(Self::F.pps_rbsp, c.remaining(), |b| {
+            SlicePps::decode_rbsp(b).map(|record| record.pps)
+        })
     }
 }
 

@@ -154,9 +154,196 @@ mod tests {
     }
 
     #[test]
+    fn rist_range_nack_standard_single_range_vector() {
+        // VSF TR-06-1:2020 §5.3.2.2, including footnote 1. The APP SSRC
+        // belongs to the media source. There is no second SSRC after RIST.
+        let raw = Bytes::from_static(&[
+            0x80, 0xcc, 0x00, 0x03, 0x11, 0x22, 0x33, 0x45, 0x52, 0x49, 0x53, 0x54, 0xff, 0xff,
+            0x00, 0x02,
+        ]);
+        let nack = RistRangeNack::decode_exact(raw.clone()).unwrap();
+        assert_eq!(nack.media_ssrc, 0x1122_3345);
+        assert_eq!(
+            nack.ranges,
+            [RistSeqRange {
+                start: u16::MAX,
+                additional: 2,
+            }]
+        );
+        let report = RistRangeNack::inspect_bytes(raw.clone());
+        assert_eq!(report.parsed.unwrap(), nack);
+        assert_eq!(nack.encode_to_bytes().unwrap(), raw);
+    }
+
+    fn assert_contiguous(tree: &wire_codec::SyntaxTree, bytes: usize) {
+        use wire_codec::{BitPos, NodeStatus};
+
+        assert!(!tree.output_budget_exhausted);
+        assert!(tree.diagnostics.is_empty());
+        assert_eq!(tree.root().unwrap().span.start, BitPos::from_byte(0));
+        assert_eq!(tree.root().unwrap().span.end, BitPos::from_byte(bytes));
+        for parent in &tree.nodes {
+            assert_eq!(parent.status, NodeStatus::Ok);
+            let mut next = parent.span.start;
+            let mut has_children = false;
+            for child in tree.nodes.iter().filter(|n| n.parent == Some(parent.id)) {
+                assert_eq!(child.span.start, next);
+                assert!(child.span.end <= parent.span.end);
+                assert!(child.span.end > child.span.start);
+                next = child.span.end;
+                has_children = true;
+            }
+            if has_children {
+                assert_eq!(next, parent.span.end);
+            }
+        }
+    }
+
+    #[test]
+    fn rist_range_nack_bit_spans_and_fragmented_input() {
+        use wire_codec::{BitHit, BitPos, NodeStatus, WireCodecError};
+
+        let raw = Bytes::from_static(b"\x80\xcc\x00\x03\x11\x22\x33\x44RIST\x00\x10\x00\x02");
+        let report = RistRangeNack::inspect_bytes(raw.clone());
+        let nack = report.parsed.unwrap();
+        assert_contiguous(&report.tree, raw.len());
+        for (path, start, end) in [
+            ("common_header.version", 0, 2),
+            ("common_header.padding", 2, 3),
+            ("common_header.subtype", 3, 8),
+            ("common_header.payload_type", 8, 16),
+            ("length_words", 16, 32),
+            ("body.media_ssrc", 32, 64),
+            ("body.name", 64, 96),
+            ("body.ranges[0].start", 96, 112),
+            ("body.ranges[0].additional", 112, 128),
+        ] {
+            let node = report.tree.find_by_path(path).unwrap();
+            assert_eq!(node.span.start, BitPos::from_total_bits(0, start));
+            assert_eq!(node.span.end, BitPos::from_total_bits(0, end));
+            for bit in start..end {
+                assert_eq!(
+                    report.tree.node_at_bit(BitPos::from_total_bits(0, bit)),
+                    BitHit::Node(node.id)
+                );
+            }
+        }
+        assert_eq!(
+            RistRangeNack::from_app_fields(0, 0x1122_3344, *b"RIST", raw.slice(12..)).unwrap(),
+            nack
+        );
+        for cut in 0..raw.len() {
+            let prefix = raw.slice(..cut);
+            let error = RistRangeNack::decode_exact(prefix.clone()).unwrap_err();
+            let report = RistRangeNack::inspect_bytes(prefix);
+            assert!(matches!(
+                error,
+                RistFormatError::Wire(WireCodecError::UnexpectedEof { .. })
+            ));
+            assert_eq!(error.to_string(), report.parsed.unwrap_err().to_string());
+            let diagnostic = report.tree.diagnostics.first().unwrap();
+            let node = report.tree.get(diagnostic.node_id).unwrap();
+            assert_eq!(node.status, NodeStatus::Truncated);
+            assert_eq!(diagnostic.span.end, BitPos::from_byte(cut));
+        }
+        for cut in 1..raw.len() {
+            let mut split = std::collections::VecDeque::from([0u8; 16]);
+            split.drain(..raw.len() - cut);
+            split.as_mut_slices().0.copy_from_slice(&raw[..cut]);
+            split.extend(&raw[cut..]);
+            assert_eq!(split.as_slices().0.len(), cut);
+            assert_eq!(RistRangeNack::decode_exact(split).unwrap(), nack);
+        }
+        let mut joined = BytesMut::from(raw.as_ref());
+        joined.extend_from_slice(&raw);
+        let joined = joined.freeze();
+        let (decoded, suffix) = RistRangeNack::decode_prefix(joined.clone()).unwrap();
+        let (report, traced_suffix) = RistRangeNack::inspect_prefix(joined.clone());
+        assert_eq!(decoded, nack);
+        assert_eq!(report.parsed.unwrap(), nack);
+        assert_eq!(suffix, raw);
+        assert_eq!(traced_suffix, raw);
+        assert!(matches!(
+            RistRangeNack::decode_exact(joined.clone()),
+            Err(RistFormatError::Wire(WireCodecError::TrailingBytes(16)))
+        ));
+        assert!(matches!(
+            RistRangeNack::inspect_bytes(joined).parsed,
+            Err(RistFormatError::Wire(WireCodecError::TrailingBytes(16)))
+        ));
+    }
+
+    #[test]
+    fn rist_range_nack_bounds_and_malformed_fields() {
+        use wire_codec::NodeStatus;
+
+        // Independent wire fixture for exactly sixteen requests (length = 18).
+        let mut raw = b"\x80\xcc\x00\x12\x11\x22\x33\x44RIST".to_vec();
+        for index in 0..16u8 {
+            raw.extend_from_slice(&[0, index, 0, 0]);
+        }
+        let report = RistRangeNack::inspect_slice(&raw);
+        assert_contiguous(&report.tree, raw.len());
+        let mut nack = report.parsed.unwrap();
+        assert_eq!(nack.ranges.len(), 16);
+        assert_eq!(nack.ranges[15].start, 15);
+        assert_eq!(nack.encode_to_vec().unwrap(), raw);
+        assert_eq!(RistRangeNack::decode_exact(&raw[..]).unwrap(), nack);
+
+        for (index, value, path) in [
+            (0, 0x40, "common_header.version"),
+            (0, 0x81, "common_header.subtype"),
+            (1, 0xcd, "common_header.payload_type"),
+            (3, 2, "length_words"),
+            (3, 19, "length_words"),
+            (8, b'X', "body.name"),
+        ] {
+            let mut bad = raw.clone();
+            bad[index] = value;
+            let error = RistRangeNack::decode_exact(&bad[..]).unwrap_err();
+            let report = RistRangeNack::inspect_slice(&bad);
+            assert_eq!(error.to_string(), report.parsed.unwrap_err().to_string());
+            let field = report.tree.find_by_path(path).unwrap();
+            assert_eq!(field.status, NodeStatus::Invalid);
+            assert!(
+                report
+                    .tree
+                    .diagnostics
+                    .iter()
+                    .any(|d| { d.node_id == field.id && d.span == field.span })
+            );
+        }
+        raw[3] = 19;
+        raw.extend_from_slice(&[0, 16, 0, 0]);
+        assert!(matches!(
+            RistRangeNack::decode_exact(&raw[..]),
+            Err(RistFormatError::TooManyRanges {
+                count: 17,
+                limit: 16
+            })
+        ));
+        let decode = RistRangeNack::from_app_fields;
+        assert!(decode(0, 1, *b"RIST", Bytes::copy_from_slice(&raw[12..])).is_err());
+        assert!(decode(0, 1, *b"RIST", Bytes::new()).is_err());
+        assert!(decode(0, 1, *b"RIST", Bytes::from_static(&[0; 5])).is_err());
+        assert!(decode(1, 1, *b"RIST", Bytes::from_static(&[0; 4])).is_err());
+        assert!(decode(0, 1, *b"FAIL", Bytes::from_static(&[0; 4])).is_err());
+
+        nack.ranges.push(RistSeqRange {
+            start: 16,
+            additional: 0,
+        });
+        let mut out = BytesMut::from(&b"prefix"[..]);
+        assert!(nack.encode(&mut ByteWriter::new(&mut out)).is_err());
+        assert_eq!(&out[..], b"prefix");
+        nack.ranges.clear();
+        assert!(nack.encode(&mut ByteWriter::new(&mut out)).is_err());
+        assert_eq!(&out[..], b"prefix");
+    }
+
+    #[test]
     fn rist_range_nack_roundtrip_inspect_and_ssrc_lsb() {
         let nack = RistRangeNack {
-            sender_ssrc: 0x1122_3344,
             media_ssrc: original_ssrc(0x5566_7789),
             ranges: vec![
                 RistSeqRange {
@@ -179,6 +366,10 @@ mod tests {
         let mut buf = BytesMut::new();
         nack.encode(&mut ByteWriter::new(&mut buf)).unwrap();
         let bytes = buf.freeze();
+        assert_eq!(
+            &bytes[..],
+            b"\x80\xcc\x00\x04\x55\x66\x77\x88RIST\xff\xff\x00\x02\x00\x64\x00\x00"
+        );
         assert_eq!(RistRangeNack::decode_exact(bytes.clone()).unwrap(), nack);
 
         let report = RistRangeNack::inspect_bytes(bytes);
@@ -190,23 +381,25 @@ mod tests {
                 .unwrap()
                 .span
                 .byte_range(),
-            16..18
+            12..14
         );
     }
 
     #[test]
     fn rist_range_nack_honors_rtcp_padding_and_gre_ports() {
-        // V=2, P=1, subtype=0, PT=204, len_words=5 (20B body: 12B header fields + 4B range + 4B padding)
+        // Accept word-aligned RTCP padding, but never count it as a request.
         let padded = Bytes::from_static(&[
-            0xA0, 204, 0x00, 0x05, // common header + length_words = 5
-            0x11, 0x22, 0x33, 0x44, // sender_ssrc
+            0xA0, 204, 0x00, 0x04, 0x55, 0x66, 0x77, 0x88, // media_ssrc
             b'R', b'I', b'S', b'T', // name
-            0x55, 0x66, 0x77, 0x88, // media_ssrc
             0x00, 0x10, 0x00, 0x02, // range start=16, additional=2
             0x00, 0x00, 0x00, 0x04, // 4 bytes padding
         ]);
-        let rep = RistRangeNack::inspect_bytes(padded);
+        let rep = RistRangeNack::inspect_bytes(padded.clone());
+        assert_contiguous(&rep.tree, padded.len());
         let parsed = rep.parsed.unwrap();
+        assert_eq!(RistRangeNack::decode_exact(padded.clone()).unwrap(), parsed);
+        assert_eq!(parsed.media_ssrc, 0x5566_7788);
+        assert_eq!(parsed.encode_to_bytes().unwrap().len(), 16);
         assert_eq!(parsed.ranges.len(), 1);
         assert_eq!(parsed.ranges[0].start, 16);
         assert_eq!(parsed.ranges[0].additional, 2);
@@ -216,7 +409,7 @@ mod tests {
                 .unwrap()
                 .span
                 .byte_range(),
-            20..23
+            16..19
         );
         assert_eq!(
             rep.tree
@@ -224,18 +417,19 @@ mod tests {
                 .unwrap()
                 .span
                 .byte_range(),
-            23..24
+            19..20
         );
 
-        // Invalid padding length (0 or > body) must be rejected.
-        let bad_pad = Bytes::from_static(&[
-            0xA0, 204, 0x00, 0x04, 0x11, 0x22, 0x33, 0x44, b'R', b'I', b'S', b'T', 0x55, 0x66,
-            0x77, 0x88, 0x00, 0x00, 0x00, 0x00,
-        ]);
-        assert!(matches!(
-            RistRangeNack::decode_exact(bad_pad),
-            Err(RistFormatError::InvalidRtcpApp(_))
-        ));
+        // Zero, unaligned, all ranges swallowed and past the body.
+        for pad in [0, 1, 8, 12] {
+            let mut bad = padded.to_vec();
+            *bad.last_mut().unwrap() = pad;
+            assert!(matches!(
+                RistRangeNack::decode_exact(&bad[..]),
+                Err(RistFormatError::InvalidRtcpApp(_))
+            ));
+            assert!(RistRangeNack::inspect_slice(&bad).parsed.is_err());
+        }
 
         // 0x88B6 reduced-overhead GRE records src_port/dst_port directly and payload starts at RTP.
         let gre = GrePacket::reduced_overhead(5000, 1968, &[0x80, 0x21, 0x00, 0x01]);

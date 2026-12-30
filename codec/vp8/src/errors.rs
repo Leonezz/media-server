@@ -53,9 +53,6 @@ pub enum Vp8CodecError {
     #[error("invalid VPx chroma subsampling in vpcC: {0} (must be 0..=3)")]
     InvalidChromaSubsampling(u8),
 
-    #[error("matrix coefficient {0} is reserved in the VP codec binding")]
-    ReservedVpccMatrix(u8),
-
     #[error(
         "incompatible {codec} vpcC profile {profile}, bit depth {depth}, chroma {chroma}, matrix {matrix}"
     )]
@@ -92,7 +89,6 @@ impl Diagnostic for Vp8CodecError {
             Self::InvalidVpccFlags(flags) => reason!("vpcc.flags", flags),
             Self::InvalidBitDepth(depth) => reason!("vpcc.bit_depth", depth),
             Self::InvalidChromaSubsampling(value) => reason!("vpcc.chroma_subsampling", value),
-            Self::ReservedVpccMatrix(value) => reason!("vpcc.reserved_matrix", value),
             Self::IncompatibleVpcc {
                 codec,
                 profile,

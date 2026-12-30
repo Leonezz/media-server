@@ -25,9 +25,6 @@ pub(crate) trait Algorithm:
     fn end(&mut self, _graph: &mut PresentationIndex) {}
     fn reset(&mut self, _graph: &mut PresentationIndex) {}
     fn discard_configuration(&mut self) {}
-    fn in_band_parameter(_kind: &crate::SubUnitKind) -> bool {
-        false
-    }
     fn invalidates_configuration() -> bool {
         false
     }
@@ -69,6 +66,14 @@ impl Algorithm for () {
     fn process(_: &mut RecordProducer<'_, Self>, _: RecordContext<'_>) -> AnalyzerResult<()> {
         Ok(())
     }
+}
+
+/// A committed generation. Continuity is independent of how much source
+/// detail the evidence budget could retain.
+#[derive(Clone, Debug)]
+pub(crate) struct InBandConfiguration {
+    pub reset: bool,
+    pub units: std::sync::Arc<[SubUnitId]>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -113,10 +118,26 @@ impl<A: Algorithm> VideoAnalyzer for Producers<A> {
     }
 }
 impl<A: Algorithm> Producers<A> {
+    /// A new source or a skipped publication invalidates the old configuration.
+    pub(crate) fn reset_track(&mut self, track: TrackId, graph: &mut PresentationIndex) {
+        if let Some(mut old) = self.tracks.remove(&track) {
+            old.algorithm.reset(graph);
+        }
+    }
+
     pub(crate) fn record(
         &mut self,
         graph: &mut PresentationIndex,
         record: RecordContext<'_>,
+    ) -> AnalyzerResult<Option<FrameId>> {
+        self.record_with_update(graph, record, None)
+    }
+
+    pub(crate) fn record_with_update(
+        &mut self,
+        graph: &mut PresentationIndex,
+        record: RecordContext<'_>,
+        update: Option<&InBandConfiguration>,
     ) -> AnalyzerResult<Option<FrameId>> {
         let RecordContext {
             source,
@@ -132,6 +153,11 @@ impl<A: Algorithm> Producers<A> {
             state.pending_configuration = false;
         }
         state.epoch = epoch;
+        // A new description can arrive together with its first in-band
+        // replacement. No previous generation owns this sample at entry.
+        if update.is_some_and(|u| u.reset) {
+            state.config = None;
+        }
         if is_sample {
             let active = state
                 .config
@@ -147,7 +173,6 @@ impl<A: Algorithm> Producers<A> {
             source,
             completed_key: None,
         };
-        let units = || record.children();
         if frame.is_corrupted {
             producer.damage(frame.sub_units.clone());
             state.pending_configuration = false;
@@ -172,16 +197,18 @@ impl<A: Algorithm> Producers<A> {
             };
             // Config children may overlap their owning record. Publish the
             // original record once, never its mounts as extra source bytes.
-            let origins = configuration_origins(record);
+            let (cause, origins) = match update {
+                Some(committed) => (ConfigurationCause::InBand, committed.units.to_vec()),
+                None => (cause, configuration_origins(record)),
+            };
             let id = producer.configure(cause, origins);
             A::configuration(&mut producer, id, record)?;
             return Ok(None);
         }
         if std::mem::take(&mut state.pending_configuration) {
-            let origins = units()
-                .filter(|u| A::in_band_parameter(&u.kind))
-                .map(|u| u.id)
-                .collect();
+            // Only the committing interpreter knows which NALs contributed.
+            // A missing source is preferable to guessing from this sample.
+            let origins = update.map_or_else(Vec::new, |u| u.units.to_vec());
             producer.configure(ConfigurationCause::InBand, origins);
         }
         if frame.kind == FrameKind::Unit && metadata.is_some_and(|m| !m.supported) {

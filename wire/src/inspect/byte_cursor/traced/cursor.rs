@@ -10,8 +10,7 @@ use crate::{
         byte_cursor::LengthPrefix,
         tree::{
             BitCoding, BitOrder, BitPos, BitSpan, ComputedSpec, FieldSpec, InspectLabel,
-            LengthBound, NodeStatus, PayloadProgress, ScopeTarget, SyntaxTree, SyntaxTreeBuilder,
-            SyntaxValue,
+            NodeStatus, ScopeTarget, SyntaxTree, SyntaxTreeBuilder, SyntaxValue,
         },
     },
 };
@@ -34,16 +33,13 @@ impl ByteCursor for InspectByteReader {
     }
 
     #[inline]
-    fn peek_up_to(&self, dst: &mut [u8]) -> usize {
-        let n = self.remaining().min(dst.len());
-        dst[..n].copy_from_slice(&self.root[self.pos..self.pos + n]);
-        n
-    }
-
-    #[inline]
-    fn peek_tail(&self, dst: &mut [u8]) -> usize {
-        let n = self.remaining().min(dst.len());
-        dst[..n].copy_from_slice(&self.root[self.limit - n..self.limit]);
+    fn peek_at(&self, offset: usize, dst: &mut [u8]) -> usize {
+        let bytes = &self.root[self.pos..self.limit];
+        let Some(suffix) = bytes.get(offset..) else {
+            return 0;
+        };
+        let n = suffix.len().min(dst.len());
+        dst[..n].copy_from_slice(&suffix[..n]);
         n
     }
 
@@ -779,25 +775,33 @@ impl ByteCursor for InspectByteReader {
         E: From<WireCodecError> + fmt::Display,
         F: FnOnce(&mut Self::Sub) -> Result<T, E>,
     {
-        let prefix_id = self.builder.next_node_id();
-        let len = prefix.read(self, field, validate)?;
-        let payload = self.builder.next_node_id();
-        let available = self.remaining();
-        let mut progress = None;
-        let result = self.sub_bytes(scope, len, |child| {
-            let result = f(child);
-            progress = Some(PayloadProgress::Consumed((len - child.remaining()) as u32));
-            result
-        });
-        if !self.silent {
-            self.builder.record_length_bound(LengthBound {
-                prefix: prefix_id,
-                payload,
-                progress: progress
-                    .unwrap_or_else(|| PayloadProgress::ShortBy((len - available) as u32)),
+        self.read_length_prefixed(field, prefix, validate, |c, len| {
+            let mut consumed = None;
+            let result = c.sub_bytes(scope, len, |child| {
+                let result = f(child);
+                consumed = Some(len - child.remaining());
+                result
             });
-        }
-        result
+            (result, consumed)
+        })
+    }
+
+    fn length_prefixed_bytes(
+        &mut self,
+        field: FieldSpec,
+        prefix: LengthPrefix,
+        payload: FieldSpec,
+    ) -> WireCodecResult<Bytes> {
+        self.read_length_prefixed(
+            field,
+            prefix,
+            |_| Ok(()),
+            |c, len| {
+                let result = c.bytes(payload, len);
+                let consumed = result.as_ref().ok().map(Bytes::len);
+                (result, consumed)
+            },
+        )
     }
 
     fn sub_bytes_with_raw<Sc, T, E, F>(

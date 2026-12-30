@@ -250,7 +250,15 @@ test('a live source alone gives no evidence of a player or another protocol', ()
 
 test('HLS and DASH report only their own body progress on the current publication', () => {
   const old = node('cmaf_packager_session', 'old', { ...packager.snapshot, publication_id: 'prior' });
-  const windows = [packager, old, pull];
+  const ts = node('cmaf_packager_session', 'ts', { ...packager.snapshot, segment_format: 'mpegts' });
+  const iso = node('cmaf_packager_session', 'iso', { ...packager.snapshot, segment_format: 'dash-isoff' });
+  const windows = [packager, ts, iso, old, pull];
+  assert.match(protocolActivity('hls-ts_play', hub, windows), /HLS-TS.*1 个活跃窗口.*3 次请求/);
+  assert.equal(protocolActivity('hls-ts_play', hub, [packager, old]), null);
+  assert.equal(protocolActivity('dash_play', hub, [ts, iso]), null);
+  assert.equal(protocolActivity('dash-isoff_play', hub, [ts, packager, old]), null);
+  assert.equal(protocolActivity('hls_play', hub, [ts, iso]), null);
+  assert.match(protocolActivity('dash-isoff_play', hub, windows), /DASH ISO BMFF.*1 个活跃窗口.*1 次请求/);
   assert.match(protocolActivity('hls_play', hub, windows), /HLS.*3 次请求.*93 B.*状态错误 1.*失败及超时 0/);
   assert.match(protocolActivity('dash_play', hub, windows), /DASH.*1 次请求.*0 B.*状态错误 0.*失败及超时 1/);
   assert.equal(protocolActivity('hls_play', hub, [old, pull]), null);

@@ -990,12 +990,14 @@ impl AnalysisSession {
         &self,
         id: ConfigurationId,
     ) -> impl Iterator<Item = SourceSpan> + '_ {
-        self.unit_spans(
-            self.presentation()
-                .configuration(id)
-                .into_iter()
-                .flat_map(|c| &c.units),
-        )
+        let configuration = self.presentation().configuration(id);
+        let base = configuration.and_then(|c| self.queries().container()?.configuration_base(c));
+        base.into_iter()
+            .map(|range| SourceSpan {
+                source: self.source_id,
+                range,
+            })
+            .chain(self.unit_spans(configuration.into_iter().flat_map(|c| &c.units)))
     }
 
     fn unit_spans<'a>(

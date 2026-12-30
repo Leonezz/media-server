@@ -28,13 +28,12 @@ impl HlsPullEngine {
         master: &MasterPlaylist,
     ) -> HlsClientResult<MasterTargets> {
         let variant = select_variant(master, layer)?;
-        let codecs = if self.purpose == SegmentPurpose::CmafPlayback
-            && self.demux_config.demux.include_video
-        {
-            ManifestCodecs::parse(variant.codecs.as_deref())?
-        } else {
-            ManifestCodecs::default()
-        };
+        let codecs =
+            if self.purpose == SegmentPurpose::Playback && self.demux_config.demux.include_video {
+                ManifestCodecs::parse(variant.codecs.as_deref())?
+            } else {
+                ManifestCodecs::default()
+            };
         let primary_url = resolve_hls_url(master_url, &variant.uri)?;
         let audio_url = if let Some(ref group_id) = variant.audio
             && let Some(rendition) = select_rendition(master, MediaType::Audio, group_id)

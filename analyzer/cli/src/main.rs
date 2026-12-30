@@ -614,9 +614,14 @@ fn render_findings(
             use std::fmt::Write;
             let _ = writeln!(
                 out,
-                "Session: {} | Format: {} | Size: {} B | Duration: {} ms | Frames: {} (Key: {})",
+                "Session: {} | {}: {} | Size: {} B | Duration: {} ms | Frames: {} (Key: {})",
                 session.name,
-                report.summary.format.short_label(),
+                if report.summary.live_source.is_some() {
+                    "Source"
+                } else {
+                    "Format"
+                },
+                report.summary.source_label(),
                 report.summary.total_bytes,
                 report.summary.duration_ms,
                 report.summary.frame_count,
@@ -1152,6 +1157,69 @@ fn append_frame_context(out: &mut String, session: &AnalysisSession, frame_id: F
 mod tests {
     use super::*;
     use analyzer_core::{PacketId, TrackId};
+
+    #[test]
+    fn transport_query_preserves_a_queue_decision_without_a_delivered_record() {
+        use analyzer_core::{
+            ByteSource, InspectTarget, LiveQueueDecision, QueueEffect, QueueFrameAction,
+            QueueTrigger, RecoveryCause, SessionOrigin, TransportEvent, TransportId,
+        };
+        use analyzer_inputs::{
+            SessionBuilder,
+            formats::RTSP,
+            ingest::{IngestDraft, LocalDelivery},
+        };
+
+        let mut draft = IngestDraft::default();
+        let id = TransportId(0);
+        draft.transport.push(TransportEvent {
+            id,
+            index: 0,
+            timestamp_us: 27,
+            direction: "Local".into(),
+            protocol: "Delivery".into(),
+            summary: String::new(),
+            byte_range: 0..0,
+            inspect_target: InspectTarget::RawBytes,
+            wire: None,
+        });
+        let decision = LiveQueueDecision {
+            trigger: QueueTrigger::Offer { frame_seq: 22 },
+            effect: QueueEffect::Frame {
+                frame: 11,
+                action: QueueFrameAction::Trimmed {
+                    cause: RecoveryCause::ByteLimit,
+                },
+            },
+        };
+        draft
+            .container_configs
+            .record_local_delivery(id, LocalDelivery::Queue(decision))
+            .unwrap();
+        let source = ByteSource::from_bytes("live", Default::default());
+        let session = SessionBuilder::new(RTSP, SessionOrigin::LiveTransport)
+            .finish(source, draft)
+            .unwrap();
+        let cli = Cli::try_parse_from(["yams-probe", "query", "transport"]).unwrap();
+        let Command::Query(q) = cli.command else {
+            unreachable!()
+        };
+        let report = q
+            .prepare_indexed()
+            .unwrap()
+            .execute(Some(&session))
+            .unwrap();
+        let row = &report.data["rows"][0];
+        assert_eq!(
+            row["live_queue"],
+            serde_json::json!({
+                "trigger": {"kind":"offer", "frame_seq":22},
+                "effect": {"kind":"frame", "frame":11, "action":{"kind":"trimmed", "cause":"byte_limit"}},
+            })
+        );
+        assert!(row.get("delivery").is_none());
+        assert!(row.get("records").is_none());
+    }
 
     #[test]
     fn av2_display_query_filters_composition_time_but_keeps_trigger_identity() {

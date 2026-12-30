@@ -88,7 +88,7 @@ def payloads(log):
 
 def verify_object_relay(mode, publisher, subscriber, log):
     announced, upstream, events = publisher
-    requested, downstream, _ = subscriber
+    requested, downstream, received_events = subscriber
     assert [m["type"] for m in announced] == ["publish_namespace", "subscribe_ok", "publish_done"]
     assert [m["type"] for m in upstream] == ["setup", "request_ok", "subscribe"]
     assert [m["type"] for m in requested] == ["subscribe"]
@@ -99,7 +99,24 @@ def verify_object_relay(mode, publisher, subscriber, log):
         assert request["track_namespace"] == namespace and request["track_name"]["value"] == "clock"
     dynamic_groups = [{"type": 0x30, "value": 1}]
     assert downstream[1]["track_properties"] == announced[1]["track_properties"] == dynamic_groups
-    assert (downstream[2]["streams_count"] > 0) == (mode == "subgroup")
+    # imquic 134ccba examples/moq-pub.c sends SUBSCRIPTION_ENDED (3)
+    # on SIGINT. This code was removed before draft 23. Section 13
+    # maps unknown codes to INTERNAL_ERROR, and a lost publisher is
+    # not a GOAWAY. A created message alone is not a delivery receipt.
+    upstream_done, received_done = announced[2], downstream[2]
+    statuses = upstream_done["status_code"], received_done["status_code"]
+    streams = upstream_done["streams_count"], received_done["streams_count"]
+    print(f"imquic {mode} clock PUBLISH_DONE statuses={statuses} streams={streams}", flush=True)
+    assert statuses == (3, 0), (mode, statuses)
+    # Section 9.9 counts streams per subscription, not end to end. This
+    # fixture has one track per peer and no Fill. Require full trace
+    # coverage on each hop, even if the clock rolled into another group
+    # just before the sender exited and only the first hop saw that group.
+    for hop, trace, count in zip(("created", "parsed"), (events, received_events), streams):
+        event_name = f"moqt:subgroup_header_{hop}"
+        ids = {e["data"]["stream_id"] for e in trace if e.get("name") == event_name}
+        assert len(ids) == count, (mode, hop, "stream count vs traced headers", count, len(ids))
+        assert bool(ids) == (mode == "subgroup"), (mode, hop, count)
 
     # The clock sends the date through the minute, then the seconds. Match
     # by location because datagrams can arrive in either order.

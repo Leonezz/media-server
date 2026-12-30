@@ -1,12 +1,14 @@
 use std::{
     borrow::Cow,
+    ops::Range,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use bytes::{Buf, Bytes};
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireDecode,
-    WireEncode, WireInspect, WireSchema,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, InspectValues, RefRole,
+    StructSchema, ValueInfo, ValueKey, ValueStatus, ValueTable, WireDecode, WireEncode,
+    WireInspect, WireSchema,
 };
 
 use crate::errors::{RtpError, RtpResult};
@@ -82,19 +84,21 @@ impl CsrcList {
 )]
 #[wire_transient(
     csrc_count,
+    domain = Numeric,
     doc = "Number of contributing sources listed in this header."
 )]
 pub struct RtpHeader {
     /// Profile-specific marker. Its interpretation depends on the payload format.
     pub marker: bool,
     /// Seven-bit code. The static RTP/AVP assignments may be superseded by session bindings.
-    #[wire(values = iana_formats::rtp_parameters::StaticRtpPayloadTypeInfo,
+    #[wire(domain = Negotiated, values = iana_formats::rtp_parameters::StaticRtpPayloadTypeInfo,
         reference(spec = media_standards::RFC3551, role = semantics, clause = "6"))]
     payload_type: PayloadType,
     /// Per-source packet sequence number, incremented modulo 65536.
+    #[wire(domain = Numeric)]
     pub sequence_number: u16,
     /// Sampling instant of the first payload octet in the payload format's clock.
-    #[wire(unit = "clock ticks")]
+    #[wire(unit = "clock ticks", domain = Numeric)]
     pub timestamp: u32,
     /// Synchronization source identifier within this RTP session.
     #[wire(hex)]
@@ -105,10 +109,17 @@ pub struct RtpHeader {
     /// Optional profile-defined header extension following the CSRC list when the X bit is set.
     #[wire(syntax = "5.3.1")]
     header_extension: Option<RtpHeaderExtension>,
+    /// Local provenance accompanying the header through payload reassembly.
+    /// Neither transmitted nor reconstructed from sequence numbers.
+    #[wire(skip)]
+    pub origins: crate::packet::sequencer::PacketOrigins,
 }
 
 pub const ONE_BYTE_EXTENSION_PROFILE: u16 = 0xBEDE;
 pub const TWO_BYTE_EXTENSION_PROFILE: u16 = 0x1000;
+// RFC 8285 §4.3 leaves the low four bits available to the application.
+const TWO_BYTE_EXTENSION_PROFILES: std::ops::RangeInclusive<u16> =
+    TWO_BYTE_EXTENSION_PROFILE..=TWO_BYTE_EXTENSION_PROFILE | 0x000f;
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::RFC8285, syntax = "4")]
@@ -118,19 +129,23 @@ pub const TWO_BYTE_EXTENSION_PROFILE: u16 = 0x1000;
 )]
 #[wire_transient(
     len_minus_1,
+    domain = Numeric,
     syntax = "4.2",
     doc = "One-byte form. Element data length minus one."
 )]
 #[wire_transient(
     length,
     unit = "bytes",
+    domain = Numeric,
     syntax = "4.3",
     doc = "Two-byte form. Element data length."
 )]
 pub struct RtpHeaderExtensionEntry {
     /// Local identifier bound to an extension URI by signaling.
+    #[wire(domain = Negotiated)]
     pub id: u8,
     /// Extension element data bytes (1..=16 bytes in one-byte form, 0..=255 bytes in two-byte form).
+    #[wire(domain = Opaque)]
     pub payload: Bytes,
 }
 
@@ -140,6 +155,7 @@ pub struct RtpHeaderExtensionEntry {
 #[wire_transient(
     length,
     unit = "words",
+    domain = Numeric,
     doc = "Number of 32-bit words following the extension header."
 )]
 #[wire_scope(
@@ -165,11 +181,12 @@ pub struct RtpHeaderExtensionEntry {
 )]
 #[wire_transient(
     opaque_bytes,
+    domain = Opaque,
     doc = "Unparsed extension bytes for unknown profile identifiers or a truncated element tail."
 )]
 pub struct RtpHeaderExtension {
     /// Profile identifier selecting the extension format.
-    #[wire(hex)]
+    #[wire(hex, values = RtpExtProfile)]
     profile_defined: u16,
     /// Raw 32-bit-aligned extension payload bytes (length * 4 bytes) following the 4-byte extension header.
     bytes: Bytes,
@@ -282,6 +299,35 @@ impl RtpHeaderExtension {
     /// Parse RFC 8285 One-Byte (`0xBEDE`) or Two-Byte (`0x1000`) extension entries.
     pub fn parse_entries(&self) -> RtpResult<Vec<RtpHeaderExtensionEntry>> {
         let mut entries = Vec::new();
+        self.visit_entry_payloads(|id, range| {
+            entries.push(RtpHeaderExtensionEntry {
+                id,
+                payload: self.bytes.slice(range),
+            });
+        })?;
+        Ok(entries)
+    }
+
+    /// Zero the values of all matching RFC 8285 entries in their original byte
+    /// ranges. Preserve profile bits, padding, element headers and opaque data.
+    /// The returned extension shares the input bytes if no value changes.
+    pub fn zeroed_values(&self, ids: &[u8]) -> RtpResult<Self> {
+        let mut changed = None;
+        self.visit_entry_payloads(|id, range| {
+            if ids.contains(&id) && self.bytes[range.clone()].iter().any(|&byte| byte != 0) {
+                changed.get_or_insert_with(|| self.bytes.to_vec())[range].fill(0);
+            }
+        })?;
+        Ok(match changed {
+            Some(bytes) => Self {
+                profile_defined: self.profile_defined,
+                bytes: Bytes::from(bytes),
+            },
+            None => self.clone(),
+        })
+    }
+
+    fn visit_entry_payloads(&self, mut visit: impl FnMut(u8, Range<usize>)) -> RtpResult<()> {
         let data = self.bytes.as_ref();
         let mut offset = 0;
 
@@ -303,13 +349,10 @@ impl RtpHeaderExtension {
                         "truncated one-byte rtp header extension".to_string(),
                     ));
                 }
-                entries.push(RtpHeaderExtensionEntry {
-                    id,
-                    payload: self.bytes.slice(offset..offset + len),
-                });
+                visit(id, offset..offset + len);
                 offset += len;
             }
-        } else if (self.profile_defined & 0xFFF0) == TWO_BYTE_EXTENSION_PROFILE {
+        } else if TWO_BYTE_EXTENSION_PROFILES.contains(&self.profile_defined) {
             while offset < data.len() {
                 let id = data[offset];
                 if id == 0 {
@@ -328,15 +371,12 @@ impl RtpHeaderExtension {
                         "truncated two-byte rtp header extension payload".to_string(),
                     ));
                 }
-                entries.push(RtpHeaderExtensionEntry {
-                    id,
-                    payload: self.bytes.slice(offset..offset + len),
-                });
+                visit(id, offset..offset + len);
                 offset += len;
             }
         }
 
-        Ok(entries)
+        Ok(())
     }
 }
 
@@ -450,15 +490,39 @@ impl RtpHeaderExtension {
 #[derive(Clone, Copy)]
 struct RtpExtProfile(u16);
 
+impl InspectValues for RtpExtProfile {
+    const TABLE: &'static ValueTable = {
+        static ENTRIES: [ValueInfo; 2] = [
+            ValueInfo {
+                key: ValueKey::Range(
+                    *TWO_BYTE_EXTENSION_PROFILES.start() as u64,
+                    *TWO_BYTE_EXTENSION_PROFILES.end() as u64,
+                ),
+                label: "RFC 8285 Two-Byte (0x100x)",
+                summary: Some("Two-byte extension headers with four application-defined bits."),
+                status: ValueStatus::Assigned,
+                refs: &[media_standards::RFC8285.reference(RefRole::ValueTable, Some("4.3"))],
+            },
+            ValueInfo {
+                key: ValueKey::Exact(ONE_BYTE_EXTENSION_PROFILE as u64),
+                label: "RFC 8285 One-Byte (0xBEDE)",
+                summary: Some("One-byte extension headers with a four-bit local identifier."),
+                status: ValueStatus::Assigned,
+                refs: &[media_standards::RFC8285.reference(RefRole::ValueTable, Some("4.2"))],
+            },
+        ];
+        static TABLE: ValueTable = ValueTable::new("rtp.header_extension.profile", &[], &ENTRIES);
+        &TABLE
+    };
+}
+
 impl InspectLabel for RtpExtProfile {
+    fn value_info(&self) -> Option<&'static ValueInfo> {
+        Self::TABLE.lookup(u64::from(self.0))
+    }
+
     fn inspect_label(&self) -> Option<Cow<'static, str>> {
-        if self.0 == ONE_BYTE_EXTENSION_PROFILE {
-            Some(Cow::Borrowed("RFC 8285 One-Byte (0xBEDE)"))
-        } else if (self.0 & 0xFFF0) == TWO_BYTE_EXTENSION_PROFILE {
-            Some(Cow::Borrowed("RFC 8285 Two-Byte (0x100x)"))
-        } else {
-            None
-        }
+        self.value_info().map(|info| Cow::Borrowed(info.label))
     }
 }
 
@@ -524,7 +588,7 @@ impl WireInspect for RtpHeaderExtension {
                     })?;
                     entry_idx += 1;
                 }
-            } else if (profile_defined & 0xFFF0) == TWO_BYTE_EXTENSION_PROFILE {
+            } else if TWO_BYTE_EXTENSION_PROFILES.contains(&profile_defined) {
                 let mut entry_idx = 0u32;
                 while sub.has_remaining() {
                     let mut peek = [0u8; 2];
@@ -634,6 +698,7 @@ impl RtpHeader {
                 ssrc,
                 csrc_list: CsrcList(csrc_list),
                 header_extension,
+                origins: Default::default(),
             },
             padding,
         ))
@@ -830,7 +895,212 @@ mod tests {
     }
 
     #[test]
+    fn zeroed_values_preserves_one_byte_gaps_duplicates_and_terminator() {
+        use wire_codec::{BitHit, BitPos};
+
+        let raw = Bytes::from_static(&[
+            0x10, b'v', 0, 0x31, 1, 2, 0, 0x30, 3, 0x50, 0, 0xf0, 0x31, 9, 8, 0,
+        ]);
+        let ext = RtpHeaderExtension::try_new(ONE_BYTE_EXTENSION_PROFILE, raw.clone()).unwrap();
+        let zeroed = ext.zeroed_values(&[3, 5, 3]).unwrap();
+        assert_eq!(ext.bytes(), &raw);
+        assert_eq!(zeroed.profile_defined(), ONE_BYTE_EXTENSION_PROFILE);
+        assert_eq!(
+            zeroed.bytes().as_ref(),
+            &[
+                0x10, b'v', 0, 0x31, 0, 0, 0, 0x30, 0, 0x50, 0, 0xf0, 0x31, 9, 8, 0
+            ],
+        );
+        let entries = zeroed.parse_entries().unwrap();
+        assert_eq!(
+            entries.iter().map(|e| e.id).collect::<Vec<_>>(),
+            [1, 3, 3, 5]
+        );
+        assert_eq!(entries[1].payload.as_ref(), &[0, 0]);
+        assert_eq!(entries[2].payload.as_ref(), &[0]);
+        for ids in [&[][..], &[5, 7], &[15]] {
+            let unchanged = ext.zeroed_values(ids).unwrap();
+            assert_eq!(unchanged.bytes().as_ptr(), raw.as_ptr());
+        }
+        let repeated = zeroed.zeroed_values(&[3]).unwrap();
+        assert_eq!(repeated.bytes().as_ptr(), zeroed.bytes().as_ptr());
+
+        let report = RtpHeaderExtension::inspect_bytes(zeroed.encode_to_bytes().unwrap());
+        assert_eq!(report.parsed.unwrap(), zeroed);
+        let value = report
+            .tree
+            .find_by_path("extension_data.entry[1].payload")
+            .unwrap();
+        assert_eq!(value.span.byte_range(), 8..10);
+        assert_eq!(
+            report.tree.node_at_bit(BitPos::new(9, 0)),
+            BitHit::Node(value.id)
+        );
+    }
+
+    #[test]
+    fn zeroed_values_preserves_two_byte_appbits_and_empty_entries() {
+        let profile = TWO_BYTE_EXTENSION_PROFILE | 0x0b;
+        let raw = Bytes::from_static(&[0, 1, 1, b'v', 20, 2, 0x12, 0x34, 0, 20, 0, 0, 7, 2, 8, 9]);
+        let ext = RtpHeaderExtension::try_new(profile, raw.clone()).unwrap();
+        let zeroed = ext.zeroed_values(&[20, 7]).unwrap();
+        assert_eq!(ext.bytes(), &raw);
+        assert_eq!(zeroed.profile_defined(), profile);
+        assert_eq!(
+            zeroed.bytes().as_ref(),
+            &[0, 1, 1, b'v', 20, 2, 0, 0, 0, 20, 0, 0, 7, 2, 0, 0],
+        );
+        let entries = zeroed.parse_entries().unwrap();
+        assert_eq!(
+            entries.iter().map(|e| e.id).collect::<Vec<_>>(),
+            [1, 20, 20, 7]
+        );
+        assert!(entries[2].payload.is_empty());
+    }
+
+    #[test]
+    fn zeroed_values_preserves_unknown_profiles_and_rejects_truncated_entries() {
+        let opaque =
+            RtpHeaderExtension::try_new(0x4242, Bytes::from_static(&[0x31, 1, 2, 0])).unwrap();
+        let unchanged = opaque.zeroed_values(&[3]).unwrap();
+        assert_eq!(unchanged, opaque);
+        assert_eq!(unchanged.bytes().as_ptr(), opaque.bytes().as_ptr());
+
+        for (profile, raw) in [
+            (
+                ONE_BYTE_EXTENSION_PROFILE,
+                Bytes::from_static(&[0x30, 5, 0x31, 1]),
+            ),
+            (
+                TWO_BYTE_EXTENSION_PROFILE,
+                Bytes::from_static(&[3, 1, 5, 4]),
+            ),
+            (
+                TWO_BYTE_EXTENSION_PROFILE,
+                Bytes::from_static(&[3, 1, 5, 8, 4, 1, 2, 3]),
+            ),
+        ] {
+            let ext = RtpHeaderExtension::try_new(profile, raw.clone()).unwrap();
+            let expected = ext.parse_entries().unwrap_err();
+            assert!(matches!(expected, RtpError::InvalidHeaderExtension(_)));
+            for ids in [&[3][..], &[]] {
+                let err = ext.zeroed_values(ids).unwrap_err();
+                assert_eq!(err.to_string(), expected.to_string());
+                assert_eq!(ext.bytes(), &raw);
+            }
+        }
+    }
+
+    #[test]
+    fn extension_profile_table_keeps_app_bits_and_unknown_profiles() {
+        use wire_codec::{BitSpan, SyntaxValue};
+
+        for profile in (0x0fff_u16..=0x1010).chain([0xbedd, 0xbede, 0xbedf]) {
+            let [hi, lo] = profile.to_be_bytes();
+            let raw = [hi, lo, 0, 0];
+            let report = RtpHeaderExtension::inspect_slice(&raw);
+            let ext = RtpHeaderExtension::decode_exact(&raw[..]).unwrap();
+            assert_eq!(report.parsed.unwrap(), ext);
+            assert_eq!(ext.encode_to_bytes().unwrap().as_ref(), raw);
+            assert!(!report.tree.is_partial());
+            let field = report.tree.find_by_path("profile_defined").unwrap();
+            assert_eq!(field.span, BitSpan::from_byte_range(0, 2));
+            assert_eq!(field.value, SyntaxValue::UInt(u64::from(profile)));
+            let expected = match profile {
+                0xbede => Some("4.2"),
+                0x1000..=0x100f => Some("4.3"),
+                _ => None,
+            };
+            assert_eq!(
+                field.value_info().and_then(|entry| entry.refs[0].clause),
+                expected
+            );
+            assert_eq!(
+                field.meaning.as_deref(),
+                field.value_info().map(|entry| entry.label)
+            );
+        }
+        let cut = RtpHeaderExtension::inspect_slice(&[0x10]);
+        assert!(cut.parsed.is_err());
+        assert!(
+            cut.tree
+                .find_by_path("profile_defined")
+                .unwrap()
+                .value_info()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn extension_coverage_counts_only_nonempty_uninterpreted_ranges() {
+        use wire_codec::{BitHit, BitSpan, FieldRole, ValueDomain};
+
+        for (raw, path, role, range) in [
+            (
+                [0x42, 0x42, 0, 1, 0xaa, 0xbb, 0xcc, 0xdd],
+                "extension_data.opaque_bytes",
+                FieldRole::Transient,
+                4..8,
+            ),
+            (
+                [0xbe, 0xde, 0, 1, 0x10, 0xaa, 0, 0],
+                "extension_data.entry[0].payload",
+                FieldRole::Stored,
+                5..6,
+            ),
+            (
+                [0xbe, 0xde, 0, 1, 0x1f, 0xaa, 0, 0],
+                "extension_data.opaque_bytes",
+                FieldRole::Transient,
+                4..8,
+            ),
+            (
+                [0x10, 0, 0, 1, 1, 0, 0, 0],
+                "extension_data.entry[0].payload",
+                FieldRole::Stored,
+                6..6,
+            ),
+        ] {
+            let ext = RtpHeaderExtension::decode_exact(&raw[..]).unwrap();
+            let report = RtpHeaderExtension::inspect_slice(&raw);
+            assert_eq!(report.parsed.unwrap(), ext);
+            assert_eq!(ext.encode_to_bytes().unwrap().as_ref(), raw);
+            let tree = report.tree;
+            let node = tree.find_by_path(path).unwrap();
+            assert_eq!(node.role(), role);
+            assert_eq!(node.desc.semantics.domain, Some(ValueDomain::Opaque));
+            assert_eq!(node.span, BitSpan::from_byte_range(range.start, range.end));
+            let populated = !range.is_empty();
+            assert_eq!(node.is_opaque(), populated);
+            let coverage = tree.coverage();
+            assert!(coverage.root_ok && tree.diagnostics.is_empty());
+            assert_eq!(coverage.opaque_ranges, usize::from(populated));
+            assert_eq!(coverage.is_partial(), populated);
+            assert_eq!(tree.is_partial(), populated);
+            assert_eq!(tree.to_string().contains("[opaque]"), populated);
+            if populated {
+                assert_eq!(tree.node_at_bit(node.span.start), BitHit::Node(node.id));
+            }
+        }
+    }
+
+    #[test]
     fn raw_pt_uses_the_profile_registry_without_requiring_a_mapped_read() {
+        use wire_codec::ValueDomain;
+        let entry = &RtpHeaderExtensionEntry::F;
+        assert_eq!(
+            entry.id.descriptor().semantics.domain,
+            Some(ValueDomain::Negotiated)
+        );
+        assert!(entry.id.descriptor().semantics.values.is_none());
+        assert_eq!(
+            entry.payload.descriptor().semantics.domain,
+            Some(ValueDomain::Opaque)
+        );
+        assert_eq!(
+            RtpHeader::F.timestamp.descriptor().semantics.domain,
+            Some(ValueDomain::Numeric)
+        );
         let mut raw = [0x80, 0x80, 0, 1, 0, 0, 0, 7, 0, 0, 0, 9];
         for code in 0..=127 {
             raw[1] = 0x80 | code;
@@ -838,6 +1108,7 @@ mod tests {
             let report = RtpHeader::inspect_slice(&raw);
             assert_eq!(report.parsed.unwrap().payload_type, plain.payload_type);
             let pt = report.tree.find_by_path("flags.payload_type").unwrap();
+            assert_eq!(pt.desc.semantics.domain, Some(ValueDomain::Negotiated));
             assert_eq!(pt.value, wire_codec::SyntaxValue::UInt(u64::from(code)));
             let info = pt.value_info().unwrap();
             if code == 0 {

@@ -357,15 +357,18 @@ async fn vtm_round_trip(
     assert_eq!(received.frames_received, 4);
     assert!(rx.next().await.is_none());
     for report in [&sent, &received] {
-        assert!(report.session_established && !report.udp_fell_back_to_tcp);
+        assert!(report.session_established && report.udp_fallback.is_none());
+        let [track] = report.tracks.as_slice() else {
+            panic!("expected one VVC track");
+        };
         assert!(matches!(
-            (transport, report.negotiated_transports.as_slice()),
+            (transport, &track.transport),
             (
                 RtspTransportPreference::TcpInterleaved,
-                [RtspNegotiatedTransport::TcpInterleaved { .. }]
+                RtspNegotiatedTransport::TcpInterleaved { .. }
             ) | (
                 RtspTransportPreference::UdpUnicast,
-                [RtspNegotiatedTransport::UdpUnicast { .. }]
+                RtspNegotiatedTransport::UdpUnicast { .. }
             )
         ));
     }

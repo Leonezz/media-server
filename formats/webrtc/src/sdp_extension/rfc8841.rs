@@ -16,7 +16,7 @@ use super::{
     rfc5576::{Ssrc, SsrcGroup},
     rfc8122::Fingerprint,
     rfc8285::ExtMap,
-    rfc8445::Candidate,
+    rfc8445::{Candidate, IceOptions, IcePacing},
     rfc8830::Msid,
     rfc8843::Group,
     rfc8851::Rid,
@@ -61,13 +61,19 @@ impl TextInspect for SctpPort {
 
     fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
         cursor.with_trimmed_str(Self::F.padding, |c, raw| {
-            let port = c.parse_uint_str::<u16, _, _>(Self::F.value, raw, |e| {
-                SDPError::integer("sctp-port", e)
-            })?;
-            if port == 0 {
-                return Err(SDPError::SyntaxError("sctp-port must be non-zero"));
-            }
-            Ok(Self(port))
+            c.try_map_checked_uint_str(
+                Self::F.value,
+                raw,
+                |s| {
+                    s.parse::<u16>()
+                        .map_err(|e| SDPError::integer("sctp-port", e))
+                },
+                |port| match port {
+                    0 => Err(SDPError::SyntaxError("sctp-port must be non-zero")),
+                    _ => Ok(port),
+                },
+            )
+            .map(Self)
         })
     }
 }
@@ -173,6 +179,8 @@ impl SdpExtensionInspector for WebRtcSdpInspector {
             "group" => expand::<Group>(c, value),
             "fingerprint" => expand::<Fingerprint>(c, value),
             "candidate" => expand::<Candidate>(c, value),
+            "ice-options" => expand::<IceOptions>(c, value),
+            "ice-pacing" => expand::<IcePacing>(c, value),
             "extmap" => expand::<ExtMap>(c, value),
             "msid" => expand::<Msid>(c, value),
             "rid" => expand::<Rid>(c, value),
@@ -190,10 +198,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn full_sdp_and_fragments_share_the_ice_attribute_readers() {
+        use sdp_formats::session::{SDPAttrManager, Sdp};
+        use wire_codec::TextInspectWith;
+
+        let raw = concat!(
+            "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n",
+            "a=ice-options:trickle ice2\r\na=ice-pacing:123\r\n",
+            "m=audio 9 RTP/AVP 0\r\nc=IN IP4 0.0.0.0\r\n",
+        );
+        let report = Sdp::inspect_text_with(raw, &WebRtcSdpInspector);
+        let plain = Sdp::parse(raw).unwrap();
+        let inspected = report.parsed.unwrap();
+        for sdp in [plain, inspected] {
+            assert_eq!(sdp.get_extension_attr::<IcePacing>().unwrap().millis(), 123);
+            assert!(
+                sdp.get_extension_attr::<IceOptions>()
+                    .unwrap()
+                    .has_trickle()
+            );
+        }
+        for (field, token) in [("millis", "123"), ("option", "ice2")] {
+            let offset = raw.find(token).unwrap();
+            assert!(report.tree.nodes.iter().any(|node| {
+                node.name() == field && node.span.byte_range() == (offset..offset + token.len())
+            }));
+        }
+    }
+
+    #[test]
     fn rfc8841_sctp_port_and_max_message_size_accept_zero_max_and_preserve_trim_spans() {
         let port_rep = SctpPort::inspect_text(" 5000 ");
         assert_eq!(port_rep.parsed.unwrap().0, 5000);
-        assert!(SctpPort::parse_text("0").is_err());
+        let port_zero = SctpPort::inspect_text(" 0 ");
+        assert_eq!(
+            port_zero.parsed.unwrap_err().to_string(),
+            SctpPort::parse_text(" 0 ").unwrap_err().to_string()
+        );
+        let node = port_zero.tree.find_by_path("value").unwrap();
+        assert_eq!(node.status, wire_codec::NodeStatus::Invalid);
+        assert_eq!(node.value, wire_codec::SyntaxValue::UInt(0));
+        assert_eq!(node.span.byte_range(), 1..2);
+        assert_eq!(port_zero.tree.diagnostics[0].node_id, node.id);
         assert!(SctpPort::parse_text("abc").is_err());
 
         // RFC 8841 §6 allows 0 (unlimited, bounded locally by receiver).

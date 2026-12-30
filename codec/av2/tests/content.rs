@@ -13,7 +13,7 @@ use codec_av2::{
 };
 use wire_codec::{
     BitHit, BitPos, NodeStatus, SyntaxTree, SyntaxValue, WireDecode, WireEncode, WireInspect,
-    cicp::CicpMatrixCoefficients as CicpMatrix,
+    cicp::CicpMatrixCoefficientsV4 as CicpMatrix,
 };
 
 const IVF: &[u8] = include_bytes!("../../../analyzer/inputs/tests/svt-av2.ivf");
@@ -267,6 +267,23 @@ fn presets_explicit_codes_and_unassigned_selectors_remain_distinct() {
         let raw = [&[6, 0x60, 0x60][..], &bytes].concat();
         let color = content(&raw).color().unwrap();
         assert_eq!((color.transfer, color.matrix), (tc, mc));
+        let report = Av2Obu::inspect_slice(&raw);
+        let node = report
+            .tree
+            .find_by_path(&path("ci_matrix_coefficients"))
+            .unwrap();
+        let status = if mc == Matrix::Reserved3 {
+            wire_codec::ValueStatus::Reserved
+        } else {
+            wire_codec::ValueStatus::Assigned
+        };
+        assert_eq!(node.value, SyntaxValue::UInt(mc.as_u8().into()));
+        assert_eq!(node.value_info().unwrap().status, status);
+        assert!(
+            node.semantics()
+                .refs()
+                .any(|r| r.spec == &media_standards::H273_V4)
+        );
     }
     let future = content(&[6, 0x60, 0x60, 0x0f, 0x6f, 0x6f, 0x74])
         .color()

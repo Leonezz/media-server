@@ -1,7 +1,12 @@
-use super::{models::CpuProfileReport, sampler::CpuSampler};
+use super::{
+    models::{CpuProfileReport, CpuProfilingUnavailable},
+    sampler::CpuSampler,
+};
 use crate::errors::ObservabilityResult;
 
-#[cfg(feature = "cpu-profiling")]
+pub(super) const UNAVAILABLE: Option<CpuProfilingUnavailable> = imp::UNAVAILABLE;
+
+#[cfg(all(unix, feature = "cpu-profiling"))]
 mod imp {
     use std::{
         collections::{HashMap, HashSet},
@@ -21,6 +26,7 @@ mod imp {
         errors::{ObservabilityError, ObservabilityResult, worker_reason},
     };
 
+    pub(super) const UNAVAILABLE: Option<super::CpuProfilingUnavailable> = None;
     static PROFILING_ACTIVE: AtomicBool = AtomicBool::new(false);
 
     struct ActiveProfileGuard;
@@ -371,6 +377,34 @@ mod imp {
         use yams_diagnostics::{DiagnosticReport, find_source};
 
         #[test]
+        #[ignore = "requires exclusive access to SIGPROF and a CPU time slice"]
+        fn sigprof_samples_real_work_and_renders_the_report() {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            let hub = crate::ObservabilityHub::with_defaults();
+            assert!(hub.capabilities().cpu_profiling);
+            let report = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let start = Instant::now();
+                    let mut n = 1_u64;
+                    while start.elapsed() < Duration::from_millis(1500) {
+                        for _ in 0..4096 {
+                            n = std::hint::black_box(n.wrapping_mul(3).wrapping_add(1));
+                        }
+                    }
+                });
+                rt.block_on(hub.capture_cpu_profile(1, 99)).unwrap()
+            });
+            assert!(!report.idle && report.total_samples > 0);
+            assert!(report.cpu_before.is_some() && report.cpu_after.is_some());
+            assert!(report.flamegraph_svg.contains("<svg"));
+            assert!(!report.folded_stacks.is_empty());
+            assert!(report.firefox_profile.is_some());
+        }
+
+        #[test]
         fn blocking_worker_keeps_the_slot_after_request_cancellation_and_releases_on_panic() {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .build()
@@ -446,17 +480,24 @@ mod imp {
     }
 }
 
-#[cfg(not(feature = "cpu-profiling"))]
+#[cfg(not(all(unix, feature = "cpu-profiling")))]
 mod imp {
-    use super::{CpuProfileReport, CpuSampler};
+    use super::{CpuProfileReport, CpuProfilingUnavailable, CpuSampler};
     use crate::errors::{ObservabilityError, ObservabilityResult};
+
+    const REASON: CpuProfilingUnavailable = if cfg!(unix) {
+        CpuProfilingUnavailable::FeatureDisabled
+    } else {
+        CpuProfilingUnavailable::UnsupportedPlatform
+    };
+    pub(super) const UNAVAILABLE: Option<CpuProfilingUnavailable> = Some(REASON);
 
     pub async fn capture_cpu_profile(
         _sampler: Option<&CpuSampler>,
         _duration_secs: u64,
         _frequency_hz: u32,
     ) -> ObservabilityResult<CpuProfileReport> {
-        Err(ObservabilityError::ProfilingDisabled)
+        Err(ObservabilityError::ProfilingUnavailable(REASON))
     }
 }
 

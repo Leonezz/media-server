@@ -789,6 +789,68 @@ fn annex_b_rejects_bare_units_junk_missing_zero_byte_and_empty_packets() {
 }
 
 #[test]
+fn annex_b_diagnostics_preserve_offsets_and_distinguish_framing_errors() {
+    use yams_diagnostics::{Diagnostic, reason};
+
+    // The AUD is valid. The following SPS lacks its required zero_byte.
+    let missing_zero = [&[0, 0, 0, 1][..], AUD, &[0, 0, 1], SPS].concat();
+    for (data, offset, span, message, label) in [
+        (
+            &[0, 0, 2][..],
+            2usize,
+            0..3,
+            "expected a start code",
+            "expected_start_code",
+        ),
+        (
+            &[0, 0, 0, 1][..],
+            4,
+            4..4,
+            "empty NAL unit",
+            "empty_nal_unit",
+        ),
+        (
+            missing_zero.as_slice(),
+            7,
+            7..10,
+            "missing required zero_byte",
+            "missing_required_zero_byte",
+        ),
+    ] {
+        let trace = VvcAnnexB::inspect_bytes(Bytes::copy_from_slice(data));
+        let plain = VvcAnnexB::decode_exact(data).unwrap_err();
+        let display = format!("invalid VVC Annex B framing at byte {offset}: {message}");
+        assert!(
+            trace
+                .tree
+                .diagnostics
+                .iter()
+                .any(|d| d.span.byte_range() == span && d.message == display)
+        );
+        for error in [plain, trace.parsed.unwrap_err()] {
+            assert!(matches!(error, VvcCodecError::AnnexB { offset: at, reason }
+                if at == offset && reason == message));
+            assert_eq!(error.to_string(), display);
+            let diagnostic = error.diagnostic().unwrap();
+            assert!(!diagnostic.truncated());
+            assert_eq!(diagnostic, reason!("vvc.annex_b", offset, reason = label));
+        }
+    }
+}
+
+#[test]
+fn annex_b_diagnostics_omit_unreviewed_reasons_even_when_they_are_valid_labels() {
+    use yams_diagnostics::{Diagnostic, reason};
+
+    for reason in ["private_token", "private text with spaces"] {
+        let error = VvcCodecError::AnnexB { offset: 7, reason };
+        let diagnostic = error.diagnostic().unwrap();
+        assert!(!diagnostic.truncated());
+        assert_eq!(diagnostic, reason!("vvc.annex_b", offset = 7usize));
+    }
+}
+
+#[test]
 fn vtm_24_main10_annex_b_roundtrips_within_original_boundaries() {
     // VTM 24.0 encoder_intra_vtm.cfg, one 64x64 I420 frame (Y=100 U=V=128),
     // 30 fps, QP 37, level 3.1, input 8 bits, internal 10 bits.

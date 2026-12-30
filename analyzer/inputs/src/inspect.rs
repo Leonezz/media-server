@@ -127,7 +127,9 @@ impl Inspector for crate::index::SessionIndex {
         // A body or chunk may acquire box nodes after a transport packet is opened.
         match target {
             crate::targets::ISOBMFF_BOX => Some(&mp4::BoxExpansion),
-            crate::targets::HTTP_BODY | crate::targets::HTTP_CHUNK
+            crate::targets::HTTP_BODY
+            | crate::targets::HTTP_CHUNK
+            | crate::targets::HTTP_CHUNK_DATA
                 if self.format == crate::formats::MP4 =>
             {
                 Some(&mp4::BoxExpansion)
@@ -227,15 +229,18 @@ fn inspect_builtin(
         };
         Some((trace, IndexedUnit::new(session, frame, target, id)?))
     });
-    let parameters = match projection {
-        Some(_) => projected.map_or(&VideoParameters::Missing, |unit| {
-            session.video_parameters(frame, unit.before)
-        }),
+    let context = match projection {
+        Some(_) => projected
+            .map_or(&VideoParameters::Missing, |unit| {
+                session.video_parameters(frame, unit.before)
+            })
+            .into(),
         None if let ByteBacking::StreamSlice { layer_range, .. } = &backing => {
-            session.video_parameters(frame, layer_range.start)
+            session.physical_parameters(media, layer_range)
         }
-        _ => &VideoParameters::Missing,
+        _ => (&VideoParameters::Missing).into(),
     };
+    let parameters = context.current();
     let (raw_bytes, mut tree, mut error_message) = match target {
         target if let Some(syntax) = crate::audio::by_target(target) => {
             let (tree, error) = (syntax.trace)(
@@ -363,14 +368,14 @@ fn inspect_builtin(
                 let (tree, error) = (binding.sample)(
                     slice.clone(),
                     crate::ingest::matroska::video_framing(&f.codec, &slice, width),
-                    parameters,
+                    context,
                 );
                 (slice.clone(), tree, error)
             } else {
                 from_report(&slice, Raw::inspect_bytes(slice.clone()))
             }
         }
-        crate::targets::MP4_SAMPLE => mp4::inspect_sample(session, frame, &slice, parameters),
+        crate::targets::MP4_SAMPLE => mp4::inspect_sample(session, frame, &slice, context),
         crate::targets::MP4_AV2_CONFIG => mp4::inspect_av2_config(session, frame, &slice),
         crate::targets::MPEGTS_PACKET => {
             from_report(&slice, TsPacket::inspect_bytes(slice.clone()))
@@ -717,7 +722,7 @@ fn inspect_flv_payload(
                 (binding.sample)(
                     body,
                     Framing::Sample(config.nalu_length_size(binding.common?)),
-                    parameters,
+                    parameters.into(),
                 )
             }
         }

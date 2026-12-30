@@ -26,6 +26,7 @@ wire-codec = { workspace = true }
 base64 = { workspace = true }
 client-utils = { workspace = true, default-features = false, features = ["media-sink"] }
 dash-formats = { workspace = true }
+iana-formats = { workspace = true }
 httpfmp4-client = { workspace = true, default-features = false }
 media-core = { workspace = true }
 mp4-adapter = { workspace = true }

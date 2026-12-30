@@ -7,13 +7,14 @@ export async function readLiveBody(
   signal: AbortSignal,
   onSession: (key: string) => void,
   consume: (chunk: Uint8Array<ArrayBuffer>) => void | Promise<void>,
+  notAcceptable: 'liveRequest' | 'standardFlvRejected' = 'liveRequest',
 ) {
   const response = await fetch(url, {
     credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', cache: 'no-store', signal,
   });
   if (!response.ok || !response.body) {
     await response.body?.cancel().catch(() => {});
-    throw MediaFailure.http('liveRequest', response.status);
+    throw MediaFailure.http(response.status === 406 ? notAcceptable : 'liveRequest', response.status);
   }
   const reader = response.body.getReader();
   try {

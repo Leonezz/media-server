@@ -161,21 +161,40 @@ pub(crate) async fn delete_resource(
     })
 }
 
+/// RFC 9110 §§5.2–5.3 and 13.1.1. Combine field lines in wire order.
+/// The ICE validator owns list syntax, including commas inside opaque tags.
+fn ice_if_match(headers: &HeaderMap) -> HttpServerResult<Option<String>> {
+    let mut lines = headers.get_all(header::IF_MATCH).iter();
+    let Some(first) = lines.next() else {
+        return Ok(None);
+    };
+    let mut value = first
+        .to_str()
+        .map_err(|_| StatusCode::BAD_REQUEST)?
+        .to_owned();
+    for line in lines {
+        value.push_str(", ");
+        value.push_str(line.to_str().map_err(|_| StatusCode::BAD_REQUEST)?);
+    }
+    Ok(Some(value))
+}
+
 pub(crate) async fn patch_resource(
     State(ctx): State<HttpServerContext>,
     Resource(authorization, decision): Resource,
     req: Request,
 ) -> HttpServerResult<Response> {
-    let if_match = single_header(req.headers(), header::IF_MATCH)?.map(str::to_owned);
     let ct = single_header(req.headers(), header::CONTENT_TYPE)?
         .ok_or(StatusCode::UNSUPPORTED_MEDIA_TYPE)?;
-    let (payload, kind) = if mime_matches(ct, MIME_APPLICATION_TRICKLE_ICE_SDPFRAG) {
+    let (if_match, payload, kind) = if mime_matches(ct, MIME_APPLICATION_TRICKLE_ICE_SDPFRAG) {
         (
+            ice_if_match(req.headers())?,
             WebRtcPatchPayload::TrickleIceSdpFrag(read_sdp(req.into_body()).await?),
             "trickle_ice",
         )
     } else if mime_matches(ct, MIME_APPLICATION_SDP) {
         (
+            single_header(req.headers(), header::IF_MATCH)?.map(str::to_owned),
             WebRtcPatchPayload::AnswerSdp(read_sdp(req.into_body()).await?),
             "whep_answer",
         )

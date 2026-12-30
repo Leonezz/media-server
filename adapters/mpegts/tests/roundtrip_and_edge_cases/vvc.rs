@@ -3,14 +3,15 @@ use std::{
     process::{Command, Stdio},
 };
 
-use codec_vvc::{VvcAccessUnit, VvcAccessUnitAssembler, VvcAnnexB, VvcNaluType};
+use codec_vvc::{VvcAccessUnit, VvcAccessUnitAssembler, VvcAnnexB, VvcCodecError, VvcNaluType};
 use mpegts_adapter::{
     DEFAULT_PMT_PID, DEFAULT_VIDEO_PID, DemuxTraceEvent, DemuxedFrame, MpegTsAdapterResult,
-    PacketSliceRef, StreamCodec, sub_slices_in_payload, ticks_to_ns_u64,
+    PacketSliceRef, PsiEvent, StreamCodec, sub_slices_in_payload, ticks_to_ns_u64,
 };
 use mpegts_formats::{
     PesHeader, Pid, PmtSection, PmtStream, Timestamp33, packetize_bytes, stream_id, stream_type,
 };
+use yams_diagnostics::{Diagnostic, DiagnosticReport, find_source};
 
 use super::*;
 
@@ -68,17 +69,55 @@ fn trace(
     chunk: usize,
     config: MpegTsDemuxConfig,
 ) -> MpegTsAdapterResult<Vec<DemuxedFrame>> {
+    trace_with_pmt(raw, chunk, config, &mut None)
+}
+
+struct SingleStreamPmt {
+    program: u16,
+    pmt_pid: u16,
+    es_pid: u16,
+    stream_type: u8,
+    program_descriptors: usize,
+    es_descriptors: usize,
+}
+
+fn trace_with_pmt(
+    raw: &[u8],
+    chunk: usize,
+    config: MpegTsDemuxConfig,
+    pmt: &mut Option<SingleStreamPmt>,
+) -> MpegTsAdapterResult<Vec<DemuxedFrame>> {
     let mut demux = MpegTsStreamDemuxEngine::new(config);
     let mut frames = Vec::new();
-    let mut collect = |event: DemuxTraceEvent<'_>| {
-        if let DemuxTraceEvent::Frame(df) = event {
-            frames.push(*df);
+    *pmt = None;
+    let mut collect = |event: DemuxTraceEvent<'_>| match event {
+        DemuxTraceEvent::Frame(df) => frames.push(*df),
+        DemuxTraceEvent::Psi(PsiEvent::Pmt { pid, section, .. })
+            if section.current_next_indicator =>
+        {
+            *pmt = match section.streams.as_slice() {
+                [es] => Some(SingleStreamPmt {
+                    program: section.program_number,
+                    pmt_pid: pid.get(),
+                    es_pid: es.elementary_pid.get(),
+                    stream_type: es.stream_type,
+                    program_descriptors: section.program_descriptors.len(),
+                    es_descriptors: es.descriptors.len(),
+                }),
+                _ => None,
+            };
         }
+        _ => {}
     };
     for data in raw.chunks(chunk) {
         demux.push_bytes_traced(data, &mut collect)?;
     }
-    demux.finish_eof_traced(&mut collect)?;
+    let result = demux.finish_eof_traced(&mut collect);
+    // PSI events also include sections outside the selected program.
+    if pmt.as_ref().map(|p| p.program) != demux.stream_info().map(|info| info.program_number) {
+        *pmt = None;
+    }
+    result?;
     assert_eq!(demux.total_buffered_bytes(), 0);
     Ok(frames)
 }
@@ -184,10 +223,17 @@ fn mux(frames: impl IntoIterator<Item = MediaFrame>, base_timestamp_ticks: u64) 
         base_timestamp_ticks,
         ..Default::default()
     })
-    .unwrap();
+    .expect("YAMS VVC MPEG-TS muxer initialization failed");
     let mut output = BytesMut::new();
-    for frame in frames {
-        muxer.push_frame(&frame, &mut output).unwrap();
+    for (index, frame) in frames.into_iter().enumerate() {
+        muxer
+            .push_frame(&frame, &mut output)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "YAMS VVC MPEG-TS mux failed at frame {index}: {}",
+                    transport_report(&error)
+                )
+            });
     }
     output.freeze()
 }
@@ -1950,7 +1996,204 @@ fn strict_eof_and_nonvideo_pes_never_commit_partial_vvc() {
     ));
 }
 
-fn ffmpeg(args: &[&str], input: &[u8]) -> Vec<u8> {
+fn transport_report(error: &MpegTsAdapterError) -> DiagnosticReport {
+    DiagnosticReport::capture(error).with_fallback(error.diagnostic_or("mpegts"))
+}
+
+fn ffmpeg_input_failure(error: &MpegTsAdapterError, pmt: Option<&SingleStreamPmt>) -> String {
+    let stage = "FFmpeg MPEG-TS input rejected before YAMS remux or pixel comparison";
+    let report = transport_report(error);
+    if let (MpegTsAdapterError::NoSupportedElementaryStreams, Some(es)) = (error, pmt) {
+        return format!(
+            "{stage}: PMT PID {}, ES PID {}, expected VVC stream_type={:#04x}, actual stream_type={:#04x}, program descriptors={}, ES descriptors={}: {report}",
+            es.pmt_pid,
+            es.es_pid,
+            stream_type::VVC,
+            es.stream_type,
+            es.program_descriptors,
+            es.es_descriptors
+        );
+    }
+    match find_source::<VvcCodecError>(error) {
+        Some(VvcCodecError::AnnexB { offset, .. }) => {
+            format!("{stage}: H.266 Annex B at AU byte {offset}: {report}")
+        }
+        _ => format!("{stage}: {report}"),
+    }
+}
+
+#[test]
+fn private_pes_pmt_does_not_identify_vvc_by_payload() {
+    // #780. The two captured PMT sections have the same PID layout but
+    // different stream types and CRCs. Keep the VTM picture identical.
+    const PRIVATE: &[u8] = &[
+        0x02, 0xb0, 0x12, 0x00, 0x01, 0xc1, 0x00, 0x00, 0xe1, 0x00, 0xf0, 0x00, 0x06, 0xe1, 0x00,
+        0xf0, 0x00, 0xbe, 0x7f, 0xa0, 0x52,
+    ];
+    const VVC: &[u8] = &[
+        0x02, 0xb0, 0x12, 0x00, 0x01, 0xc1, 0x00, 0x00, 0xe1, 0x00, 0xf0, 0x00, 0x33, 0xe1, 0x00,
+        0xf0, 0x00, 0x57, 0x31, 0x4b, 0xff,
+    ];
+    let transport = |section: &[u8]| {
+        [
+            encode_pat(DEFAULT_PMT_PID, 0),
+            wrap_psi_packet(Pid::new(DEFAULT_PMT_PID).unwrap(), 0, section),
+            pes(PID, &mut 0, Some(BASE), None, &VTM[..SECOND]),
+        ]
+        .concat()
+    };
+    let strict = MpegTsDemuxConfig {
+        strict_eof: true,
+        ..Default::default()
+    };
+    let mut pmt = None;
+    let frames = trace_with_pmt(&transport(VVC), 1, strict, &mut pmt).unwrap();
+    assert_eq!(pmt.as_ref().unwrap().stream_type, stream_type::VVC);
+    assert_eq!(frames.len(), 2);
+    assert_eq!(unit_of(&frames[1].frame), &vtm_units()[0]);
+
+    let raw = transport(PRIVATE);
+    let mut demux = MpegTsStreamDemuxEngine::new(strict);
+    let mut out = Vec::new();
+    demux.push_bytes(&raw, &mut out).unwrap();
+    assert!(matches!(
+        demux.finish_eof(&mut out),
+        Err(MpegTsAdapterError::NoSupportedElementaryStreams)
+    ));
+    assert!(out.is_empty());
+    let Err(error) = trace_with_pmt(&raw, 1, strict, &mut pmt) else {
+        panic!("a private PES declaration must not select VVC")
+    };
+    assert!(matches!(
+        error,
+        MpegTsAdapterError::NoSupportedElementaryStreams
+    ));
+    assert_eq!(
+        pmt.as_ref().unwrap().stream_type,
+        stream_type::PES_PRIVATE_DATA
+    );
+    let message = ffmpeg_input_failure(&error, pmt.as_ref());
+    for field in [
+        "mpegts.no_supported_streams",
+        "PMT PID 4096",
+        "ES PID 256",
+        "expected VVC stream_type=0x33",
+        "actual stream_type=0x06",
+        "program descriptors=0",
+        "ES descriptors=0",
+    ] {
+        assert!(message.contains(field), "{message}");
+    }
+    assert!(
+        !ffmpeg_input_failure(&MpegTsAdapterError::TimestampOutOfRange, pmt.as_ref())
+            .contains("stream_type")
+    );
+    let no_pmt = encode_pat(DEFAULT_PMT_PID, 0);
+    assert!(
+        trace_with_pmt(&no_pmt, 1, strict, &mut pmt)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(pmt.is_none());
+    assert!(!ffmpeg_input_failure(&error, pmt.as_ref()).contains("stream_type"));
+}
+
+#[test]
+fn redundant_sps_still_requires_annex_b_zero_byte_before_the_original_vtm_picture() {
+    use yams_diagnostics::{Field, Value};
+
+    // #755. Model the two observed FFmpeg extradata layouts, independently
+    // of the installed FFmpeg. The source AU after the copies is identical.
+    let source = VvcAnnexB::decode_exact(VTM).unwrap();
+    let [aud, sps, pps, ..] = source.units() else {
+        panic!("missing VTM parameter sets")
+    };
+    let transport = |prefix: &[u8], payload_len: usize| {
+        let mut body = VTM[aud.packet.clone()].to_vec();
+        body[6] = 0xa8; // Generic IRAP AUD, any picture type.
+        for set in [sps, pps] {
+            body.extend_from_slice(prefix);
+            body.extend_from_slice(&VTM[set.nal_range.clone()]);
+            body.push(0); // Trailing zero retained by the extradata extractor.
+        }
+        body.extend_from_slice(&VTM[..SECOND]);
+        assert_eq!(body.len(), payload_len);
+        // Keep the first video PES at packet 3, without needing an SDT.
+        [
+            TsPacket::null_packet(0).encode_to_bytes().unwrap().to_vec(),
+            tables(),
+            encode_video_pes_packets(PID, &mut 0, BASE, None, &body),
+        ]
+        .concat()
+    };
+    let strict = MpegTsDemuxConfig {
+        strict_eof: true,
+        ..Default::default()
+    };
+    let valid = transport(&[0, 0, 0, 1], 510);
+    let frames = trace(&valid, 1, strict).unwrap();
+    assert_eq!(frames.len(), 2);
+    check_source(&valid, &frames[1], 3);
+    assert_eq!(unit_of(&frames[1].frame), &vtm_units()[0]);
+
+    let malformed = transport(&[0, 0, 1], 508);
+    let mut demux = MpegTsStreamDemuxEngine::new(strict);
+    let mut out = Vec::new();
+    let plain = demux
+        .push_bytes(&malformed, &mut out)
+        .and_then(|_| demux.finish_eof(&mut out))
+        .unwrap_err();
+    assert!(
+        out.is_empty(),
+        "malformed copies must not publish a configuration or picture"
+    );
+    let traced = trace(&malformed, 1, strict).unwrap_err();
+    for error in [&plain, &traced] {
+        assert!(matches!(
+            error,
+            MpegTsAdapterError::DecodeVideoAccessUnit(_)
+        ));
+        assert!(matches!(
+            find_source::<VvcCodecError>(error),
+            Some(VvcCodecError::AnnexB { offset: 7, .. })
+        ));
+        let report = DiagnosticReport::capture(error);
+        assert!(!report.truncated(), "{report}");
+        assert_eq!(report.code(), "vvc.annex_b");
+        let fields = report.reason().unwrap().fields();
+        assert!(fields.contains(&Field {
+            key: "offset",
+            value: Value::Unsigned(7)
+        }));
+        assert!(fields.contains(&Field {
+            key: "reason",
+            value: Value::Label("missing_required_zero_byte")
+        }));
+        let frame = report
+            .frames()
+            .iter()
+            .find(|frame| frame.operation() == "mpegts.vvc.annex_b")
+            .unwrap();
+        assert!(frame.fields().contains(&Field {
+            key: "pid",
+            value: PID.into()
+        }));
+        assert!(frame.fields().contains(&Field {
+            key: "packet_seq",
+            value: Value::Unsigned(3)
+        }));
+        let message = ffmpeg_input_failure(error, None);
+        for detail in [
+            "FFmpeg MPEG-TS input",
+            "AU byte 7",
+            "missing_required_zero_byte",
+        ] {
+            assert!(message.contains(detail), "{message}");
+        }
+    }
+}
+
+fn ffmpeg(stage: &str, args: &[&str], input: &[u8]) -> Vec<u8> {
     let mut cmd = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-xerror"])
         .args(args)
@@ -1958,21 +2201,26 @@ fn ffmpeg(args: &[&str], input: &[u8]) -> Vec<u8> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .unwrap();
-    cmd.stdin.take().unwrap().write_all(input).unwrap();
-    let out = cmd.wait_with_output().unwrap();
+        .unwrap_or_else(|error| panic!("{stage}: could not start FFmpeg: {error}"));
+    let write = cmd.stdin.take().unwrap().write_all(input);
+    let out = cmd
+        .wait_with_output()
+        .unwrap_or_else(|error| panic!("{stage}: could not collect FFmpeg output: {error}"));
     assert!(
         out.status.success(),
-        "{}",
+        "{stage}: FFmpeg exited with {}: {}",
+        out.status,
         String::from_utf8_lossy(&out.stderr)
     );
+    write.unwrap_or_else(|error| panic!("{stage}: could not write FFmpeg input: {error}"));
     out.stdout
 }
 
 #[test]
-#[ignore = "requires FFmpeg with VVC demux, decode and MPEG-TS stream copy"]
+#[ignore = "requires FFmpeg with raw VVC demux, decode and MPEG-TS stream copy as PMT type 0x33"]
 fn ffmpeg_vtm_transport_demux_remux_and_pixel_equivalence() {
     let raw = ffmpeg(
+        "FFmpeg VTM to MPEG-TS stream copy",
         &[
             "-r",
             "30",
@@ -1992,25 +2240,35 @@ fn ffmpeg_vtm_transport_demux_remux_and_pixel_equivalence() {
         ],
         VTM,
     );
-    let traced = trace(
+    let mut pmt = None;
+    let traced = trace_with_pmt(
         &raw,
         1,
         MpegTsDemuxConfig {
             strict_eof: true,
             ..Default::default()
         },
+        &mut pmt,
     )
-    .unwrap();
-    assert_eq!(traced.len(), 4);
+    .unwrap_or_else(|error| panic!("{}", ffmpeg_input_failure(&error, pmt.as_ref())));
+    assert_eq!(traced.len(), 4, "FFmpeg MPEG-TS input frame count");
     let expected = vtm_units();
     for (i, df) in traced[1..].iter().enumerate() {
-        let src = df.vvc_source.as_ref().unwrap();
-        assert_eq!(df.pid.get(), PID);
-        assert_eq!(unit_of(&df.frame), &expected[i]);
-        assert_eq!(src.pes.len(), 1);
+        let src = df
+            .vvc_source
+            .as_ref()
+            .expect("missing FFmpeg input VVC source");
+        assert_eq!(df.pid.get(), PID, "FFmpeg input PID");
+        assert_eq!(unit_of(&df.frame), &expected[i], "FFmpeg input picture {i}");
+        assert_eq!(src.pes.len(), 1, "FFmpeg input PES count for picture {i}");
         assert_eq!(
-            src.pes[0].header.pts.unwrap().get(),
-            BASE + i as u64 * 3_000
+            src.pes[0]
+                .header
+                .pts
+                .expect("missing FFmpeg input PTS")
+                .get(),
+            BASE + i as u64 * 3_000,
+            "FFmpeg input PTS for picture {i}"
         );
         let prefix = src
             .nals
@@ -2020,22 +2278,29 @@ fn ffmpeg_vtm_transport_demux_remux_and_pixel_equivalence() {
         check_source(&raw, df, prefix);
     }
     let remuxed = mux(traced.into_iter().map(|df| df.frame), BASE);
-    let reread = trace(&remuxed, 197, Default::default()).unwrap();
-    assert_eq!(reread.len(), 4);
+    let reread = trace(&remuxed, 197, Default::default()).unwrap_or_else(|error| {
+        panic!(
+            "YAMS MPEG-TS remux readback failed: {}",
+            transport_report(&error)
+        )
+    });
+    assert_eq!(reread.len(), 4, "YAMS MPEG-TS remux frame count");
     for (i, df) in reread[1..].iter().enumerate() {
         check_source(&remuxed, df, 0);
-        assert_eq!(unit_of(&df.frame), &expected[i]);
+        assert_eq!(unit_of(&df.frame), &expected[i], "YAMS remux picture {i}");
         assert_eq!(
             df.vvc_source.as_ref().unwrap().pes[0]
                 .header
                 .pts
-                .unwrap()
+                .expect("missing YAMS remux PTS")
                 .get(),
-            BASE + i as u64 * 3_000
+            BASE + i as u64 * 3_000,
+            "YAMS remux PTS for picture {i}"
         );
     }
-    let pixels = |format, input: &[u8]| {
+    let pixels = |stage, format, input: &[u8]| {
         ffmpeg(
+            stage,
             &[
                 "-f",
                 format,
@@ -2056,13 +2321,33 @@ fn ffmpeg_vtm_transport_demux_remux_and_pixel_equivalence() {
             input,
         )
     };
-    let reference = pixels("vvc", VTM);
-    assert_eq!(reference.len(), 3 * 128 * 96 * 3);
-    assert!(pixels("mpegts", &remuxed) == reference);
+    let reference = pixels("VTM reference decode", "vvc", VTM);
+    assert_eq!(
+        reference.len(),
+        3 * 128 * 96 * 3,
+        "VTM reference decoded byte count"
+    );
+    let decoded = pixels("YAMS MPEG-TS remux decode", "mpegts", &remuxed);
+    assert_eq!(
+        decoded.len(),
+        reference.len(),
+        "YAMS remux decoded byte count"
+    );
+    assert!(
+        decoded == reference,
+        "YAMS remux pixels differ from the VTM reference"
+    );
 
     let [first, second] = tid1_prefix_aps_units();
     let raw = mux([video(first, 0, 0), video(second, 3000, 3000)], BASE);
-    let decoded = pixels("mpegts", &raw);
-    assert_eq!(decoded.len(), 2 * 128 * 96 * 3);
-    assert!(decoded == reference[..decoded.len()]);
+    let decoded = pixels("YAMS temporal-ID 1 prefix APS decode", "mpegts", &raw);
+    assert_eq!(
+        decoded.len(),
+        2 * 128 * 96 * 3,
+        "prefix APS decoded byte count"
+    );
+    assert!(
+        decoded == reference[..decoded.len()],
+        "prefix APS pixels differ from the VTM reference"
+    );
 }

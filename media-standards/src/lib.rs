@@ -5,10 +5,14 @@
 //! imply conformance, or that a particular rule was checked by a parser.
 
 mod documents;
+mod mpeg4;
 mod rfc;
+mod vvc;
 
 pub use documents::*;
+pub use mpeg4::{Mpeg4ObjectTypeIndication, Mpeg4StreamType};
 pub use rfc::*;
+pub use vvc::{VvcLevelIdc, VvcProfileIdc};
 use wire_codec::{Publisher, Spec};
 
 /// All indexed publications, including each pinned edition.
@@ -49,6 +53,12 @@ mod tests {
             }
             assert_eq!(get(spec.publisher, spec.id, spec.edition), Some(spec));
         }
+        let iso = get(Publisher::IsoIec, "ISO/IEC 23001-8", "2016").unwrap();
+        assert!(std::ptr::eq(iso, &ISO_23001_8_2016));
+        for spec in [&H273_V1, &H273_V4] {
+            let indexed = get(Publisher::ItuT, "ITU-T H.273", spec.edition).unwrap();
+            assert!(std::ptr::eq(indexed, spec));
+        }
         assert_eq!(editions(Publisher::ItuT, "ITU-T H.265").count(), 2);
         assert_eq!(get(Publisher::ItuT, "ITU-T H.265", "latest"), None);
         assert_eq!(get(Publisher::Ietf, "ITU-T H.265", H265_V10.edition), None);
@@ -61,10 +71,14 @@ mod tests {
         assert_eq!(LIBVPX_IVF.kind, DocumentKind::ReferenceImplementation);
         assert_eq!(QUICKTIME.kind, DocumentKind::TechnicalNote);
         assert_eq!(IANA_RTP_PARAMETERS.kind, DocumentKind::Registry);
+        assert_eq!(IANA_SCTP_PARAMETERS.kind, DocumentKind::Registry);
+        assert_eq!(IANA_SCTP_PARAMETERS.edition, "2026-11-10");
+        assert_eq!(AACS_BD_PRERECORDED_0953.edition, "0.953");
         assert_eq!(ETSI_TS_102_366_V141.kind, DocumentKind::Specification);
         for (old, current) in [
             (&VP_ISOBMFF_1_0, &VP_ISOBMFF_1_1),
             (&ISO_14496_12_2022, &ISO_14496_12_2026),
+            (&ISO_14496_15_2022, &ISO_14496_15_2024),
             (&ISO_23009_1_2022, &ISO_23009_1_2026),
             (&DASH_MPD_XSD_5, &DASH_MPD_XSD_6),
         ] {

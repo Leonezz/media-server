@@ -1,6 +1,48 @@
 //! Evidence fixed at capture admission, before transport data is transformed.
 //! No raw input, free text, request identifiers or error details are retained.
+use crate::{InputFormat, LiveProtocol};
 use serde::Serialize;
+
+/// The transport selected at admission, independent of the capture outcome.
+/// WebRTC describes the media stack, not a claim about a selected ICE pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureTransport {
+    Tcp,
+    Tls,
+    Udp,
+    Http,
+    Https,
+    RawQuic,
+    #[serde(rename = "webtransport")]
+    WebTransport,
+    #[serde(rename = "webrtc")]
+    WebRtc,
+}
+
+impl CaptureTransport {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Tcp => "TCP",
+            Self::Tls => "TLS",
+            Self::Udp => "UDP",
+            Self::Http => "HTTP",
+            Self::Https => "HTTPS",
+            Self::RawQuic => "QUIC",
+            Self::WebTransport => "WebTransport",
+            Self::WebRtc => "WebRTC",
+        }
+    }
+}
+
+/// Driver and framing of a live input. A protocol can deliver media objects
+/// or packets directly, with no file container to identify.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct LiveSource {
+    pub protocol: LiveProtocol,
+    pub transport: CaptureTransport,
+    pub container: Option<InputFormat>,
+}
 
 /// Stop at a limit rather than recycling IDs still selected in a snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

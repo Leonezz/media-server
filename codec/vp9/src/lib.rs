@@ -27,6 +27,142 @@ mod tests {
     };
 
     #[test]
+    fn vp09_v1_0_text_keeps_undefined_distinct_from_level_one() {
+        use crate::config::{VpLevel, VpLevelPolicy};
+        use wire_codec::{SyntaxValue, TextInspectWith};
+        let policy = VpLevelPolicy::AllowV1_0Undefined;
+        let source = "vp09.00.00.08.01.02.02.02.00";
+        assert!(source.parse::<Vp09CodecStringParams>().is_err());
+        let params = Vp09CodecStringParams::parse_text_with(source, policy).unwrap();
+        assert_eq!(params.level, VpLevel::Undefined);
+        assert_eq!(params.to_string(), &source[5..]);
+        let report = Vp09CodecStringParams::inspect_text_with(source, policy);
+        assert_eq!(report.parsed.unwrap(), params);
+        let level = report.tree.find_by_path("level").unwrap();
+        assert_eq!(level.value, SyntaxValue::UInt(0));
+        assert_eq!(level.span.byte_range(), 8..10);
+        for input in ["00.0.08", "00.000.08", "00.09.08", "00.99.08", "00.00.10"] {
+            assert!(Vp09CodecStringParams::parse_text_with(input, policy).is_err());
+            assert!(
+                Vp09CodecStringParams::inspect_text_with(input, policy)
+                    .parsed
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn vp09_levels_resolve_only_complete_numeric_pairs_even_when_rejected() {
+        use crate::config::{
+            VpLevel,
+            VpLevelPolicy::{AllowV1_0Undefined, StrictV1_1},
+        };
+        use wire_codec::{
+            BitHit, BitSpan, InspectValues, NodeStatus, SyntaxValue, TextInspectWith,
+        };
+
+        for policy in [StrictV1_1, AllowV1_0Undefined] {
+            for prefix in ["", "vp09."] {
+                for token in ["31", "00", "09", "0", "000", "031", "+0", ""] {
+                    let text = format!("{prefix}00.{token}.08");
+                    let plain = Vp09CodecStringParams::parse_text_with(&text, policy);
+                    let report = Vp09CodecStringParams::inspect_text_with(&text, policy);
+                    let node = report.tree.find_by_path("level").unwrap();
+                    assert!(std::ptr::eq(
+                        node.desc.semantics.values.unwrap(),
+                        VpLevel::TABLE
+                    ));
+                    let start = prefix.len() + 3;
+                    assert_eq!(
+                        node.span,
+                        BitSpan::from_byte_range(start, start + token.len())
+                    );
+                    assert_eq!(&text[node.span.byte_range()], token);
+                    if !token.is_empty() {
+                        assert_eq!(
+                            report.tree.node_at_bit(node.span.start),
+                            BitHit::Node(node.id)
+                        );
+                    }
+                    let expected = match (token, policy) {
+                        ("31", _) => Some(VpLevel::L3_1),
+                        ("00", AllowV1_0Undefined) => Some(VpLevel::Undefined),
+                        _ => None,
+                    };
+                    if let Some(level) = expected {
+                        let params = report.parsed.unwrap();
+                        assert_eq!(params, plain.unwrap());
+                        assert_eq!(params.level, level);
+                        let raw = u64::from(level.as_u8());
+                        assert_eq!(node.value, SyntaxValue::UInt(raw));
+                        assert_eq!(node.status, NodeStatus::Ok);
+                        assert_eq!(node.meaning.as_deref(), Some(level.label()));
+                        assert_eq!(node.value_info(), VpLevel::TABLE.lookup(raw));
+                    } else {
+                        assert_eq!(
+                            report.parsed.unwrap_err().to_string(),
+                            plain.unwrap_err().to_string()
+                        );
+                        assert_eq!(node.status, NodeStatus::Invalid);
+                        assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+                        if matches!(token, "00" | "09") {
+                            let raw = if token == "00" { 0 } else { 9 };
+                            assert_eq!(node.value, SyntaxValue::UInt(raw));
+                            assert_eq!(node.value_info(), VpLevel::TABLE.lookup(raw));
+                        } else {
+                            assert_eq!(node.value, SyntaxValue::Text(token.into()));
+                            assert!(node.value_info().is_none());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vp09_reserved_decimal_matches_binary_only_for_complete_pairs() {
+        use crate::config::{VpCodecConfigurationRecord, VpLevelPolicy};
+        use wire_codec::{
+            BitCoding, NodeStatus, SyntaxValue, TextInspect, ValueStatus, WireInspectWith,
+        };
+
+        let binary = VpCodecConfigurationRecord::inspect_bytes_with(
+            Bytes::from_static(&[0, 31, 0x82, 3, 1, 1, 0, 0]),
+            VpLevelPolicy::StrictV1_1,
+        );
+        assert!(binary.parsed.is_err());
+        let reserved = binary.tree.find_by_path("colourPrimaries").unwrap();
+        assert_eq!(reserved.status, NodeStatus::Invalid);
+        assert_eq!(reserved.value_info().unwrap().status, ValueStatus::Reserved);
+
+        for token in ["03", "3", "003", "+3", "3x", "256", ""] {
+            let input = format!("vp09.00.31.08.01.{token}.01.01.00");
+            let report = Vp09CodecStringParams::inspect_text(&input);
+            let error = input.parse::<Vp09CodecStringParams>().unwrap_err();
+            assert_eq!(report.parsed.unwrap_err().to_string(), error.to_string());
+            let node = report.tree.find_by_path("colour_primaries").unwrap();
+            assert_eq!(node.coding, BitCoding::Text);
+            assert_eq!(node.span.byte_range(), 17..17 + token.len());
+            assert_eq!(&input[node.span.byte_range()], token);
+            assert_eq!(node.status, NodeStatus::Invalid);
+            let diagnostic = &report.tree.diagnostics[0];
+            assert_eq!(diagnostic.node_id, node.id);
+            assert_eq!(diagnostic.span, node.span);
+            assert_eq!(diagnostic.message, error.to_string());
+            if token == "03" {
+                assert_eq!(node.value, SyntaxValue::UInt(3));
+                assert!(std::ptr::eq(
+                    node.value_info().unwrap(),
+                    reserved.value_info().unwrap()
+                ));
+            } else {
+                assert_eq!(node.value, SyntaxValue::Text(token.into()));
+                assert!(node.value_info().is_none());
+            }
+        }
+    }
+
+    #[test]
     fn vp09_fields_preserve_declared_levels_and_distinguish_invalid_values() {
         use wire_codec::{BitHit, NodeStatus, SyntaxValue, TextInspect};
         use yams_diagnostics::{Diagnostic, find_source};
@@ -62,24 +198,6 @@ mod tests {
             ("00.31", "bit_depth", 5..5, "wire.invalid_integer"),
             ("00.31.09", "bit_depth", 6..8, "vpcc.bit_depth"),
             (
-                "00.31.08.00.01.01.15.00",
-                "matrix_coefficients",
-                18..20,
-                "vpcc.reserved_matrix",
-            ),
-            (
-                "00.31.08.00.01.01.16.00",
-                "matrix_coefficients",
-                18..20,
-                "vpcc.reserved_matrix",
-            ),
-            (
-                "00.31.08.00.01.01.17.00",
-                "matrix_coefficients",
-                18..20,
-                "vpcc.reserved_matrix",
-            ),
-            (
                 "00.31.08.04",
                 "chroma_subsampling",
                 9..11,
@@ -106,6 +224,141 @@ mod tests {
                     code == "wire.invalid_integer"
                 );
                 assert!(!format!("{err} {err:?}").contains("PRIVATE"));
+            }
+        }
+    }
+
+    #[test]
+    fn vp09_and_vpcc_refer_to_the_same_colour_assignments() {
+        use crate::config::{
+            VpCodecConfigurationRecord,
+            VpLevelPolicy::{AllowV1_0Undefined, StrictV1_1},
+            VpcCFullBox,
+        };
+        use wire_codec::{
+            BitHit, InspectLabel, NodeStatus, RefRole, SyntaxValue, TextInspectWith, ValueStatus,
+            WireDecodeWith, WireEncodeWith, WireInspectWith,
+        };
+
+        for (input, full, primaries) in [
+            (
+                "vp09.02.31.10.01.09.18.14.00",
+                Bytes::from_static(&[1, 0, 0, 0, 2, 31, 0xa2, 9, 18, 14, 0, 0]),
+                "BT.2020",
+            ),
+            (
+                "vp09.00.31.08.01.22.18.15.00",
+                Bytes::from_static(&[1, 0, 0, 0, 0, 31, 0x82, 22, 18, 15, 0, 0]),
+                "D65, CICP 22",
+            ),
+            (
+                "vp09.00.31.08.01.22.18.16.00",
+                Bytes::from_static(&[1, 0, 0, 0, 0, 31, 0x82, 22, 18, 16, 0, 0]),
+                "D65, CICP 22",
+            ),
+            (
+                "vp09.00.31.08.01.22.18.17.00",
+                Bytes::from_static(&[1, 0, 0, 0, 0, 31, 0x82, 22, 18, 17, 0, 0]),
+                "D65, CICP 22",
+            ),
+        ] {
+            let bare = full.slice(4..);
+            let default = input.parse::<Vp09CodecStringParams>().unwrap();
+            for policy in [StrictV1_1, AllowV1_0Undefined] {
+                let text = Vp09CodecStringParams::inspect_text_with(input, policy);
+                let bytes = VpCodecConfigurationRecord::inspect_bytes_with(bare.clone(), policy);
+                let boxed = VpcCFullBox::inspect_bytes_with(full.clone(), policy);
+                let params = Vp09CodecStringParams::parse_text_with(input, policy).unwrap();
+                let suffix = input.strip_prefix("vp09.").unwrap();
+                assert_eq!(
+                    Vp09CodecStringParams::parse_text_with(suffix, policy).unwrap(),
+                    params
+                );
+                let record =
+                    VpCodecConfigurationRecord::decode_with_exact(bare.clone(), policy).unwrap();
+                let wrapped = VpcCFullBox::decode_with_exact(full.clone(), policy).unwrap();
+                assert_eq!(text.parsed.unwrap(), params);
+                assert_eq!(params, default);
+                assert_eq!(bytes.parsed.unwrap(), record);
+                assert_eq!(boxed.parsed.unwrap(), wrapped);
+                assert_eq!(wrapped.record, record);
+                assert_eq!(VpCodecConfigurationRecord::from(params), record);
+                assert_eq!(Vp09CodecStringParams::from(record), params);
+                assert_eq!(params.to_string(), suffix);
+                assert!(matches!(
+                    params.matrix_coefficients,
+                    crate::config::VpMatrixCoefficients::FutureReserved(v) if v.get() == bare[5]
+                ));
+                assert_eq!(record.encode_with_to_bytes(policy).unwrap(), bare);
+                assert_eq!(wrapped.encode_with_to_bytes(policy).unwrap(), full);
+
+                assert_eq!(
+                    [
+                        params.transfer_characteristics.inspect_label(),
+                        params.matrix_coefficients.inspect_label()
+                    ],
+                    [Some("Reserved".into()), Some("Reserved".into())]
+                );
+
+                for (i, (field, wire, clause, status, label)) in [
+                    (
+                        "colour_primaries",
+                        "colourPrimaries",
+                        "7.1",
+                        ValueStatus::Assigned,
+                        primaries,
+                    ),
+                    (
+                        "transfer_characteristics",
+                        "transferCharacteristics",
+                        "7.2",
+                        ValueStatus::Reserved,
+                        "Reserved",
+                    ),
+                    (
+                        "matrix_coefficients",
+                        "matrixCoefficients",
+                        "7.3",
+                        ValueStatus::Reserved,
+                        "Reserved",
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let code = u64::from(bare[3 + i]);
+                    let token = 17 + 3 * i;
+                    let text_node = text.tree.find_by_path(field).unwrap();
+                    let row = text_node.value_info().unwrap();
+                    assert_eq!((row.status, row.label), (status, label));
+                    let table = text_node.desc.semantics.values.unwrap();
+                    assert_eq!(
+                        table.refs,
+                        &[media_standards::ISO_23001_8_2016
+                            .reference(RefRole::ValueTable, Some(clause))]
+                    );
+                    for (tree, node, range) in [
+                        (&text.tree, text_node, token..token + 2),
+                        (
+                            &bytes.tree,
+                            bytes.tree.find_by_path(wire).unwrap(),
+                            3 + i..4 + i,
+                        ),
+                        (
+                            &boxed.tree,
+                            boxed.tree.find_by_path(&format!("record.{wire}")).unwrap(),
+                            7 + i..8 + i,
+                        ),
+                    ] {
+                        assert_eq!(node.span.byte_range(), range);
+                        assert_eq!(tree.node_at_bit(node.span.start), BitHit::Node(node.id));
+                        assert_eq!(node.status, NodeStatus::Ok);
+                        assert_eq!(node.value, SyntaxValue::UInt(code));
+                        assert_eq!(node.meaning.as_deref(), Some(label));
+                        assert!(std::ptr::eq(node.desc.semantics.values.unwrap(), table));
+                        assert!(std::ptr::eq(node.value_info().unwrap(), row));
+                    }
+                }
             }
         }
     }
@@ -301,6 +554,26 @@ mod tests {
                                     info.color_config.matches_vpcc_sampling(sampling),
                                     expected
                                 );
+                                if let Ok(mut declaration) = record.as_ref().copied() {
+                                    declaration.chroma_subsampling = sampling;
+                                    assert_eq!(
+                                        header.validate_vpcc(&declaration).is_ok(),
+                                        expected
+                                    );
+                                }
+                            }
+                            if let Ok(mut declaration) = record
+                                && bit_depth == Bit10
+                            {
+                                declaration.bit_depth = Bit12;
+                                assert!(matches!(
+                                    header.validate_vpcc(&declaration),
+                                    Err(Vp9CodecError::ConfigurationMismatch {
+                                        field: "bitDepth",
+                                        actual: 10,
+                                        expected: 12,
+                                    })
+                                ));
                             }
                         }
                     }
@@ -457,11 +730,37 @@ mod tests {
 
     #[test]
     fn sample_validation_matches_inspection_for_late_and_indexed_errors() {
-        use crate::config::inspect_vp9_sample;
+        use crate::config::{inspect_vp9_sample, visit_vp9_sample};
         use wire_codec::NodeStatus;
-        let late = Bytes::from_static(&[0x8b, 0, 0xc1, 1, 1, 0xc1]);
+        let late = Bytes::from_static(&[0x8b, 0, 0xa8, 0xc2, 1, 1, 1, 0xc2]);
         let report = Vp9Superframe::inspect_sample(late.clone());
+        let mut ranges = Vec::new();
+        let visited = visit_vp9_sample(
+            &late,
+            |index, range| ranges.push((index, range)),
+            |_, _| Ok(()),
+        );
+        assert_eq!(ranges, [(0, 0..1), (1, 1..2), (2, 2..3)]);
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("frames[2].vp9_frame.header_bits.profile_low_bit")
+                .unwrap()
+                .span
+                .byte_range(),
+            2..3
+        );
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("superframe_index")
+                .unwrap()
+                .span
+                .byte_range(),
+            3..8
+        );
         for error in [
+            visited.unwrap_err(),
             report.parsed.unwrap_err(),
             inspect_vp9_sample(&late).unwrap_err(),
         ] {
@@ -799,7 +1098,7 @@ mod tests {
             BitHit::Node(primaries.id)
         );
         let primaries_refs: Vec<_> = primaries.semantics().refs().map(|r| r.citation()).collect();
-        assert!(primaries_refs.iter().any(|c| c == "ITU-T H.273 §8.1"));
+        assert!(primaries_refs.iter().any(|c| c == "ISO/IEC 23001-8 §7.1"));
         assert!(primaries_refs.iter().any(|c| c == "VP-ISOBMFF"));
     }
 }

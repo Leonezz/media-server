@@ -4,7 +4,7 @@
 
 use std::{collections::HashSet, fmt};
 
-use url::Url;
+use url::{Host, Url};
 
 use crate::errors::{RistProtoError, RistProtoResult};
 
@@ -27,7 +27,7 @@ pub enum RistRole {
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct RistTargetUrl {
-    pub host: String,
+    pub host: Host,
     pub port: u16,
     pub profile: RistProfile,
     pub role: RistRole,
@@ -78,13 +78,10 @@ impl RistTargetUrl {
         if url.scheme() != "rist" {
             return Err(RistProtoError::InvalidUrl("scheme must be rist://"));
         }
-        let host = match url
+        let host = url
             .host()
             .ok_or(RistProtoError::InvalidUrl("missing host"))?
-        {
-            url::Host::Ipv6(address) => address.to_string(),
-            other => other.to_string(),
-        };
+            .to_owned();
         let port = url
             .port()
             .ok_or(RistProtoError::InvalidUrl("missing port"))?;

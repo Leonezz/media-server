@@ -148,6 +148,7 @@ async fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
         let mut srv_resp_buf = Vec::with_capacity(4096);
         let mut received_frames = Vec::new();
         let mut video_tracks = Vec::new();
+        let mut audio_subscription = None;
 
         for _ in 0..40 {
             let mut progressed = false;
@@ -213,13 +214,18 @@ async fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
                             )
                         );
                         let largest = srv_egress.largest_location(kind);
-                        moqt.accept_subscribe(
-                            request.request_id,
-                            &request.track,
-                            largest,
-                            kind.track_properties(true),
-                        )
-                        .unwrap();
+                        let alias = moqt
+                            .accept_subscribe(
+                                request.request_id,
+                                &request.track,
+                                largest,
+                                kind.track_properties(true),
+                            )
+                            .unwrap();
+                        if kind == MoqStandardTrackKind::Audio {
+                            audio_subscription =
+                                Some((request.request_id, request.track.clone(), alias));
+                        }
                         assert!(moqt.fulfill_fill(
                             request.request_id,
                             GroupOrder::Ascending,
@@ -266,6 +272,87 @@ async fn test_sans_io_moq_client_engine_in_memory_dual_underlay_and_wire_tap() {
             std::str::from_utf8(alpn)
         );
 
+        // An old datagram cannot change the active Opus clock. Exercise
+        // the same event boundary after both actual transport handshakes.
+        let (request_id, track, track_alias) = audio_subscription.unwrap();
+        assert_eq!(cli.first_late_object(), None);
+        for (group, object, pts) in [
+            (9, 0, Some(90_000)),
+            (7, 13, Some(70_000)),
+            (9, 1, None),
+            (6, 4, Some(60_000)),
+        ] {
+            cli.process_moqt_event(
+                now,
+                MoqtSessionEvent::InboundObject {
+                    request_id,
+                    track: track.clone(),
+                    track_alias,
+                    group_id: GroupId(group),
+                    subgroup_id: SubgroupId(0),
+                    object_id: ObjectId(object),
+                    status: ObjectStatus::Normal,
+                    properties: pts.map(LocProperty::Timestamp).into_iter().collect(),
+                    raw_properties: Bytes::new(),
+                    payload: Bytes::from_static(&[0xf8, 0xff, 0xfe]),
+                    from_datagram: true,
+                },
+            );
+        }
+        let events = cli.poll_events();
+        let times: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                MoqClientEngineEvent::Frame(item)
+                    if matches!(item.frame, MediaFrame::Audio { .. }) =>
+                {
+                    Some(item.frame.get_presentation_timestamp_ms())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(times, [90, 110], "{events:?}");
+        assert_eq!(cli.late_objects(), 2);
+        assert_eq!(
+            cli.first_late_object(),
+            Some(MoqLateObject {
+                track: Some(MoqStandardTrackKind::Audio),
+                alias: track_alias,
+                location: Location {
+                    group: GroupId(7),
+                    object: ObjectId(13),
+                },
+                subgroup: None,
+                newer_group: GroupId(9),
+            })
+        );
+        let error = events
+            .iter()
+            .find_map(|event| match event {
+                MoqClientEngineEvent::ObjectRejected {
+                    error,
+                    needs_video_keyframe: false,
+                } if matches!(
+                    error.as_ref(),
+                    ObjectFailure::LateGroup {
+                        group: GroupId(7),
+                        subgroup: None,
+                        newer: GroupId(9),
+                        ..
+                    }
+                ) =>
+                {
+                    Some(error)
+                }
+                _ => None,
+            })
+            .expect("late group on a datagram");
+        let reason = yams_diagnostics::Diagnostic::diagnostic(error.as_ref()).unwrap();
+        assert!(!reason.fields().iter().any(|field| field.key == "subgroup"));
+        assert!(reason.fields().contains(&yams_diagnostics::Field {
+            key: "datagram",
+            value: true.into(),
+        }));
         assert!(
             cli.request_fill(
                 now,
@@ -371,7 +458,7 @@ async fn test_multirate_catalog_emits_selected_video_config_and_reemits_on_switc
                 framerate: Some(30.0),
                 bitrate: Some(400_000),
                 timescale: Some(1_000_000),
-                render_group: Some(1),
+                render_group: Some(1.into()),
                 ..MsfTrack::new("video_low", MsfPackaging::Loc, true)
             },
             MsfTrack {
@@ -382,7 +469,7 @@ async fn test_multirate_catalog_emits_selected_video_config_and_reemits_on_switc
                 framerate: Some(60.0),
                 bitrate: Some(2_500_000),
                 timescale: Some(1_000_000),
-                render_group: Some(1),
+                render_group: Some(1.into()),
                 ..MsfTrack::new("video_high", MsfPackaging::Loc, true)
             },
         ],
@@ -674,7 +761,7 @@ fn connect_keeps_the_quinn_error_without_exporting_the_authority_or_stream() {
             namespace: TrackNamespace::from_yams_stream("live", "PRIVATE"),
             mode: MoqSessionMode::Push {
                 publish_mode: MoqPublishMode::PublishTracks,
-                audio_over_datagram: false,
+                started_at: SystemTime::UNIX_EPOCH,
             },
             auth: None,
             moqt_cfg: MoqtEngineConfig::default(),
@@ -754,14 +841,14 @@ async fn oversized_request_token_keeps_the_encoding_error() {
             "PUBLISH_NAMESPACE",
             MoqSessionMode::Push {
                 publish_mode: MoqPublishMode::PublishNamespace,
-                audio_over_datagram: false,
+                started_at: SystemTime::UNIX_EPOCH,
             },
         ),
         (
             "PUBLISH",
             MoqSessionMode::Push {
                 publish_mode: MoqPublishMode::PublishTracks,
-                audio_over_datagram: false,
+                started_at: SystemTime::UNIX_EPOCH,
             },
         ),
     ] {
@@ -867,7 +954,7 @@ async fn publisher_and_server<T: WireTap>(
             namespace: TrackNamespace::from_yams_stream("live", "drain_test"),
             mode: MoqSessionMode::Push {
                 publish_mode,
-                audio_over_datagram: false,
+                started_at: SystemTime::UNIX_EPOCH,
             },
             auth: None,
             moqt_cfg: MoqtEngineConfig::default(),

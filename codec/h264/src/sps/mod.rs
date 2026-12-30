@@ -15,8 +15,9 @@ pub mod writer;
 #[derive(Debug, Clone, WireSchema)]
 #[wire(spec = media_standards::H264_V15, syntax = "7.3.2.1.1", semantics = "7.4.2.1.1")]
 pub struct ProfileIdcRelated {
-    /// Chroma format, with 0 for monochrome, 1 for 4:2:0, 2 for 4:2:2 and 3 for 4:4:4. The default is 4:2:0.
-    pub chroma_format_idc: ChromaFormatIdc, // ue(v), should be in [0, 3]
+    /// Chroma sampling relative to luma. When absent the inferred format is 4:2:0.
+    #[wire(values = ChromaFormatIdc)]
+    pub chroma_format_idc: ChromaFormatIdc,
     // if( chroma_format_idc == 3 ) {
     /// Present only for 4:4:4 chroma. When true, codes the three colour planes as separate monochrome pictures (defaults to false).
     pub separate_colour_plane_flag: Option<bool>, // u(1)
@@ -185,9 +186,10 @@ impl Sps {
         let chroma_depth = self.get_bit_depth_chroma_minus8().unwrap_or(0);
         // §7.4.2.1.1. A monochrome sequence still carries both fields,
         // but only the luma bit depth is used to reconstruct samples.
-        let mono = self.get_chroma_format_idc() == Some(ChromaFormatIdc::Monochrome);
+        let chroma = self.effective_chroma_format();
+        let mono = chroma == ChromaFormatIdc::Monochrome;
         let independent = self.separate_colour_planes();
-        if independent && self.get_chroma_format_idc() != Some(ChromaFormatIdc::Chroma444) {
+        if independent && chroma != ChromaFormatIdc::Chroma444 {
             Some("invalid independent colour format")
         } else if depth > 6 || chroma_depth > 6 || (!mono && !independent && chroma_depth != depth)
         {
@@ -200,8 +202,7 @@ impl Sps {
     // H.264 §7.4.2.1.1. A field pair doubles the vertical crop unit.
     pub(crate) fn crop_units(&self) -> (u64, u64) {
         let (x, y) = self
-            .get_chroma_format_idc()
-            .unwrap_or(ChromaFormatIdc::Chroma420)
+            .effective_chroma_format()
             .subsampling()
             .unwrap_or((0, 0));
         (1 << x, (2 - self.frame_mbs_only_flag as u64) << y)
@@ -238,10 +239,17 @@ impl Sps {
         raw_w.saturating_sub(cropped)
     }
 
+    /// The field as signalled. See [`Self::effective_chroma_format`] for decoding.
     pub fn get_chroma_format_idc(&self) -> Option<ChromaFormatIdc> {
         self.profile_idc_related
             .as_ref()
             .map(|v| v.chroma_format_idc)
+    }
+
+    /// H.264 §7.4.2.1.1 infers 4:2:0 when this SPS omits chroma_format_idc.
+    pub fn effective_chroma_format(&self) -> ChromaFormatIdc {
+        self.get_chroma_format_idc()
+            .unwrap_or(ChromaFormatIdc::Chroma420)
     }
 
     pub fn get_bit_depth_luma_minus8(&self) -> Option<u64> {

@@ -1,6 +1,200 @@
 use super::*;
 
 #[test]
+fn durations_resolve_one_real_default_before_selection_and_pagination() {
+    // This recording stores the moov last. Append one mvex and two equal
+    // tfhd defaults, without changing any pre-existing chunk offsets.
+    let mut bytes = include_bytes!("../../../decode/tests/audio.mp4").to_vec();
+    let moov = bytes.windows(4).position(|w| w == b"moov").unwrap() - 4;
+    let size = u32::from_be_bytes(bytes[moov..moov + 4].try_into().unwrap());
+    assert_eq!(moov + size as usize, bytes.len());
+    let mut append_box = |kind: &[u8; 4], words: &[u32]| {
+        bytes.extend((8 + words.len() as u32 * 4).to_be_bytes());
+        bytes.extend(kind);
+        for word in words {
+            bytes.extend(word.to_be_bytes());
+        }
+    };
+    append_box(
+        b"mvex",
+        &[32, u32::from_be_bytes(*b"trex"), 0, 1, 1, 1024, 4, 0],
+    );
+    bytes[moov..moov + 4].copy_from_slice(&(size + 40).to_be_bytes());
+    for sequence in 1_u32..=2 {
+        // Three boxes in traf, default-base-is-moof and a two-sample trun.
+        let mut words = |words: &[u32]| {
+            for word in words {
+                bytes.extend(word.to_be_bytes());
+            }
+        };
+        words(&[
+            96,
+            u32::from_be_bytes(*b"moof"),
+            16,
+            u32::from_be_bytes(*b"mfhd"),
+            0,
+            sequence,
+        ]);
+        words(&[
+            72,
+            u32::from_be_bytes(*b"traf"),
+            28,
+            u32::from_be_bytes(*b"tfhd"),
+            0x02001a,
+            1,
+            1,
+            1024,
+            4,
+        ]);
+        words(&[
+            16,
+            u32::from_be_bytes(*b"tfdt"),
+            0,
+            19_584 + 2_048 * (sequence - 1),
+        ]);
+        words(&[20, u32::from_be_bytes(*b"trun"), 1, 2, 104]);
+        words(&[16, u32::from_be_bytes(*b"mdat"), 0x21100460, 0x21100460]);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fragments.mp4");
+    std::fs::write(&path, bytes).unwrap();
+    let file = path.to_str().unwrap();
+    let all = report(&["query", "durations", file]);
+    let rows = all["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0]["source"]["kind"], "tfhd");
+    assert_eq!(rows[0]["ticks"], 1024);
+    assert_eq!(rows[0]["timescale"], 48_000);
+    assert_eq!(rows[0]["source"], rows[1]["source"]);
+    assert_ne!(rows[0]["source"], rows[2]["source"]);
+    let frame = rows[0]["frame"].as_u64().unwrap().to_string();
+    let moof = rows[0]["moof"].as_u64().unwrap().to_string();
+    let second = report(&[
+        "query",
+        "durations",
+        file,
+        "--same-source-as",
+        &frame,
+        "--cursor",
+        "1",
+        "--limit",
+        "1",
+    ]);
+    assert_eq!(second["data"]["rows"], json!([rows[1]]));
+    assert!(second["data"]["next_cursor"].is_null());
+    let one = report(&["query", "durations", file, "--record", &frame]);
+    assert_eq!(one["data"]["rows"], json!([rows[0]]));
+    let fragment = report(&["query", "durations", file, "--moof", &moof]);
+    assert_eq!(fragment["data"]["rows"], json!(&rows[..2]));
+    let request = json!({"version":1,"queries":[
+        {"id":"related","command":"query.durations","same_source_as":rows[0]["frame"],"moof":rows[0]["moof"]}
+    ]});
+    let plan: Value = serde_json::from_str(&plan::from_stdin(
+        &["run", file, "--plan", "-"],
+        request.to_string(),
+        0,
+    ))
+    .unwrap();
+    assert_eq!(plan["data"]["rows"][0]["result"]["data"], fragment["data"]);
+    // The original flat recording remains outside the fragment layout.
+    probe(&["query", "durations", file, "--same-source-as", "0"], 4);
+    probe(&["query", "durations", file, "--moof", "0"], 2);
+    probe(&["query", "durations", "--demo"], 4);
+    probe(&["query", "timing", "--demo", "--same-source-as", "0"], 2);
+}
+
+#[test]
+fn mp4_framing_can_reverse_the_exact_sample_description() {
+    let file = "../decode/tests/nclx-hevc.mp4";
+    let first = report(&["query", "framing", file, "--limit", "1"]);
+    let row = &first["data"]["rows"][0];
+    let origin = &row["framing"]["binding"]["value"]["state"]["origin"];
+    let description = &row["framing"]["description"];
+    assert_eq!(origin["kind"], "description");
+    assert_eq!(origin["id"], description["id"]);
+    let id = &description["id"];
+    assert_eq!(id["track"], row["track"]);
+    assert_eq!(id["entry"], 1);
+    assert!(
+        description["media"]["end"].as_u64().unwrap()
+            > description["media"]["start"].as_u64().unwrap()
+    );
+    let key = format!("{},{},{}", id["packet"], id["track"], id["entry"]);
+    let record = row["record"].as_u64().unwrap().to_string();
+    let users = report(&[
+        "query",
+        "framing",
+        file,
+        "--description",
+        &key,
+        "--record",
+        &record,
+    ]);
+    assert_eq!(users["data"]["rows"], json!([row]));
+    probe(&["query", "framing", file, "--description", "0,0,0"], 2);
+    probe(&["query", "framing", file, "--description", "0,0,999"], 2);
+    probe(
+        &[
+            "query",
+            "framing",
+            file,
+            "--description",
+            &key,
+            "--declared-by",
+            "0",
+        ],
+        2,
+    );
+    probe(&["query", "records", file, "--description", &key], 2);
+}
+
+#[test]
+fn parameter_changes_and_reverse_links_keep_the_mp4_description_source() {
+    let file = "../decode/tests/nclx-hevc.mp4";
+    let changes = report(&["query", "parameter-changes", file]);
+    let change = changes["data"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| {
+            row["change"]["phase"] == "description"
+                && row["change"]["kind"] == "pps"
+                && row["change"]["outcome"] == "installed"
+        })
+        .unwrap();
+    let source = &change["description"];
+    assert!(source["init"].is_u64());
+    assert_eq!(source["description_index"], 1);
+    assert_eq!(source["ordinal"], change["change"]["ordinal"]);
+    assert!(
+        source["record_range"]["start"].as_u64().unwrap()
+            < source["record_range"]["end"].as_u64().unwrap()
+    );
+    let record = change["record"].as_u64().unwrap().to_string();
+    let configs = report(&["query", "configs", file, "--record", &record]);
+    assert_eq!(
+        configs["coverage"]["parameters"],
+        changes["coverage"]["parameters"]
+    );
+    assert!(configs["source"]["snapshot"]["source_id"].is_u64());
+    let config = &configs["data"]["rows"][0];
+    assert_eq!(config["unit_ids"], json!([change["change"]["unit"]]));
+    assert_eq!(config["source_ranges"], json!([source["record_range"]]));
+    for selector in ["--record", "--declared-by"] {
+        let params = report(&["query", "parameters", file, selector, &record]);
+        assert!(
+            params["data"]["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| {
+                    row["declaration"]["kind"] == "pps" && row["description"] == *source
+                })
+        );
+    }
+}
+
+#[test]
 fn framing_users_page_by_actual_declaration_before_filtering_and_projection() {
     let all = report(&["query", "framing", "--demo", "--declared-by", "1"]);
     let rows = all["data"]["rows"].as_array().unwrap();
@@ -213,6 +407,228 @@ fn info_exposes_matroska_track_identity_without_a_codec_provider() {
     assert_eq!(row["capabilities"]["indexed"], true);
     assert_eq!(row["capabilities"]["preview_compatible"], false);
     assert_eq!(row["capabilities"]["reason"]["kind"], "no_preview_decoder");
+}
+
+const AVC_SPS: &[u8] = &[
+    0x67, 0x64, 0, 0x0a, 0xac, 0xd3, 8, 0x36, 0xc0, 0x44, 0, 0, 3, 0, 4, 0, 0, 3, 0, 0xc8, 0x3c,
+    0x48, 0x94, 0xe0,
+];
+const AVC_PPS: &[u8] = &[0x68, 0xea, 0xa3, 0xcb, 0x22, 0xc0];
+
+fn write_avc(path: &std::path::Path, nalus: &[&[u8]]) {
+    let mut bytes = Vec::new();
+    for nal in nalus {
+        bytes.extend_from_slice(&[0, 0, 0, 1]);
+        bytes.extend_from_slice(nal);
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn parameter_users_identify_the_exact_avc_declaration_after_id_reuse() {
+    // Exact in-band repeats keep the existing declarations. Change level_idc
+    // and constrained_intra_pred_flag while keeping both parameter IDs at 0.
+    let idr: &[u8] = &[0x65, 0x88, 0x84, 0x00, 0xcf, 0xcc];
+    let mut next_sps = AVC_SPS.to_vec();
+    next_sps[3] = 0x0b;
+    let next_pps: &[u8] = &[0x68, 0xea, 0xa3, 0xcb, 0xa2, 0xc0];
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reuse.264");
+    write_avc(&path, &[AVC_SPS, AVC_PPS, idr, &next_sps, next_pps, idr]);
+    let file = path.to_str().unwrap();
+    let declarations = report(&["query", "parameters", file]);
+    assert_eq!(declarations["coverage"]["complete"], true);
+    assert_eq!(
+        declarations["source"]["snapshot"]["revision"],
+        declarations["source"]["revision"]
+    );
+    assert!(declarations["source"]["analyzer_version"].is_string());
+    let rows = declarations["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert!(rows.iter().all(|row| row["users"] == 1));
+    for (early, later) in [(0, 2), (1, 3)] {
+        assert_eq!(rows[early]["declaration"]["id"], 0);
+        assert_eq!(rows[later]["declaration"]["id"], 0);
+        assert_ne!(rows[early]["declaration"], rows[later]["declaration"]);
+    }
+    let slices = report(&["query", "units", file, "--record", "5"]);
+    let slice = &slices["data"]["rows"][0];
+    assert!(slice.get("selection").is_none());
+    assert_eq!(slice["activation"]["pps"], rows[3]["declaration"]);
+    assert_eq!(slice["activation"]["sps"], rows[2]["declaration"]);
+    assert!(slice["activation"]["vps"].is_null());
+    let users = |record| {
+        report(&[
+            "query",
+            "parameters",
+            file,
+            "--declared-by",
+            record,
+            "--record",
+            "5",
+            "--limit",
+            "1",
+        ])
+    };
+    assert_eq!(users("1")["data"]["rows"], serde_json::json!([]));
+    let used = users("4");
+    assert_eq!(used["data"]["rows"][0]["unit_id"], slice["unit_id"]);
+    assert_eq!(
+        used["data"]["rows"][0]["declaration"],
+        rows[3]["declaration"]
+    );
+    assert!(used["data"]["next_cursor"].is_null());
+    probe(&["query", "parameters", file, "--declared-by", "5"], 2);
+}
+
+#[test]
+fn malformed_parameter_headers_keep_their_unit_without_replacing_a_slot() {
+    fn check(name: &str, seed: &[u8], malformed: &[(&[u8], Option<&str>)]) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        let mut bytes = seed.to_vec();
+        let mut expected = Vec::new();
+        for &(nal, kind) in malformed {
+            bytes.extend_from_slice(&[0, 0, 0, 1]);
+            let start = bytes.len();
+            bytes.extend_from_slice(nal);
+            if let Some(kind) = kind {
+                expected.push((kind, start..bytes.len()));
+            }
+        }
+        // Repeating the original sets must leave the first installation in use.
+        let repeat = bytes.len();
+        bytes.extend_from_slice(seed);
+        std::fs::write(&path, bytes).unwrap();
+        let file = path.to_str().unwrap();
+        let units = report(&["query", "units", file]);
+        let units = units["data"]["rows"].as_array().unwrap();
+        let changes = report(&["query", "parameter-changes", file, "--require-complete"]);
+        assert_eq!(changes["coverage"]["complete"], true);
+        let coverage = &changes["coverage"]["parameters"];
+        assert_eq!(coverage["unobserved_parameter_records"], 0);
+        assert_eq!(coverage.get("first_unobserved_record"), Some(&Value::Null));
+        let mut expected = expected.into_iter();
+        for row in changes["data"]["rows"].as_array().unwrap() {
+            let change = &row["change"];
+            let unit = units
+                .iter()
+                .find(|u| u["unit_id"] == change["unit"])
+                .unwrap();
+            let start = unit["range"]["start"].as_u64().unwrap() as usize;
+            if start < seed.len() {
+                continue;
+            }
+            if start >= repeat {
+                assert_eq!(change["outcome"], "unchanged");
+                continue;
+            }
+            let (kind, range) = expected.next().unwrap();
+            assert_eq!(row["record"], unit["record"]);
+            assert_eq!(unit["range"], json!(range));
+            assert_eq!(change["kind"], kind);
+            assert_eq!(change["ordinal"], 0);
+            assert_eq!(change["phase"], "in_band");
+            assert_eq!(change["outcome"], "rejected");
+            assert_eq!(change.get("id"), Some(&Value::Null));
+        }
+        assert_eq!(expected.next(), None);
+        let activation = units
+            .iter()
+            .take_while(|u| u["range"]["start"].as_u64().unwrap() < seed.len() as u64)
+            .find_map(|u| u.get("activation"))
+            .unwrap();
+        assert!(units.iter().any(|u| {
+            u["range"]["start"].as_u64().unwrap() as usize >= repeat
+                && u.get("activation") == Some(activation)
+        }));
+    }
+
+    check(
+        "broken.h264",
+        include_bytes!("../../../decode/tests/avc_cavlc.h264"),
+        &[
+            (&[0xe7, 0x12, 0x34], Some("sps")),
+            (&[0xe8, 0xc0], Some("pps")),
+            (&[0x67], Some("sps")), // valid header, missing body
+            (&[0x86], None),        // SEI
+            (&[0xff], None),        // unspecified
+        ],
+    );
+    check(
+        "broken.h265",
+        include_bytes!("../../../decode/tests/translation.h265"),
+        &[
+            (&[0xc0, 0x01, 0x12], Some("vps")),
+            (&[0x42, 0x00, 0x01], Some("sps")), // temporal_id_plus1 == 0
+            (&[0x42], Some("sps")),             // truncated header
+            (&[0x44], Some("pps")),
+            (&[0x42, 0x01], Some("sps")), // valid header, missing body
+            (&[0x4e], None),              // prefix SEI
+            (&[0x7e], None),              // unspecified
+            (&[], None),                  // missing header
+        ],
+    );
+}
+
+#[test]
+fn local_slice_selection_is_not_an_activation_or_proof_of_zero_users() {
+    // A P header resolves correctly, but has no preceding IDR. An exact PPS
+    // repeat and a malformed PPS between it and the first installation
+    // leave the original binding in place.
+    let p = &[0x41, 0x9a, 0x26, 0xc8, 0x4b, 0xff];
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("partial.264");
+    write_avc(&path, &[AVC_SPS, AVC_PPS, AVC_PPS, &[0x68, 0x80], p]);
+    let file = path.to_str().unwrap();
+    let changes = report(&["query", "parameter-changes", file]);
+    let rows = changes["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[1]["change"]["outcome"], "installed");
+    assert_eq!(rows[2]["change"]["outcome"], "unchanged");
+    assert_eq!(rows[3]["change"]["outcome"], "rejected");
+    assert_eq!(rows[3]["change"]["phase"], "in_band");
+    assert_eq!(changes["coverage"]["complete"], true);
+    // A failed picture leaves a known rejection distinguishable from a lost declaration.
+    probe(&["query", "parameters", file, "--declared-by", "3"], 2);
+    let declarations = json_status(&["query", "parameters", file, "--require-complete"], 5);
+    assert_eq!(declarations["status"], "partial");
+    assert_eq!(
+        declarations["coverage"]["parameters"]["local_selections"],
+        1
+    );
+    assert_eq!(declarations["coverage"]["parameters"]["failed_pictures"], 1);
+    let declarations = declarations["data"]["rows"].as_array().unwrap();
+    assert_eq!(declarations.len(), 2);
+    assert!(
+        declarations
+            .iter()
+            .all(|d| d["users"].is_null() && d["known_users"] == 0)
+    );
+    let units = report(&["query", "units", file, "--record", "4"]);
+    assert_eq!(units["coverage"]["complete"], false);
+    let unit = &units["data"]["rows"][0];
+    assert_eq!(unit["selection"]["pps"], declarations[1]["declaration"]);
+    assert!(unit.get("activation").is_none());
+    let reverse = report(&[
+        "query",
+        "parameters",
+        file,
+        "--declared-by",
+        "1",
+        "--limit",
+        "1",
+    ]);
+    assert_eq!(reverse["data"]["rows"], json!([]));
+    assert_eq!(reverse["coverage"]["complete"], false);
+    assert_eq!(
+        reverse["coverage"]["parameters"],
+        units["coverage"]["parameters"]
+    );
+    assert_eq!(
+        reverse["diagnostics"][0]["code"],
+        "parameter_evidence_incomplete"
+    );
 }
 
 #[test]

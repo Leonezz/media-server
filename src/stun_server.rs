@@ -7,7 +7,8 @@ use tracing_subscriber::{
 };
 
 mod logger;
-mod signal;
+mod service;
+mod shutdown;
 #[tokio::main]
 async fn main() -> ExitCode {
     let app = clap::builder::Command::new("stun server")
@@ -117,5 +118,5 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    signal::run("stun_server", |stop| stun_server::app_run(config, stop)).await
+    service::run("stun_server", |stop| stun_server::app_run(config, stop)).await
 }

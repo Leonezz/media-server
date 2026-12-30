@@ -151,11 +151,14 @@ impl SyntaxNode {
         self.desc.role
     }
 
-    /// Only a nonempty uninterpreted range makes coverage partial. An empty
-    /// extension or a field that failed before reading any data owns no bits.
+    /// Opaque content can be stored, transient or declared with `wire_opaque`.
+    /// An incomplete read can mark a diagnostic span without owning its bytes.
     #[inline]
     pub const fn is_opaque(&self) -> bool {
-        matches!(self.role(), FieldRole::Opaque) && self.span.effective_bits > 0
+        self.span.effective_bits > 0
+            && !matches!(self.value, SyntaxValue::Incomplete)
+            && (matches!(self.role(), FieldRole::Opaque)
+                || matches!(self.desc.semantics.domain, Some(crate::ValueDomain::Opaque)))
     }
 
     #[inline]
@@ -268,20 +271,21 @@ impl Coverage {
 pub enum PayloadProgress {
     /// Missing bytes at this boundary. No child ran and only the prefix was committed.
     ShortBy(u32),
-    /// Bytes consumed by the child, even on error. The parent committed the
-    /// complete declared slice before entering the child.
+    /// Bytes consumed by the child, even on error, or the full size of a raw
+    /// field. The parent has committed the complete declared slice either way.
     Consumed(u32),
 }
 
-/// One execution of [`ByteCursor::length_prefixed`](crate::ByteCursor::length_prefixed)
-/// with a complete length field. Both identifiers belong to the same tree.
+/// One [bounded child](crate::ByteCursor::length_prefixed) or
+/// [raw byte field](crate::ByteCursor::length_prefixed_bytes) with a complete
+/// length prefix. Both identifiers belong to the same tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LengthBound {
     /// Unsigned declared payload size. The node's coding carries the prefix width.
     pub prefix: NodeId,
-    /// Bounded scope, or the attempted span of the available bytes on short input.
+    /// Bounded scope or raw field. On short input its span covers only available bytes.
     pub payload: NodeId,
-    /// Inspect the payload node's status separately for the child's outcome.
+    /// The payload node records the local outcome independently of later interpretation.
     pub progress: PayloadProgress,
 }
 
@@ -682,7 +686,8 @@ impl fmt::Display for SyntaxTree {
             }
             if node.desc.role == FieldRole::Transient {
                 f.write_str(" [transient]")?;
-            } else if node.is_opaque() {
+            }
+            if node.is_opaque() {
                 f.write_str(" [opaque]")?;
             }
             if node.status != NodeStatus::Ok {

@@ -12,7 +12,7 @@ use codec_hevc::{
     picture::ReferenceTarget as Target,
     slice::SliceType,
 };
-
+use tokio_util::bytes::Bytes;
 use wire_codec::{InspectFocus, SyntaxTree};
 
 use crate::{errors::VideoIssue, prediction};
@@ -28,7 +28,7 @@ pub(super) enum Request<'a> {
     Syntax {
         segment: usize,
         focus: InspectFocus,
-        tree: &'a mut Option<SyntaxTree>,
+        page: &'a mut Option<(Bytes, SyntaxTree)>,
     },
 }
 
@@ -186,9 +186,12 @@ impl Reconstructor {
             Request::Syntax {
                 segment,
                 focus,
-                tree,
+                page,
             } => {
-                receive = |page| *tree = Some(page);
+                // The trace is relative to this exact NAL, including when a
+                // container projection has removed gaps between fragments.
+                let selected = segments.get(segment).ok_or("Missing HEVC segment")?;
+                receive = move |tree| *page = Some((selected.nal.clone(), tree));
                 (
                     false,
                     None,

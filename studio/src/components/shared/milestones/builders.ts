@@ -240,13 +240,13 @@ export function buildMilestoneSteps(params: {
         },
         {
           id: 'subs',
-          title: `下游订阅 · 拉流 ${players} · CMAF 窗口 ${windows}`,
+          title: `下游订阅 · 拉流 ${players} · 分片窗口 ${windows}`,
           detail:
             s.topology.subscribers.length > 0
               ? s.topology.subscribers
                   .map(
                     (sub) =>
-                      `${isPackager(sub) ? 'CMAF 打包' : sub.protocol.toUpperCase()}(队列${sub.queue_backlog ?? 0}/${sub.queue_capacity ?? 256})`,
+                      `${isPackager(sub) ? '分片打包' : sub.protocol.toUpperCase()}(队列${sub.queue_backlog ?? 0}/${sub.queue_capacity ?? 256})`,
                   )
                   .join(' · ')
               : '等待下游订阅',

@@ -1506,10 +1506,8 @@ mod tests {
             video::{H264VideoConfig, VideoConfig},
         };
         use codec_h264::{
-            avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
-            nalu::NalUnit,
-            pps::Pps,
-            sps::{Sps, chroma_format_idc::ChromaFormatIdc},
+            avc_decoder_configuration_record::AvcDecoderConfigurationRecord, nalu::NalUnit,
+            pps::Pps, sps::Sps,
         };
         use media_core::{MediaFrame as EncodedFrame, sample::SampleClock};
         use mp4_adapter::mux::{Mp4Muxer, RemuxSample};
@@ -1525,9 +1523,7 @@ mod tests {
             NalUnit::decode_exact(Bytes::from_static(&[0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0]))
                 .unwrap();
         let sps = Sps::try_from(&sps_nalu).unwrap();
-        let chroma = sps
-            .get_chroma_format_idc()
-            .unwrap_or(ChromaFormatIdc::Chroma420);
+        let chroma = sps.effective_chroma_format();
         let pps = Pps::try_from((chroma, &pps_nalu)).unwrap();
         let avcc = AvcDecoderConfigurationRecord::try_from((&sps, &pps)).unwrap();
         let vcfg = VideoConfig::H264(Box::new(H264VideoConfig {
@@ -2025,6 +2021,8 @@ mod tests {
             draft.container_configs.mp4.frames.insert(
                 frame.id,
                 crate::ingest::mp4::Mp4Record {
+                    duration_omitted: false,
+                    inspection_only: false,
                     sync: None,
                     av2_direct_layer: None,
                     edited_ns: None,
@@ -2293,6 +2291,8 @@ mod tests {
         let (video, audio, key) = test_video_and_audio_tracks();
         let mk_mp4_record =
             |seq: u64, dts_ms: u64, pts_ms: u64, dur_ms: u32| crate::ingest::mp4::Mp4Record {
+                duration_omitted: false,
+                inspection_only: false,
                 sync: None,
                 av2_direct_layer: None,
                 edited_ns: None,
@@ -2854,6 +2854,8 @@ mod tests {
             draft.container_configs.mp4.frames.insert(
                 frame_id,
                 crate::ingest::mp4::Mp4Record {
+                    duration_omitted: false,
+                    inspection_only: false,
                     sync: None,
                     av2_direct_layer: None,
                     edited_ns: None,
@@ -3237,6 +3239,8 @@ mod tests {
             draft.container_configs.mp4.frames.insert(
                 frame.id,
                 crate::ingest::mp4::Mp4Record {
+                    duration_omitted: false,
+                    inspection_only: false,
                     sync: None,
                     av2_direct_layer: None,
                     edited_ns: None,

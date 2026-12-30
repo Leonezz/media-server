@@ -185,6 +185,9 @@ impl Window {
                 received: h.payload_type(),
             });
         }
+        if group.usage.packets != 0 {
+            group.first.origins.append(&h.origins);
+        }
         group.last_sequence = h.sequence_number;
         if let Some(sources) = &mut group.sources {
             sources.push(h.sequence_number);

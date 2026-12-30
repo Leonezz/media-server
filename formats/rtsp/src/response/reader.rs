@@ -19,6 +19,21 @@ use crate::{
 
 use super::RtspResponse;
 
+fn parse_status_code(token: &str) -> Result<u16, RtspMessageError> {
+    let code = token
+        .parse::<u16>()
+        .map_err(|source| RtspMessageError::InvalidInteger {
+            field: "status code",
+            source,
+        })?;
+    // A short status cannot identify a complete three-digit code. Preserve
+    // the existing error and the reader's acceptance of padded status codes.
+    if token.strip_prefix('+').unwrap_or(token).len() < 3 {
+        return Err(RtspMessageError::UnknownStatusCode(code));
+    }
+    Ok(code)
+}
+
 impl RtspResponse {
     pub(crate) fn try_decode_after_first_line<B: Buf + Clone>(
         version: RtspVersion,
@@ -32,13 +47,7 @@ impl RtspResponse {
             ));
         }
 
-        let status: RtspStatus = trimmed_parts[0]
-            .parse::<u16>()
-            .map_err(|source| RtspMessageError::InvalidInteger {
-                field: "status code",
-                source,
-            })?
-            .try_into()?;
+        let status = RtspStatus::try_from(parse_status_code(trimmed_parts[0])?)?;
         let Some(headers) = RtspHeaders::try_decode(reader)? else {
             return Ok(None);
         };
@@ -125,16 +134,12 @@ impl TextInspectWith<&dyn SdpExtensionInspector> for RtspResponse {
                     "invalid response line",
                 ));
             };
-            let status = sc.try_map_uint_str(f.status, status_tok, |tok| {
-                let code =
-                    tok.parse::<u16>()
-                        .map_err(|source| RtspMessageError::InvalidInteger {
-                            field: "status code",
-                            source,
-                        })?;
-                let st = RtspStatus::try_from(code)?;
-                Ok::<_, RtspMessageError>((u64::from(code), st))
-            })?;
+            let status = sc.try_map_checked_uint_str(
+                f.status,
+                status_tok,
+                parse_status_code,
+                RtspStatus::try_from,
+            )?;
             let _ = sc.record_str(f.reason_phrase, reason_tok.trim());
             Ok((version, status))
         })?;

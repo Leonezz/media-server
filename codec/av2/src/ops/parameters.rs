@@ -187,10 +187,12 @@ impl Av2OpsDecoderModelInfo {
 #[wire(name = "av2_ops_explicit_color", spec = media_standards::AV2, syntax = "5.11.4", semantics = "6.10.6")]
 pub struct Av2OpsExplicitColor {
     /// Primaries code from Table 6.14.
+    #[wire(values = wire_codec::cicp::CicpColorPrimariesV4)]
     pub ops_color_primaries: CicpColorPrimaries,
     /// Transfer function, including AV2 reservations.
     pub ops_transfer_characteristics: Av2TransferCharacteristics,
     /// Matrix transform from Table 6.15.
+    #[wire(values = wire_codec::cicp::CicpMatrixCoefficientsV4)]
     pub ops_matrix_coefficients: Av2MatrixCoefficients,
 }
 

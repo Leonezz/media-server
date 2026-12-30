@@ -2,7 +2,10 @@
 
 use std::{fmt, marker::PhantomData, time::Duration};
 
-use tokio::sync::mpsc;
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::Instant,
+};
 use url::Url;
 use yams_diagnostics::{ResultExt, frame, reason};
 
@@ -109,9 +112,57 @@ impl fmt::Debug for HlsPullReport {
     }
 }
 
+/// A single address-free snapshot of the HLS engine at shutdown. Durations
+/// start at setup. Media requests include full segments and parts, never init.
+/// Demux output may include configuration and samples withheld from the sink.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct HlsPullProgress {
+    pub first_playlist: Option<Duration>,
+    pub first_media_request: Option<Duration>,
+    pub first_media_complete: Option<Duration>,
+    pub playlists_fetched: u64,
+    pub segments_fetched: u64,
+    pub parts_fetched: u64,
+    pub bytes_received: u64,
+    pub boxes_received: u64,
+    pub frames_emitted: u64,
+    pub media_samples_received: u64,
+}
+
+// Keep the counters in the engine. Read them once, even on a setup error,
+// a failed drain or a dropped pull future, without polling the media path.
+struct ObservedPull<'a> {
+    engine: &'a mut HlsPullEngine,
+    observer: Option<oneshot::Sender<HlsPullProgress>>,
+    first_playlist: Option<Duration>,
+    first_media_request: Option<Duration>,
+    first_media_complete: Option<Duration>,
+}
+
+impl Drop for ObservedPull<'_> {
+    fn drop(&mut self) {
+        if let Some(tx) = self.observer.take() {
+            let _ = tx.send(HlsPullProgress {
+                first_playlist: self.first_playlist,
+                first_media_request: self.first_media_request,
+                first_media_complete: self.first_media_complete,
+                playlists_fetched: self.engine.playlists_fetched(),
+                segments_fetched: self.engine.segments_fetched(),
+                parts_fetched: self.engine.parts_fetched(),
+                bytes_received: self.engine.bytes_received(),
+                boxes_received: self.engine.boxes_received(),
+                frames_emitted: self.engine.frames_emitted(),
+                media_samples_received: self.engine.media_samples_received(),
+            });
+        }
+    }
+}
+
 pub struct HlsClient<B: HttpClientBackend = DefaultHttpBackend, T: WireTap = NoopTap> {
     config: HlsClientConfig,
     tap: T,
+    observer: Option<oneshot::Sender<HlsPullProgress>>,
     _backend: PhantomData<fn() -> B>,
 }
 
@@ -126,6 +177,7 @@ impl<B: HttpClientBackend> HlsClient<B, NoopTap> {
         Self {
             config,
             tap: NoopTap,
+            observer: None,
             _backend: PhantomData,
         }
     }
@@ -136,8 +188,16 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
         HlsClient {
             config: self.config,
             tap,
+            observer: self.observer,
             _backend: PhantomData,
         }
+    }
+
+    /// Observe the final engine counters, including on cancellation or error.
+    /// If setup never starts, the sender closes without a snapshot.
+    pub fn with_progress(mut self, tx: oneshot::Sender<HlsPullProgress>) -> Self {
+        self.observer = Some(tx);
+        self
     }
 
     pub fn config(&self) -> &HlsClientConfig {
@@ -203,17 +263,34 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
             segment_accept: "video/mp4, video/mp2t, */*",
         };
         let mut driver = SegmentedDriver::new(config, source, self.tap, sink, control_rx)?;
+        let mut observed = ObservedPull {
+            engine: &mut engine,
+            observer: self.observer,
+            first_playlist: None,
+            first_media_request: None,
+            first_media_complete: None,
+        };
+        let engine = &mut *observed.engine;
+        let started = Instant::now();
         let (first_url, body) = driver.setup(url).await?;
-        engine.schedule_playlist_for(HlsTrackRole::Primary, &first_url, playlist_text(&body)?)?;
+        if observed.observer.is_some() {
+            observed.first_playlist = Some(started.elapsed());
+        }
+        engine.schedule_playlist(
+            HlsTrackRole::Primary,
+            &first_url,
+            playlist_text(&body)?,
+            Some(started.into_std()),
+        )?;
         let result: HlsClientResult<()> = async {
             if engine.has_pending_sidecars()
-                && !Box::pin(flush_hls_sidecars(&mut driver, &mut engine)).await?
+                && !Box::pin(flush_hls_sidecars(&mut driver, engine)).await?
             {
                 return Ok(());
             }
             while driver.running()? {
                 if engine.has_pending_sidecars()
-                    && !Box::pin(flush_hls_sidecars(&mut driver, &mut engine)).await?
+                    && !Box::pin(flush_hls_sidecars(&mut driver, engine)).await?
                 {
                     break;
                 }
@@ -244,7 +321,7 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                     }
                     HlsAction::Finished => {
                         if engine.has_pending_sidecars()
-                            && !Box::pin(flush_hls_sidecars(&mut driver, &mut engine)).await?
+                            && !Box::pin(flush_hls_sidecars(&mut driver, engine)).await?
                         {
                             break;
                         }
@@ -260,6 +337,8 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                         break;
                     }
                     HlsAction::WaitThenReload { role, delay, url } => {
+                        let delay =
+                            engine.remaining_reload_wait(role, delay, Instant::now().into_std());
                         let Some(remaining) = driver.wait_reload(delay).await? else {
                             break;
                         };
@@ -285,6 +364,7 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                                     .saturating_add(5),
                             )
                         });
+                        let started = Instant::now();
                         let outcome = match driver
                             .manifest_with_interrupt(&url, blocking, blocking.is_some() || is_probe)
                             .await
@@ -299,10 +379,11 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                         };
                         match outcome {
                             ManifestFetchOutcome::Ok { final_url, body } => {
-                                engine.schedule_playlist_for(
+                                engine.schedule_playlist(
                                     role,
                                     &final_url,
                                     playlist_text(&body)?,
+                                    Some(started.into_std()),
                                 )?;
                             }
                             ManifestFetchOutcome::BlockingReloadRejected => {
@@ -332,10 +413,20 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                         ..
                     } => (role, url, byte_range, MediaRequest::Media(msn)),
                 };
-                let kind = match request {
-                    MediaRequest::Init => SegmentKind::Initialization,
-                    MediaRequest::Media(_) => SegmentKind::Media,
+                let kind = match action {
+                    HlsAction::FetchInit { .. } => SegmentKind::Initialization,
+                    HlsAction::FetchPart { msn, part, .. }
+                        if !engine.part_ends_segment(role, msn, part) =>
+                    {
+                        SegmentKind::Part
+                    }
+                    _ => SegmentKind::Media,
                 };
+                let observe_media = observed.observer.is_some()
+                    && matches!(kind, SegmentKind::Media | SegmentKind::Part);
+                if observe_media && observed.first_media_request.is_none() {
+                    observed.first_media_request = Some(started.elapsed());
+                }
                 let outcome = driver
                     .segment(
                         url,
@@ -344,27 +435,46 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                         engine.track_input(role, request),
                     )
                     .await?;
-                let missing = match outcome {
-                    SegmentStreamOutcome::Stopped => break,
-                    SegmentStreamOutcome::Completed => false,
-                    SegmentStreamOutcome::Missing => true,
-                    SegmentStreamOutcome::ProbeRejected(_) => {
-                        unreachable!("HLS probes playlists only")
-                    }
+                use SegmentStreamOutcome::{
+                    Completed, ConsumedWithoutMedia, Missing, ProbeRejected, Stopped,
                 };
-                match action {
-                    HlsAction::FetchInit { .. } if missing => {
+                if observe_media
+                    && matches!(outcome, Completed)
+                    && observed.first_media_complete.is_none()
+                {
+                    observed.first_media_complete = Some(started.elapsed());
+                }
+                match (action, outcome) {
+                    (_, Stopped) => break,
+                    (_, ProbeRejected(_)) => unreachable!("HLS probes playlists only"),
+                    (HlsAction::FetchInit { .. }, ConsumedWithoutMedia) => {
+                        return Err(mp4_adapter::errors::Mp4AdapterError::InvalidFragment(
+                            "initialization segment yielded no usable initialization".into(),
+                        )
+                        .into());
+                    }
+                    (HlsAction::FetchInit { .. }, Missing) => {
                         return Err(HlsClientError::UnexpectedHttpStatus { status: 404 });
                     }
-                    HlsAction::FetchInit { init, .. } => engine.note_init_fetched(role, init),
-                    HlsAction::FetchSegment { msn, .. } if missing => {
+                    (HlsAction::FetchInit { init, .. }, Completed) => {
+                        engine.note_init_fetched(role, init)
+                    }
+                    (HlsAction::FetchSegment { msn, .. }, ConsumedWithoutMedia) => {
+                        engine.finish_media_gap(role, msn, None)?
+                    }
+                    (HlsAction::FetchSegment { msn, .. }, Missing) => {
                         engine.schedule_missing_segment(role, msn)?
                     }
-                    HlsAction::FetchSegment { msn, .. } => engine.note_segment_fetched(role, msn),
-                    HlsAction::FetchPart { msn, part, .. } if missing => {
+                    (HlsAction::FetchSegment { msn, .. }, Completed) => {
+                        engine.note_segment_fetched(role, msn)
+                    }
+                    (HlsAction::FetchPart { msn, part, .. }, ConsumedWithoutMedia) => {
+                        engine.finish_media_gap(role, msn, Some(part))?
+                    }
+                    (HlsAction::FetchPart { msn, part, .. }, Missing) => {
                         engine.schedule_missing_part(role, msn, part)?
                     }
-                    HlsAction::FetchPart { msn, part, .. } => {
+                    (HlsAction::FetchPart { msn, part, .. }, Completed) => {
                         engine.note_part_fetched(role, msn, part)
                     }
                     _ => unreachable!("only segment requests reach this point"),

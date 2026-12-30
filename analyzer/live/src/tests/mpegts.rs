@@ -1,6 +1,7 @@
 //! Integration tests for live HTTP-TS capture (`strip_transport` on/off),
 //! live `.ts` HLS capture, and local `.m3u8` + `.ts` recordings.
 
+mod parameters;
 #[path = "../../../inputs/tests/mpegts/vvc_fixture.rs"]
 mod vvc_fixture;
 #[path = "../../../inputs/tests/mpegts/vvc_temporal.rs"]
@@ -224,10 +225,10 @@ fn http_ts_live_capture_maps_wire_and_strips_transport() {
     );
     let mapped = session.transport.iter().find_map(|t| {
         let w = t.wire.as_ref()?;
-        (w.media.is_some()).then(|| session.transport_packet_at(t.id, w.media.as_ref()?.wire_start))
+        session.transport_packet_at(t.id, w.media.first()?.wire_start)
     });
     assert!(
-        mapped.flatten().is_some(),
+        mapped.is_some(),
         "chunk media byte must resolve to a TS PacketRecord"
     );
     let key = session
@@ -607,14 +608,15 @@ fn assert_vvc_capture(session: &analyzer_inputs::AnalysisSession) {
     assert!(videos.next().is_none());
 }
 
-#[test]
-fn vvc_http_ts_and_hls_recording_share_the_exact_pes_and_nal_sources() {
-    let bytes = vvc_fixture::crossing();
-    let split = vvc_fixture::second_pes(&bytes);
+fn check_ts_sources(
+    bytes: &[u8],
+    split: usize,
+    check: impl Fn(&analyzer_inputs::AnalysisSession, u64),
+) {
     let (head, tail) = bytes.split_at(split);
     let manifest = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-DISCONTINUITY-SEQUENCE:17\n#EXTINF:0.05,\nhead.ts\n#EXTINF:0.05,\ntail.ts\n#EXT-X-ENDLIST\n";
     let base = spawn_http_server(vec![
-        ("/video.ts".to_owned(), "video/mp2t", bytes.clone(), true),
+        ("/video.ts".to_owned(), "video/mp2t", bytes.to_vec(), true),
         ("/head.ts".to_owned(), "video/mp2t", head.to_vec(), true),
         ("/tail.ts".to_owned(), "video/mp2t", tail.to_vec(), true),
         (
@@ -640,16 +642,7 @@ fn vvc_http_ts_and_hls_recording_share_the_exact_pes_and_nal_sources() {
         .unwrap();
         wait_until_terminal(&handle);
         let session = handle.snapshot().unwrap();
-        assert_vvc_capture(&session);
-        let key = session
-            .frames
-            .iter()
-            .find(|f| f.kind == FrameKind::VideoKey)
-            .unwrap();
-        assert_eq!(
-            session.sample_binding(key).discontinuity,
-            Some(if protocol == protocols::HLS { 17 } else { 0 })
-        );
+        check(&session, if protocol == protocols::HLS { 17 } else { 0 });
         assert_eq!(session.packets.len(), bytes.len() / TS_PACKET_LEN);
         assert_eq!(session.transport.is_empty(), strip_transport);
     }
@@ -659,20 +652,21 @@ fn vvc_http_ts_and_hls_recording_share_the_exact_pes_and_nal_sources() {
     std::fs::write(dir.path().join("head.ts"), head).unwrap();
     std::fs::write(dir.path().join("tail.ts"), tail).unwrap();
     let session = open_recording(&playlist).unwrap();
-    assert_vvc_capture(&session);
-    let key = session
-        .frames
-        .iter()
-        .find(|f| f.kind == FrameKind::VideoKey)
-        .unwrap();
-    assert_eq!(session.sample_binding(key).discontinuity, Some(17));
     assert_eq!(session.source.input_files().count(), 3);
-    let stack = session.resolve_lineage(EntityAnchor::Frame(key.id));
-    let idr = session
-        .sub_unit(stack.active_node().unwrap().sub_unit_id.unwrap())
-        .unwrap();
-    let files = session
-        .unit_ranges(idr)
+    check(&session, 17);
+}
+
+fn check_fragments(
+    session: &analyzer_inputs::AnalysisSession,
+    unit: analyzer_inputs::SubUnitId,
+    expected: &[&str],
+) {
+    let ranges = session.unit_ranges(session.sub_unit(unit).unwrap());
+    assert_eq!(ranges.len(), expected.len());
+    if session.source.input_files().next().is_none() {
+        return;
+    }
+    let files = ranges
         .iter()
         .map(|range| {
             let (path, offset) = session.source.file_position(range.start).unwrap();
@@ -685,7 +679,24 @@ fn vvc_http_ts_and_hls_recording_share_the_exact_pes_and_nal_sources() {
             path.file_name().unwrap().to_str().unwrap()
         })
         .collect::<Vec<_>>();
-    assert_eq!(files, ["head.ts", "tail.ts"]);
+    assert_eq!(files, expected);
+}
+
+#[test]
+fn vvc_http_ts_and_hls_recording_share_the_exact_pes_and_nal_sources() {
+    let bytes = vvc_fixture::crossing();
+    check_ts_sources(&bytes, vvc_fixture::second_pes(&bytes), |session, epoch| {
+        assert_vvc_capture(session);
+        let key = session
+            .frames
+            .iter()
+            .find(|f| f.kind == FrameKind::VideoKey)
+            .unwrap();
+        assert_eq!(session.sample_binding(key).discontinuity, Some(epoch));
+        let stack = session.resolve_lineage(EntityAnchor::Frame(key.id));
+        let idr = stack.active_node().unwrap().sub_unit_id.unwrap();
+        check_fragments(session, idr, &["head.ts", "tail.ts"]);
+    });
 }
 
 #[test]

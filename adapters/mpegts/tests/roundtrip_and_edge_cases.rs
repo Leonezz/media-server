@@ -821,6 +821,7 @@ fn transport_gap_commits_short_psi_prefix_and_discards_partial_packet_bytes() {
                 offset.get_or_insert(pkt.stream_offset);
             }
             DemuxTraceEvent::Frame(df) => frames.push(df.frame),
+            DemuxTraceEvent::VideoPes(_) => panic!("parameter tracing is opt-in"),
             DemuxTraceEvent::Psi(_) => {}
         })
         .unwrap();
@@ -1231,6 +1232,310 @@ fn encode_video_pes_packets(
         out.extend_from_slice(&pkt);
     }
     out
+}
+
+fn avc_program() -> Vec<u8> {
+    use mpegts_adapter::{DEFAULT_PMT_PID, DEFAULT_VIDEO_PID};
+    use mpegts_formats::{Pid, PmtStream, stream_type};
+
+    let mut ts = encode_pat(DEFAULT_PMT_PID, 0);
+    ts.extend(encode_pmt(
+        DEFAULT_PMT_PID,
+        vec![PmtStream {
+            stream_type: stream_type::AVC,
+            elementary_pid: Pid::new(DEFAULT_VIDEO_PID).unwrap(),
+            descriptors: vec![],
+        }],
+        0,
+    ));
+    ts
+}
+
+#[test]
+fn avc_full_id_spaces_keep_unpublished_chains_available_for_later_pictures() {
+    use mpegts_adapter::DEFAULT_VIDEO_PID;
+    use wire_codec::{BitWrite, MsbBitWriter, nalu::write_annexb_start_code};
+
+    // AVC permits one more ID than avcC can count in each array. Exercise
+    // both limits independently, then switch to the last ID and back at EOF.
+    const LAST_SPS: u8 = AvcDecoderConfigurationRecord::MAX_SEQUENCE_PARAMETER_SETS as u8;
+    const LAST_PPS: u8 = AvcDecoderConfigurationRecord::MAX_PICTURE_PARAMETER_SETS as u8;
+    let (_, first_sps, first_pps) = h264_config(0);
+    let mut sps = Sps::try_from(&first_sps).unwrap();
+    let mut pps = Pps::try_from((ChromaFormatIdc::Chroma420, &first_pps)).unwrap();
+    let idr = NalUnit::decode_exact(Bytes::from_static(H264_IDR)).unwrap();
+    let mut prefix = MsbBitWriter::new();
+    prefix.write_ue(0).unwrap(); // first_mb_in_slice
+    prefix.write_ue(2).unwrap(); // I slice
+    prefix.write_ue(u64::from(LAST_PPS)).unwrap();
+    prefix.write_rbsp_trailing_bits();
+    let last_idr = NalUnit::new(idr.header, prefix.into_ebsp_bytes());
+    for last_sps in [0, LAST_SPS] {
+        let mut ts = avc_program();
+        let mut cc = 0;
+        let mut push = |index: u64, units: &[NalUnit]| {
+            let mut body = BytesMut::new();
+            let mut writer = ByteWriter::new(&mut body);
+            for unit in units {
+                write_annexb_start_code(&mut writer, true);
+                unit.encode(&mut writer).unwrap();
+            }
+            ts.extend(encode_video_pes_packets(
+                DEFAULT_VIDEO_PID,
+                &mut cc,
+                90_000 + index * 3600,
+                None,
+                &body,
+            ));
+        };
+        push(0, &[first_sps.clone(), first_pps.clone(), idr.clone()]);
+        let mut extra = Vec::new();
+        for id in 1..=last_sps {
+            sps.seq_parameter_set_id = id;
+            extra.push(sps.try_to_nalu().unwrap());
+        }
+        for id in 1..=LAST_PPS {
+            pps.pic_parameter_set_id = id;
+            pps.seq_parameter_set_id = id % (last_sps + 1);
+            extra.push(pps.try_to_nalu().unwrap());
+        }
+        extra.push(idr.clone());
+        push(1, &extra);
+        push(2, std::slice::from_ref(&last_idr));
+        push(3, std::slice::from_ref(&idr));
+        for enabled in [false, true] {
+            let mut demux = MpegTsStreamDemuxEngine::new(Default::default());
+            demux.set_parameter_tracing(enabled);
+            let mut frames = Vec::new();
+            demux.push_bytes(&ts, &mut frames).unwrap();
+            demux.finish_eof(&mut frames).unwrap();
+            let mut selected = Vec::new();
+            for frame in &frames {
+                if let MediaFrame::VideoConfig { config, .. } = frame {
+                    config.validate_parameter_sets().unwrap();
+                    let VideoConfig::H264(avc) = config.as_ref() else {
+                        panic!("expected AVC");
+                    };
+                    selected.push((
+                        avc.pps.as_ref().unwrap().pic_parameter_set_id,
+                        avc.sps.as_ref().unwrap().seq_parameter_set_id,
+                    ));
+                }
+            }
+            assert_eq!(selected, [(0, 0), (0, 0), (LAST_PPS, last_sps), (0, 0)]);
+            assert_eq!(frames.iter().filter(|f| f.is_video_key_frame()).count(), 4);
+        }
+    }
+}
+
+#[test]
+fn tracing_parameter_decisions_does_not_change_the_delivered_prefix() {
+    use codec_h26x::{ParameterEffect, ParameterKey, ParameterKind};
+    use mpegts_adapter::{DEFAULT_VIDEO_PID, DemuxTraceEvent, VideoPesOutput};
+    use wire_codec::nalu::write_annexb_start_code;
+
+    let mut ts = avc_program();
+    let truncated = &H264_SPS_A[..2];
+    let mut cc = 0;
+    for (i, nalus) in [
+        &[H264_SPS_A][..],
+        &[truncated, H264_SPS_A],
+        &[H264_PPS, H264_IDR],
+        &[H264_P],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut body = BytesMut::new();
+        let mut writer = ByteWriter::new(&mut body);
+        for nalu in nalus {
+            write_annexb_start_code(&mut writer, true);
+            writer.write_slice(nalu);
+        }
+        ts.extend(encode_video_pes_packets(
+            DEFAULT_VIDEO_PID,
+            &mut cc,
+            90_000 + i as u64 * 3600,
+            None,
+            &body,
+        ));
+    }
+    let run = |enabled| {
+        let mut demux = MpegTsStreamDemuxEngine::new(Default::default());
+        demux.set_parameter_tracing(enabled);
+        let mut delivered = Vec::new();
+        let mut traces = Vec::new();
+        let mut last_update = None;
+        let mut on_event = |event: DemuxTraceEvent<'_>| match event {
+            DemuxTraceEvent::VideoPes(pes) => {
+                assert!(enabled);
+                assert_eq!(pes.previous_update, last_update);
+                assert_eq!(pes.omitted.count(), 0);
+                assert_eq!(pes.omitted.first_ordinal(), None);
+                if !pes.changes.is_empty() {
+                    last_update = Some(pes.packet_seqs[0]);
+                }
+                for change in &pes.changes {
+                    let fragments = mpegts_adapter::sub_slices_in_payload(
+                        pes.payload_slices,
+                        change.range.clone(),
+                    );
+                    let bytes: Vec<_> = fragments
+                        .iter()
+                        .flat_map(|s| {
+                            let start = s.packet_seq as usize * TS_PACKET_LEN;
+                            ts[start..][s.byte_range.clone()].iter().copied()
+                        })
+                        .collect();
+                    let expected = match change.effect {
+                        ParameterEffect::Rejected { .. } => truncated,
+                        ParameterEffect::Installed(k) if k.kind == ParameterKind::Pps => H264_PPS,
+                        _ => H264_SPS_A,
+                    };
+                    assert_eq!(bytes, expected);
+                }
+                traces.push((
+                    pes.output,
+                    pes.changes
+                        .into_iter()
+                        .map(|c| c.effect)
+                        .collect::<Vec<_>>(),
+                ));
+            }
+            DemuxTraceEvent::Frame(df) => delivered.push((
+                df.frame.is_sequence_header(),
+                df.frame.is_video_key_frame(),
+                df.frame.get_decode_timestamp_ns(),
+                df.packet_seqs,
+                df.payload_slices,
+            )),
+            _ => {}
+        };
+        for chunk in ts.chunks(13) {
+            demux.push_bytes_traced(chunk, &mut on_event).unwrap();
+        }
+        demux.finish_eof_traced(on_event).unwrap();
+        (delivered, traces)
+    };
+    let (plain, none) = run(false);
+    let (traced, changes) = run(true);
+    assert!(none.is_empty());
+    assert_eq!(plain.len(), 3);
+    assert_eq!(traced, plain);
+    let sps = ParameterKey::new(ParameterKind::Sps, 0);
+    let pps = ParameterKey::new(ParameterKind::Pps, 0);
+    assert_eq!(
+        changes,
+        [
+            (
+                VideoPesOutput::ParametersOnly,
+                vec![ParameterEffect::Installed(sps)]
+            ),
+            (
+                VideoPesOutput::ParametersOnly,
+                vec![
+                    ParameterEffect::Rejected {
+                        kind: ParameterKind::Sps,
+                        id: None
+                    },
+                    ParameterEffect::Unchanged(sps),
+                ]
+            ),
+            (
+                VideoPesOutput::ConfigurationAndSample,
+                vec![ParameterEffect::Installed(pps)]
+            ),
+            (VideoPesOutput::Sample, vec![]),
+        ]
+    );
+}
+
+#[test]
+fn packet_random_access_indicator_is_preserved_but_does_not_classify_the_picture() {
+    use mpegts_adapter::{DEFAULT_PMT_PID, DEFAULT_VIDEO_PID, DemuxTraceEvent};
+    use mpegts_formats::{Pid, PmtStream, stream_type};
+
+    let pid = Pid::new(DEFAULT_VIDEO_PID).unwrap();
+    for (codec, nalus, key) in [
+        (stream_type::AVC, &[H264_P][..], false),
+        (stream_type::AVC, &[H264_IDR], true),
+        // x264 recovery_frame_cnt = 0 and 14 respectively.
+        (
+            stream_type::AVC,
+            &[&[6, 6, 1, 0xc4, 0x80], &[0x41, 0x88, 0x84]],
+            true,
+        ),
+        (
+            stream_type::AVC,
+            &[&[6, 6, 2, 0x1f, 0x10, 0x80], H264_P],
+            false,
+        ),
+        (stream_type::HEVC, &[&[0x02, 1, 0xc0]], false), // TRAIL_R
+        (
+            stream_type::HEVC,
+            &[&[0x26, 9, 0x80], &[0x02, 1, 0xc0]],
+            false,
+        ), // layer 1 IDR
+        (stream_type::HEVC, &[&[0x2c, 1, 0x80]], false), // reserved IRAP
+        (stream_type::HEVC, &[&[0x20, 1, 0x80]], true),  // BLA_W_LP
+        (stream_type::HEVC, &[&[0x2a, 1, 0x80]], true),  // CRA
+    ] {
+        let mut bytes = encode_pat(DEFAULT_PMT_PID, 0);
+        bytes.extend(encode_pmt(
+            DEFAULT_PMT_PID,
+            vec![PmtStream {
+                stream_type: codec,
+                elementary_pid: pid,
+                descriptors: vec![],
+            }],
+            0,
+        ));
+        let mut body = Vec::new();
+        for nal in nalus {
+            body.extend_from_slice(&[0, 0, 1]);
+            body.extend_from_slice(nal);
+        }
+        let pes = encode_video_pes_packets(pid.get(), &mut 0, 90_000, None, &body);
+        let mut packet = TsPacket::decode_exact(Bytes::from(pes)).unwrap();
+        packet
+            .adaptation_field
+            .as_mut()
+            .unwrap()
+            .random_access_indicator = !key;
+        bytes.extend(packet.encode_to_vec().unwrap());
+
+        let mut demux = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig::default());
+        let mut claims = Vec::new();
+        let mut pictures = Vec::new();
+        let mut trace = |event: DemuxTraceEvent<'_>| match event {
+            DemuxTraceEvent::Packet(p) if p.packet.pid == pid => {
+                claims.push(
+                    p.packet
+                        .adaptation_field
+                        .as_ref()
+                        .unwrap()
+                        .random_access_indicator,
+                );
+            }
+            DemuxTraceEvent::Frame(frame) => {
+                let MediaFrame::Video { payload, .. } = &frame.frame else {
+                    panic!("expected a coded picture");
+                };
+                assert_eq!(payload.units_cnt(), nalus.len());
+                let [source] = frame.payload_slices.as_slice() else {
+                    panic!("expected one elementary payload slice");
+                };
+                assert_eq!(frame.packet_seqs.as_slice(), &[source.packet_seq]);
+                assert_eq!(source.byte_range.len(), body.len());
+                pictures.push(frame.frame.is_video_key_frame());
+            }
+            _ => {}
+        };
+        demux.push_bytes_traced(&bytes, &mut trace).unwrap();
+        demux.finish_eof_traced(trace).unwrap();
+        assert_eq!(claims, [!key]);
+        assert_eq!(pictures, [key], "nalus: {nalus:x?}");
+    }
 }
 
 fn encode_audio_pes_packets(pid: u16, cc: &mut u8, pts_raw: u64, body: &[u8]) -> Vec<u8> {

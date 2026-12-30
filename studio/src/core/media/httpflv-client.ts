@@ -43,7 +43,7 @@ export function startHttpFlvPlay(opts: StreamTarget & PlaybackOptions & {
           const end = offset + data.byteLength;
           this.onDataArrival(data.byteLength === data.buffer.byteLength ? data.buffer : data.slice().buffer, offset, end);
           offset = end;
-        }).then(() => {
+        }, opts.flv === 'standard' ? 'standardFlvRejected' : 'liveRequest').then(() => {
           if (signal.aborted) return;
           this._status = mpegts.LoaderStatus.kComplete;
           this.onComplete(0, offset - 1);

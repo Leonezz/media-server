@@ -142,6 +142,22 @@ fn recording_channel_with(limits: QueueLimits) -> (MediaSinkSender, RecordingFra
     )
 }
 
+impl RecordingFrames {
+    pub(super) async fn recv(&mut self) -> Option<ClientResult<MediaFrame>> {
+        self.in_flight = None;
+        let item = self.rx.recv().await?;
+        Some(self.accept(item))
+    }
+
+    fn accept(&mut self, item: QueuedFrame) -> ClientResult<MediaFrame> {
+        if item.queued_at.elapsed() >= self.limits.max_age() {
+            return Err(ClientUtilsError::Delivery(DeliveryError::Overloaded).into());
+        }
+        self.in_flight = Some(item.credit);
+        Ok(item.frame)
+    }
+}
+
 impl Iterator for RecordingFrames {
     type Item = ClientResult<MediaFrame>;
 
@@ -150,13 +166,7 @@ impl Iterator for RecordingFrames {
         // two consecutive frames that each use the full byte budget.
         self.in_flight = None;
         let item = self.rx.blocking_recv()?;
-        if item.queued_at.elapsed() >= self.limits.max_age() {
-            return Some(Err(
-                ClientUtilsError::Delivery(DeliveryError::Overloaded).into()
-            ));
-        }
-        self.in_flight = Some(item.credit);
-        Some(Ok(item.frame))
+        Some(self.accept(item))
     }
 }
 

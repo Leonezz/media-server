@@ -9,7 +9,8 @@ use tracing_subscriber::{
 use logger::LoggerError;
 
 mod logger;
-mod signal;
+mod service;
+mod shutdown;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -58,5 +59,5 @@ async fn main() -> ExitCode {
         ));
         return ExitCode::FAILURE;
     }
-    signal::run("turn_server", turn_server::app_run).await
+    service::run("turn_server", turn_server::app_run).await
 }

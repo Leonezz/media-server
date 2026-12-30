@@ -7,7 +7,8 @@ use std::{
 
 use bytes::{Buf, Bytes, BytesMut};
 use wire_codec::{
-    ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, TextInspect, WireDecode,
+    ByteCursor, ByteReader, ByteWriter, InspectLabel, InspectValues, RefRole, SpecRef,
+    StructSchema, TextInspect, ValueInfo, ValueKey, ValueStatus, ValueTable, WireDecode,
     WireEncode, WireInspect, WireSchema,
 };
 
@@ -43,112 +44,154 @@ pub mod srt_flags {
         TSBPDSND | TSBPDRCV | HAICRYPT | TLPKTDROP | NAKREPORT | REXMITFLG;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
-pub enum SrtRejectReason {
-    Unknown,
-    System,
-    Peer,
-    Resource,
-    Rogue,
-    Backlog,
-    Ipe,
-    Close,
-    Version,
-    RdvCookie,
-    BadSecret,
-    Unsecure,
-    MessageApi,
-    Congestion,
-    Filter,
-    Group,
-    Timeout,
-    Crypto,
-    Custom(u32),
+// The draft assigns both phases and rejection reasons to a single 32-bit
+// field. Library extensions retain their wire mappings without borrowing a
+// citation from either of the draft's tables.
+macro_rules! handshake_codes {
+    (
+        phases { $($phase_code:literal => $phase:ident, $phase_label:literal, $phase_doc:literal;)+ }
+        rejections { $($code:literal => $reason:ident, $label:literal, $doc:literal;)+ }
+        extensions { $($extra_code:literal => $extra:ident;)+ }
+    ) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum SrtRejectReason {
+            $(#[doc = $doc] $reason,)+
+            $($extra,)+
+            Custom(u32),
+        }
+
+        impl SrtRejectReason {
+            pub const fn from_wire(raw: u32) -> Self {
+                match raw {
+                    $($code => Self::$reason,)+
+                    $($extra_code => Self::$extra,)+
+                    other => Self::Custom(other),
+                }
+            }
+
+            pub const fn to_wire(self) -> u32 {
+                match self {
+                    $(Self::$reason => $code,)+
+                    $(Self::$extra => $extra_code,)+
+                    Self::Custom(v) => v,
+                }
+            }
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum HandshakeType {
+            $(#[doc = $phase_doc] $phase,)+
+            Rejection(SrtRejectReason),
+            Unknown(u32),
+        }
+
+        impl HandshakeType {
+            pub const fn from_wire(raw: u32) -> Self {
+                match raw {
+                    $($phase_code => Self::$phase,)+
+                    v if v >= SrtRejectReason::Unknown.to_wire() && v <= i32::MAX as u32 =>
+                        Self::Rejection(SrtRejectReason::from_wire(v)),
+                    other => Self::Unknown(other),
+                }
+            }
+
+            pub const fn to_wire(self) -> u32 {
+                match self {
+                    $(Self::$phase => $phase_code,)+
+                    Self::Rejection(r) => r.to_wire(),
+                    Self::Unknown(v) => v,
+                }
+            }
+        }
+
+        impl InspectValues for HandshakeType {
+            const TABLE: &'static ValueTable = {
+                const PHASES: &[SpecRef] = &[media_standards::SRT_DRAFT_01
+                    .reference(RefRole::ValueTable, Some("Table 4"))];
+                const REJECTIONS: &[SpecRef] = &[media_standards::SRT_DRAFT_01
+                    .reference(RefRole::ValueTable, Some("Table 7"))];
+                static TABLE: ValueTable = ValueTable::new(
+                    "srt.handshake_type", &[], &ValueTable::sorted([
+                        $(handshake_row($phase_code, $phase_label, $phase_doc, PHASES),)+
+                        $(handshake_row($code, $label, $doc, REJECTIONS),)+
+                    ]),
+                );
+                &TABLE
+            };
+        }
+    };
 }
 
-impl SrtRejectReason {
-    pub const fn from_wire(raw: u32) -> Self {
-        match raw {
-            1000 => Self::Unknown,
-            1001 => Self::System,
-            1002 => Self::Peer,
-            1003 => Self::Resource,
-            1004 => Self::Rogue,
-            1005 => Self::Backlog,
-            1006 => Self::Ipe,
-            1007 => Self::Close,
-            1008 => Self::Version,
-            1009 => Self::RdvCookie,
-            1010 => Self::BadSecret,
-            1011 => Self::Unsecure,
-            1012 => Self::MessageApi,
-            1013 => Self::Congestion,
-            1014 => Self::Filter,
-            1015 => Self::Group,
-            1016 => Self::Timeout,
-            1017 => Self::Crypto,
-            other => Self::Custom(other),
-        }
+const fn handshake_row(
+    code: u64,
+    label: &'static str,
+    summary: &'static str,
+    refs: &'static [SpecRef],
+) -> ValueInfo {
+    ValueInfo {
+        key: ValueKey::Exact(code),
+        label,
+        summary: Some(summary),
+        status: ValueStatus::Assigned,
+        refs,
+    }
+}
+
+handshake_codes! {
+    phases {
+        0xffff_fffd => Done, "DONE", "Handshake completion.";
+        0xffff_fffe => Agreement, "AGREEMENT", "Acknowledges a rendezvous conclusion.";
+        0xffff_ffff => Conclusion, "CONCLUSION", "Marks the conclusion phase, which can include requests, responses and retransmissions.";
+        0x0000_0000 => WaveAHand, "WAVEHAND", "Opens a rendezvous handshake.";
+        0x0000_0001 => Induction, "INDUCTION", "Exchanges a cookie in the caller-listener handshake.";
+    }
+    rejections {
+        1000 => Unknown, "REJ_UNKNOWN", "The rejection reason is unknown.";
+        1001 => System, "REJ_SYSTEM", "A system function failed.";
+        1002 => Peer, "REJ_PEER", "The peer rejected the connection.";
+        1003 => Resource, "REJ_RESOURCE", "A required resource could not be allocated.";
+        1004 => Rogue, "REJ_ROGUE", "The handshake contains invalid data.";
+        1005 => Backlog, "REJ_BACKLOG", "The listener's connection backlog is full.";
+        1006 => Ipe, "REJ_IPE", "The implementation encountered an internal error.";
+        1007 => Close, "REJ_CLOSE", "The socket is closing.";
+        1008 => Version, "REJ_VERSION", "The peer version is below the required minimum.";
+        1009 => RdvCookie, "REJ_RDVCOOKIE", "The rendezvous cookies collided.";
+        1010 => BadSecret, "REJ_BADSECRET", "The supplied password was incorrect.";
+        1011 => Unsecure, "REJ_UNSECURE", "A required password was absent or an unexpected password was supplied.";
+        1012 => MessageApi, "REJ_MESSAGEAPI", "The stream flags disagree.";
+        1013 => Congestion, "REJ_CONGESTION", "The congestion controllers are incompatible.";
+        1014 => Filter, "REJ_FILTER", "The packet filters are incompatible.";
+        1015 => Group, "REJ_GROUP", "The connection groups are incompatible.";
+    }
+    extensions {
+        1016 => Timeout;
+        1017 => Crypto;
+    }
+}
+
+impl InspectLabel for SrtRejectReason {
+    fn inspect_label(&self) -> Option<Cow<'static, str>> {
+        self.value_info().map(|row| row.label.into())
     }
 
-    pub const fn to_wire(self) -> u32 {
+    fn value_info(&self) -> Option<&'static ValueInfo> {
         match self {
-            Self::Unknown => 1000,
-            Self::System => 1001,
-            Self::Peer => 1002,
-            Self::Resource => 1003,
-            Self::Rogue => 1004,
-            Self::Backlog => 1005,
-            Self::Ipe => 1006,
-            Self::Close => 1007,
-            Self::Version => 1008,
-            Self::RdvCookie => 1009,
-            Self::BadSecret => 1010,
-            Self::Unsecure => 1011,
-            Self::MessageApi => 1012,
-            Self::Congestion => 1013,
-            Self::Filter => 1014,
-            Self::Group => 1015,
-            Self::Timeout => 1016,
-            Self::Crypto => 1017,
-            Self::Custom(v) => v,
+            Self::Custom(_) => None,
+            _ => HandshakeType::TABLE.lookup(self.to_wire().into()),
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
-pub enum HandshakeType {
-    Done,
-    Agreement,
-    Conclusion,
-    WaveAHand,
-    Induction,
-    Rejection(SrtRejectReason),
-    Unknown(u32),
-}
-
-impl HandshakeType {
-    pub const fn from_wire(raw: u32) -> Self {
-        match raw {
-            0x0000_0000 => Self::WaveAHand,
-            0x0000_0001 => Self::Induction,
-            0xFFFF_FFFD => Self::Done,
-            0xFFFF_FFFE => Self::Agreement,
-            0xFFFF_FFFF => Self::Conclusion,
-            v if v >= 1000 && v < 0x8000_0000 => Self::Rejection(SrtRejectReason::from_wire(v)),
-            other => Self::Unknown(other),
-        }
+impl InspectLabel for HandshakeType {
+    fn inspect_label(&self) -> Option<Cow<'static, str>> {
+        self.value_info().map(|row| row.label.into())
     }
 
-    pub const fn to_wire(self) -> u32 {
+    fn value_info(&self) -> Option<&'static ValueInfo> {
         match self {
-            Self::WaveAHand => 0x0000_0000,
-            Self::Induction => 0x0000_0001,
-            Self::Done => 0xFFFF_FFFD,
-            Self::Agreement => 0xFFFF_FFFE,
-            Self::Conclusion => 0xFFFF_FFFF,
-            Self::Rejection(r) => r.to_wire(),
-            Self::Unknown(v) => v,
+            Self::Unknown(_) => None,
+            Self::Rejection(reason) => reason.value_info(),
+            _ => Self::TABLE.lookup(self.to_wire().into()),
         }
     }
 }
@@ -489,6 +532,7 @@ pub struct HandshakeCif {
     #[wire(unit = "packets")]
     pub max_flow_window_size: u32,
     /// Handshake phase or rejection code.
+    #[wire(values = HandshakeType, syntax = "3.2.1", semantics = "4.3")]
     pub handshake_type: HandshakeType,
     /// Sender's SRT socket identifier.
     #[wire(hex)]

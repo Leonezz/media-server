@@ -1,16 +1,20 @@
+mod rtp_parameters;
+mod ts_parameters;
+
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     ops::Range,
     time::Instant,
 };
 
 use analyzer_inputs::{
-    AnalysisSession, AnalyzerError, ByteSource, ClockDomain, CodecKind, DemuxedVideo, FrameId,
-    FrameKind, FrameTime, HttpPartKind, InputFormat, InspectTarget, MediaFrame, MediaTrack,
-    PacketId, PacketRecord, SessionBuilder, SessionOrigin, SignalingEvent, SignalingId, TrackId,
-    TrackKind, TransportEvent, TransportId, VideoInput, WireMediaMapping, WireRecord,
+    AnalysisSession, AnalyzerError, ByteSource, ClockDomain, CodecKind, DeliveryEvidence,
+    DeliverySource, DeliveryStep, DemuxedVideo, FrameId, FrameKind, FrameTime, HttpPartKind,
+    InputFormat, InspectTarget, MediaFrame, MediaTrack, PacketId, PacketRecord, RtpAdmission,
+    RtpDecision, RtpEvidence, RtxSkip, SessionBuilder, SessionOrigin, SignalingEvent, SignalingId,
+    TrackId, TrackKind, TransportEvent, TransportId, VideoInput, WireMediaMapping, WireRecord,
     ingest::{
-        IngestDraft,
+        IngestDraft, LocalDelivery,
         flv::FlvTagIndexer,
         moq::{self, MoqSignaling},
         mp4::{self, LocatedFrame, Mp4BoxPosition, Mp4Delivery, Mp4Stream},
@@ -22,9 +26,9 @@ use analyzer_inputs::{
 use client_utils::{
     sink::SequencedMediaFrame,
     tap::{
-        HttpBodyKind, ManifestKind, TapBoxPosition, TapDir, TapEvent, TapFrameSource,
-        TapHandshakeEvent, TapMoqDelivery, TapQosEvent, TapSignalingEvent, TapTransportKind,
-        TapUnitId,
+        HttpBodyKind, HttpResponseLane, ManifestKind, TapBoxPosition, TapDeliveryStep, TapDir,
+        TapEvent, TapFrameSource, TapHandshakeEvent, TapMoqDelivery, TapQosEvent, TapRtpAdmission,
+        TapRtpSource, TapRtxSkip, TapSignalingEvent, TapTransportKind, TapUnitId,
     },
 };
 use flv_formats::{file, header::FLVHeader, tag::flv_tag_header::FLVTagType};
@@ -88,6 +92,35 @@ struct PendingFrame {
     source: Option<TapFrameSource>,
 }
 
+impl PendingFrame {
+    fn ts_pid(&self) -> Option<u16> {
+        match &self.source {
+            Some(TapFrameSource::MpegTsVideo(video)) => Some(video.pid),
+            Some(TapFrameSource::MpegTsVvc(vvc)) => Some(vvc.pid),
+            Some(TapFrameSource::MpegTsVvcConfig { pid, .. }) => Some(*pid),
+            _ => None,
+        }
+    }
+}
+
+/// Only the sink establishes delivery order. A lineage by itself may belong
+/// to a frame filtered by the client. Each pending video in the capture
+/// budget owns one sequence number, either awaiting its PID or in that PID's
+/// queue. No second copy of the frame or of its source is retained.
+#[derive(Default)]
+struct TsDeliveries {
+    frames: HashMap<u64, StreamMediaFrame>,
+    awaiting_pid: VecDeque<u64>,
+    by_pid: BTreeMap<Option<u16>, VecDeque<u64>>,
+    last_video_config: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TsStage {
+    Collecting,
+    EndOfCapture,
+}
+
 #[derive(Default)]
 struct Lineage {
     packets: HashMap<TapUnitId, PacketId>,
@@ -96,6 +129,12 @@ struct Lineage {
     // ABR probe samples need a second copy of an access unit.
     mp4_media: HashMap<u64, StreamMediaFrame>,
     waiting: HashMap<TapUnitId, Vec<u64>>,
+    waiting_rtp: HashMap<TapUnitId, Vec<TransportId>>,
+    // CaptureWriter enqueues the accepted frame before start_send returns.
+    // The driver has exactly one in-flight submission. Never search an older
+    // frame with the same sequence when a retained config is replayed.
+    accepted: Option<(u64, FrameId)>,
+    flushing: Option<(u64, u64, FrameId)>,
 }
 
 /// Appending a batch never mutates the bytes seen by previously published sessions.
@@ -141,6 +180,40 @@ impl CaptureBytes {
             bytes.freeze()
         });
         self.frozen.snapshot(name, header)
+    }
+}
+
+fn http_head(
+    direction: TapDir,
+    status_code: Option<u16>,
+    raw_head: &[u8],
+) -> (HttpPartKind, String) {
+    if direction == TapDir::Tx {
+        let method = raw_head
+            .split(|&b| b == b' ')
+            .next()
+            .and_then(|token| std::str::from_utf8(token).ok())
+            .filter(|method| {
+                matches!(
+                    *method,
+                    "GET" | "POST" | "HEAD" | "OPTIONS" | "PUT" | "PATCH" | "DELETE" | "CONNECT"
+                )
+            });
+        (
+            HttpPartKind::Request,
+            method.map_or_else(
+                || "Request".to_owned(),
+                |method| format!("{method} request"),
+            ),
+        )
+    } else {
+        (
+            HttpPartKind::Response,
+            status_code.map_or_else(
+                || "Invalid or incomplete response".to_owned(),
+                |status| format!("{status} response"),
+            ),
+        )
     }
 }
 
@@ -326,6 +399,20 @@ struct HttpProgress {
     media: Option<MediaResponse>,
 }
 
+/// Concurrent responses share the arrival-ordered wire log, never a body
+/// cursor. These queues retain only references to already admitted records.
+#[derive(Default)]
+struct PairedHttp {
+    chunk: usize,
+    open_chunk: Option<(TransportId, usize)>,
+    body_offset: usize,
+    window: Option<Range<usize>>,
+    parts: VecDeque<(TransportId, Range<usize>)>,
+    selected: usize,
+    boxes: VecDeque<PendingBox>,
+    stream: Option<TapUnitId>,
+}
+
 impl HttpProgress {
     fn map_payload(
         &mut self,
@@ -376,10 +463,19 @@ impl HttpProgress {
     }
 }
 
+#[derive(Default)]
+struct VideoState {
+    demuxed: DemuxedVideo,
+    // LiveBacklog only retains the latest header. The sequence identifies
+    // the original delivery even when another publication has identical bytes.
+    rtp_configuration: Option<(u64, FrameId)>,
+}
+
 /// Incrementally index a single capture. The client supplies actual FLV tags for
 /// HTTP-FLV. Other transports retain packets and reconstructed media separately.
 pub struct LiveSessionAccumulator {
     flv_failures: FailureCount,
+    delivery_failures: FailureCount,
     mp4_failures: SampleFailures,
     name: String,
     format: InputFormat,
@@ -393,27 +489,30 @@ pub struct LiveSessionAccumulator {
     mp4_streams: HashMap<TapUnitId, Mp4Stream>,
     ts_epoch: u64,
     ts_vvc: analyzer_inputs::ingest::mpegts::VvcIndex,
-    ts_vvc_tracks: HashMap<u16, TrackId>,
+    ts_video_tracks: HashMap<(u16, CodecKind), TrackId>,
+    ts_parameters: ts_parameters::VideoSources,
     ts_delivered: usize,
     ts_pmt_pid: Option<u16>,
     ts_pat_asm: LivePsiAssembler,
     ts_pmt_asm: LivePsiAssembler,
-    ts_media: HashMap<u64, StreamMediaFrame>,
+    ts_media: TsDeliveries,
     ts_video_cfg: HashMap<TrackId, FrameId>,
     ts_audio_cfg: HashMap<TrackId, FrameId>,
     ts_audio_tracks: HashMap<CodecKind, TrackId>,
     ts_audio_cursors: HashMap<TrackId, Option<(PacketId, usize)>>,
     http: HttpProgress,
+    paired: HashMap<HttpResponseLane, PairedHttp>,
     lineage: Lineage,
     video_track_idx: Option<usize>,
     rtsp_video_tracks: HashMap<String, TrackId>,
-    video_states: HashMap<TrackId, DemuxedVideo>,
+    video_states: HashMap<TrackId, VideoState>,
     audio_track_idx: Option<usize>,
     audio: analyzer_inputs::DemuxedAudio,
     sig_track_idx: Option<usize>,
     gop_index: u32,
     published_frames: usize,
     published_packets: usize,
+    published_transport: usize,
 }
 
 // A live viewer can keep the next sample. A local recording must account
@@ -438,6 +537,26 @@ impl LiveSessionAccumulator {
             return Err(error);
         }
         Ok(())
+    }
+
+    pub(crate) fn for_capture(
+        name: impl Into<String>,
+        protocol: analyzer_core::LiveProtocol,
+        transport: analyzer_core::CaptureTransport,
+    ) -> Self {
+        use analyzer_inputs::formats::{FLV, MP4, MPEG_TS};
+
+        let format = protocol.input_format();
+        let mut live = Self::new(name, format);
+        live.draft.live_source = Some(analyzer_core::LiveSource {
+            protocol,
+            transport,
+            // HLS chooses between ISO BMFF and TS once media arrives.
+            container: (protocol != analyzer_inputs::protocols::HLS
+                && [FLV, MP4, MPEG_TS].contains(&format))
+            .then_some(format),
+        });
+        live
     }
 
     pub fn new(name: impl Into<String>, format: InputFormat) -> Self {
@@ -474,19 +593,22 @@ impl LiveSessionAccumulator {
             mp4_streams: HashMap::new(),
             ts_epoch: 0,
             ts_vvc: Default::default(),
-            ts_vvc_tracks: HashMap::new(),
+            ts_video_tracks: HashMap::new(),
+            ts_parameters: Default::default(),
             ts_delivered: 0,
             ts_pmt_pid: None,
             ts_pat_asm: LivePsiAssembler::default(),
             ts_pmt_asm: LivePsiAssembler::default(),
-            ts_media: HashMap::new(),
+            ts_media: TsDeliveries::default(),
             ts_video_cfg: HashMap::new(),
             ts_audio_cfg: HashMap::new(),
             ts_audio_tracks: HashMap::new(),
             ts_audio_cursors: HashMap::new(),
             flv_failures: FailureCount::default(),
+            delivery_failures: FailureCount::default(),
             mp4_failures: SampleFailures::Live(FailureCount::default()),
             http: HttpProgress::default(),
+            paired: HashMap::new(),
             lineage: Lineage::default(),
             video_track_idx: None,
             rtsp_video_tracks: HashMap::new(),
@@ -497,6 +619,7 @@ impl LiveSessionAccumulator {
             gop_index: 0,
             published_frames: 0,
             published_packets: 0,
+            published_transport: 0,
         }
     }
 
@@ -646,6 +769,17 @@ impl LiveSessionAccumulator {
 
     fn record_packet(&mut self, unit: TapUnitId, packet: PacketId) {
         self.lineage.packets.insert(unit, packet);
+        if let Some(records) = self.lineage.waiting_rtp.remove(&unit)
+            && self.draft.packets[packet.0 as usize].inspect_target
+                == analyzer_inputs::targets::RTP_PACKET
+        {
+            for id in records {
+                self.draft
+                    .container_configs
+                    .link_rtp_packet(id, unit.0, packet);
+            }
+            self.builder.mark_prefix_changed();
+        }
         for seq in self.lineage.waiting.remove(&unit).unwrap_or_default() {
             self.resolve_frame(seq);
         }
@@ -657,41 +791,106 @@ impl LiveSessionAccumulator {
         }
         if self.draft.frames.is_empty() && self.draft.packets.is_empty() {
             self.format = analyzer_inputs::formats::MPEG_TS;
+            if let Some(source) = &mut self.draft.live_source {
+                source.container = Some(self.format);
+            }
             self.builder = SessionBuilder::new(analyzer_inputs::formats::MPEG_TS, self.origin);
             analyzer_inputs::ingest::mpegts::install_live_mpegts(&mut self.draft);
         }
     }
 
     fn resolve_ts(&mut self, seq: u64) {
-        let Some(pending) = self.lineage.frames.get(&seq) else {
+        let Some(media) = self.ts_media.frames.get(&seq) else {
             return;
         };
-        let Some(units) = pending.units.as_ref() else {
-            return;
-        };
-        if !self.ts_media.contains_key(&seq) {
+        if !media.is_video() {
+            self.try_resolve_ts(seq, TsStage::Collecting);
             return;
         }
-        let Some(packets) = units
-            .iter()
-            .map(|u| self.lineage.packets.get(u).copied())
-            .collect::<Option<Vec<_>>>()
-        else {
+        if self.ts_media.awaiting_pid.front() != Some(&seq) {
+            // A late packet only wakes the head of its own track.
+            if let Some(pending) = self.lineage.frames.get(&seq) {
+                let pid = pending.ts_pid();
+                if self.ts_media.by_pid.get(&pid).and_then(VecDeque::front) == Some(&seq) {
+                    self.drain_ts_video(pid, TsStage::Collecting);
+                }
+            }
             return;
+        }
+
+        // The sink can precede FrameLineage. Assign the contiguous prefix
+        // before letting packets from unrelated PIDs progress independently.
+        while let Some(&next) = self.ts_media.awaiting_pid.front()
+            && let Some(pending) = self.lineage.frames.get(&next)
+        {
+            let pid = pending.ts_pid();
+            self.ts_media.awaiting_pid.pop_front();
+            // In-order capture needs no per-track queue.
+            if self.ts_media.by_pid.contains_key(&pid)
+                || !self.try_resolve_ts(next, TsStage::Collecting)
+            {
+                self.ts_media.by_pid.entry(pid).or_default().push_back(next);
+            }
+        }
+    }
+
+    fn drain_ts_video(&mut self, pid: Option<u16>, stage: TsStage) {
+        let mut queue = self.ts_media.by_pid.remove(&pid).unwrap_or_default();
+        while let Some(&seq) = queue.front() {
+            if !self.try_resolve_ts(seq, stage) {
+                self.ts_media.by_pid.insert(pid, queue);
+                return;
+            }
+            queue.pop_front();
+        }
+    }
+
+    fn try_resolve_ts(&mut self, seq: u64, stage: TsStage) -> bool {
+        self.lineage.inherit_ts_parameters(seq, &self.ts_media);
+        let Some(pending) = self.lineage.frames.get(&seq) else {
+            return false;
         };
-        let missing_fragments = pending.missing_fragments;
-        let origin = self
-            .lineage
+        let Some(units) = pending.units.as_ref() else {
+            return false;
+        };
+        let mut links_published_prefix = false;
+        // At EOF index_parameter_pes accounts for missing observations.
+        // A missing parameter packet does not truncate the picture.
+        for unit in ts_parameters::standalone_packets(&pending.source) {
+            if let Some(packet) = self.lineage.packets.get(unit) {
+                links_published_prefix |= (packet.0 as usize) < self.published_packets;
+            } else if stage == TsStage::Collecting {
+                return false;
+            }
+        }
+        let ids = units.iter().map(|u| self.lineage.packets.get(u).copied());
+        let packets = if stage == TsStage::EndOfCapture
+            && matches!(pending.source, Some(TapFrameSource::MpegTsVideo(_)))
+            && self.ts_media.frames[&seq].is_sequence_header()
+        {
+            // A synthesized configuration can reference the same missing
+            // parameter packet. It has no physical sample bytes of its own.
+            ids.flatten().collect()
+        } else {
+            let Some(packets) = ids.collect::<Option<Vec<_>>>() else {
+                return false;
+            };
+            packets
+        };
+        self.commit_ts(seq, packets, links_published_prefix);
+        true
+    }
+
+    fn commit_ts(&mut self, seq: u64, packets: Vec<PacketId>, mut links_published_prefix: bool) {
+        let pending = self.lineage.frames.remove(&seq).expect("pending TS frame");
+        let source_pid = pending.ts_pid();
+        let mut missing_fragments = pending.missing_fragments;
+        let origin = pending.source;
+        let media = self
+            .ts_media
             .frames
             .remove(&seq)
-            .expect("pending TS frame")
-            .source;
-        let media = self.ts_media.remove(&seq).expect("checked");
-        let source_pid = match &origin {
-            Some(TapFrameSource::MpegTsVvc(vvc)) => Some(vvc.pid),
-            Some(TapFrameSource::MpegTsVvcConfig { pid, .. }) => Some(*pid),
-            _ => None,
-        };
+            .expect("delivered TS frame");
         let track_id = match &media {
             StreamMediaFrame::VideoConfig { config, .. } => {
                 let codec = match codec_common::video::VideoCodecCommon::from(config.as_ref()) {
@@ -731,6 +930,7 @@ impl LiveSessionAccumulator {
                     codec_common::audio::AudioCodecCommon::OPUS => analyzer_inputs::codecs::OPUS,
                     codec_common::audio::AudioCodecCommon::MP3 => analyzer_inputs::codecs::MP3,
                     codec_common::audio::AudioCodecCommon::AC3 => analyzer_inputs::codecs::AC3,
+                    codec_common::audio::AudioCodecCommon::EAC3 => analyzer_inputs::codecs::EAC3,
                     other => CodecKind::Unknown(format!("{other:?}")),
                 };
                 *self
@@ -747,17 +947,52 @@ impl LiveSessionAccumulator {
             }
             StreamMediaFrame::Metadata { .. } => return,
         };
-        let frame_id = FrameId(self.draft.frames.len() as u32);
-        let is_video_cfg =
-            matches!(media, StreamMediaFrame::VideoConfig { .. }) && source_pid.is_none();
+        let is_video_cfg = matches!(media, StreamMediaFrame::VideoConfig { .. })
+            && !matches!(origin, Some(TapFrameSource::MpegTsVvcConfig { .. }));
         let is_audio_cfg = matches!(media, StreamMediaFrame::AudioConfig { .. });
+        let source = self.wire_buf.snapshot("");
+        links_published_prefix |= packets
+            .iter()
+            .any(|id| (id.0 as usize) < self.published_packets);
+        let (mut video, origin) = if let Some(TapFrameSource::MpegTsVideo(video)) = origin {
+            if video.missing_packets != 0 {
+                missing_fragments = missing_fragments
+                    .saturating_add(u16::try_from(video.missing_packets).unwrap_or(u16::MAX));
+            }
+            (Some(*video), None)
+        } else {
+            (None, origin)
+        };
+        let sample = if matches!(media, StreamMediaFrame::Video { .. })
+            && matches!(
+                self.draft.tracks[track_id.0 as usize].codec,
+                analyzer_inputs::codecs::AVC | analyzer_inputs::codecs::HEVC
+            ) {
+            // Only replay an already visible prefix. Regular parameter-only
+            // records in a new batch can use the incremental index.
+            links_published_prefix |= self
+                .ts_parameters
+                .has_published_configuration(track_id, self.published_frames);
+            Some(self.ts_parameters.sample(
+                &mut self.draft,
+                track_id,
+                video.take(),
+                &self.lineage.packets,
+                &source,
+            ))
+        } else {
+            None
+        };
+        let frame_id = FrameId(self.draft.frames.len() as u32);
+        let publication = match &media {
+            StreamMediaFrame::VideoConfig { config, .. } if video.is_some() => {
+                analyzer_inputs::ingest::mpegts::ParameterPublication::from_config(frame_id, config)
+            }
+            _ => None,
+        };
         let vcfg = self.ts_video_cfg.get(&track_id).copied();
         let acfg = self.ts_audio_cfg.get(&track_id).copied();
         let audio_cursor = self.ts_audio_cursors.entry(track_id).or_default();
-        let source = self.wire_buf.snapshot("");
-        let links_published_packets = packets
-            .iter()
-            .any(|id| (id.0 as usize) < self.published_packets);
         let result = match origin {
             Some(TapFrameSource::MpegTsVvc(origin)) => {
                 let origin = *origin;
@@ -826,11 +1061,23 @@ impl LiveSessionAccumulator {
         }
         match result {
             Ok(_) => {
-                if links_published_packets {
+                if links_published_prefix {
                     self.builder.mark_prefix_changed();
                 }
                 self.ts_delivered += 1;
+                if let Some(pes) = sample {
+                    analyzer_inputs::ingest::mpegts::record_video_parameters(
+                        &mut self.draft,
+                        frame_id,
+                        pes,
+                        &|r| source.slice_bytes(r),
+                    );
+                }
                 if is_video_cfg {
+                    if let (Some(origin), Some(publication)) = (video, publication) {
+                        self.ts_parameters
+                            .configuration(track_id, publication, origin);
+                    }
                     self.ts_video_cfg.insert(track_id, frame_id);
                 } else if is_audio_cfg {
                     self.ts_audio_cfg.insert(track_id, frame_id);
@@ -870,10 +1117,29 @@ impl LiveSessionAccumulator {
             frame: Some(id),
             units: Some(units),
             missing_fragments,
-            ..
+            source,
         }) = self.lineage.frames.get(&seq)
         else {
             return;
+        };
+        let rtp_video = if let Some(TapFrameSource::RtpVideo(source)) = source {
+            let record = rtp_parameters::resolve(source, units, |unit| {
+                self.lineage.packets.get(unit).copied().filter(|packet| {
+                    self.draft.packets[packet.0 as usize].inspect_target
+                        == analyzer_inputs::targets::RTP_PACKET
+                })
+            });
+            self.draft
+                .container_configs
+                .record_rtp_parameters(*id, Some(record));
+            // A late SDP declaration can change ownership without adding a
+            // packet link. Rebuild just as for a newly resolved packet.
+            if (id.0 as usize) < self.published_frames {
+                self.builder.mark_prefix_changed();
+            }
+            true
+        } else {
+            false
         };
         let frame = &mut self.draft.frames[id.0 as usize];
         if *missing_fragments > 0 && !frame.is_corrupted {
@@ -888,14 +1154,18 @@ impl LiveSessionAccumulator {
         let old_links =
             (frame.index < self.published_frames).then(|| std::mem::take(&mut frame.packet_ids));
         frame.packet_ids.clear();
-        let mut complete = true;
+        let mut complete = rtp_parameters::change_packets(source)
+            .all(|unit| self.lineage.packets.contains_key(unit));
         for unit in units {
             let Some(&packet_id) = self.lineage.packets.get(unit) else {
                 complete = false;
                 continue;
             };
-            frame.packet_ids.push(packet_id);
             let pkt = &mut self.draft.packets[packet_id.0 as usize];
+            if rtp_video && pkt.inspect_target != analyzer_inputs::targets::RTP_PACKET {
+                continue;
+            }
+            frame.packet_ids.push(packet_id);
             match pkt.frame_id {
                 None => pkt.frame_id = Some(*id),
                 Some(first) if first != *id && !pkt.extra_frame_ids.contains(id) => {
@@ -1038,20 +1308,23 @@ impl LiveSessionAccumulator {
     }
 
     fn ts_video_track(&mut self, codec: &CodecKind, pid: Option<u16>) -> TrackId {
-        let Some(pid) = pid.filter(|_| *codec == analyzer_inputs::codecs::VVC) else {
+        let Some(pid) = pid else {
             return self.video_track(codec, None);
         };
-        let id = *self.ts_vvc_tracks.entry(pid).or_insert_with(|| {
-            let tracks = &mut self.draft.tracks;
-            let id = Self::add_track(
-                tracks,
-                TrackKind::Video,
-                codec.clone(),
-                format!("Live Video (VVC, PID 0x{pid:04x})"),
-            );
-            tracks[id.0 as usize].source_track_id = Some(pid.into());
-            id
-        });
+        let id = *self
+            .ts_video_tracks
+            .entry((pid, codec.clone()))
+            .or_insert_with(|| {
+                let tracks = &mut self.draft.tracks;
+                let id = Self::add_track(
+                    tracks,
+                    TrackKind::Video,
+                    codec.clone(),
+                    format!("Live Video ({}, PID 0x{pid:04x})", codec.short_name()),
+                );
+                tracks[id.0 as usize].source_track_id = Some(pid.into());
+                id
+            });
         self.video_track_idx = Some(id.0 as usize);
         id
     }
@@ -1345,13 +1618,17 @@ impl LiveSessionAccumulator {
                     Some(TapFrameSource::IsoBmff(s)) => Some(&s.init),
                     _ => None,
                 };
-                for &unit in units.iter().chain(init) {
+                for &unit in units
+                    .iter()
+                    .chain(init)
+                    .chain(ts_parameters::standalone_packets(&source))
+                    .chain(rtp_parameters::change_packets(&source))
+                {
                     if !self.lineage.packets.contains_key(&unit) {
-                        self.lineage
-                            .waiting
-                            .entry(unit)
-                            .or_default()
-                            .push(frame_seq);
+                        let waiting = self.lineage.waiting.entry(unit).or_default();
+                        if waiting.last() != Some(&frame_seq) {
+                            waiting.push(frame_seq);
+                        }
                     }
                 }
                 let pending = self.lineage.frames.entry(frame_seq).or_default();
@@ -1360,28 +1637,267 @@ impl LiveSessionAccumulator {
                 pending.source = source;
                 self.resolve_frame(frame_seq);
             }
+            TapEvent::Qos(TapQosEvent::LiveQueue(decision)) => {
+                self.local_delivery_event(ts_us, LocalDelivery::Queue(decision));
+            }
+            TapEvent::Qos(TapQosEvent::FrameDelivery {
+                frame_seq,
+                submission,
+                step,
+            }) => {
+                self.record_delivery(ts_us, frame_seq, submission, step);
+            }
+            TapEvent::Qos(TapQosEvent::SequenceGap {
+                source,
+                expected_seq,
+                actual_seq,
+            }) => {
+                self.record_rtp(
+                    ts_us,
+                    source,
+                    RtpDecision::SequenceGap {
+                        expected_seq,
+                        actual_seq,
+                    },
+                );
+            }
             TapEvent::Qos(TapQosEvent::RtxRecovered {
-                media_ssrc,
+                source,
+                rtx_ssrc,
                 rtx_seq,
                 recovered_seq,
+                repaired_gap,
+            }) => self.record_rtp(
+                ts_us,
+                source,
+                RtpDecision::RtxRecovered {
+                    rtx_ssrc,
+                    rtx_seq,
+                    recovered_seq,
+                    repaired_gap,
+                },
+            ),
+            TapEvent::Qos(TapQosEvent::RtxSkipped {
+                source,
+                rtx_ssrc,
+                rtx_seq,
+                reason,
             }) => {
-                let index = self.draft.transport.len();
-                self.draft.transport.push(TransportEvent {
-                    id: TransportId(index as u32),
-                    index,
-                    timestamp_us: ts_us,
-                    direction: "Rx".to_owned(),
-                    protocol: "RTX".to_owned(),
-                    summary: format!(
-                        "RTX recovered ssrc={media_ssrc:08x} seq={recovered_seq} via rtx_seq={rtx_seq}"
-                    ),
-                    byte_range: 0..0,
-                    inspect_target: InspectTarget::RawBytes,
-                    wire: None,
-                });
+                let reason = match reason {
+                    TapRtxSkip::PaddingProbe => RtxSkip::PaddingProbe,
+                    TapRtxSkip::Malformed => RtxSkip::Malformed,
+                };
+                self.record_rtp(
+                    ts_us,
+                    source,
+                    RtpDecision::RtxSkipped {
+                        rtx_ssrc,
+                        rtx_seq,
+                        reason,
+                    },
+                );
+            }
+            TapEvent::Qos(TapQosEvent::RtpAdmission {
+                source,
+                seq,
+                decision,
+            }) => {
+                let outcome = match decision {
+                    TapRtpAdmission::Accepted => RtpAdmission::Accepted,
+                    TapRtpAdmission::Resynchronized => RtpAdmission::Resynchronized,
+                    TapRtpAdmission::AlreadyBuffered => RtpAdmission::AlreadyBuffered,
+                    TapRtpAdmission::BehindWindow => RtpAdmission::BehindWindow,
+                    TapRtpAdmission::RetiredSource => RtpAdmission::RetiredSource,
+                    TapRtpAdmission::UnexpectedPayloadType => RtpAdmission::UnexpectedPayloadType,
+                    TapRtpAdmission::AuxiliaryRejected => RtpAdmission::AuxiliaryRejected,
+                    TapRtpAdmission::IngestFailed => RtpAdmission::IngestFailed,
+                };
+                self.record_rtp(ts_us, source, RtpDecision::Admission { seq, outcome });
             }
             TapEvent::Qos(_) => {}
         }
+    }
+
+    fn record_delivery(
+        &mut self,
+        timestamp_us: i64,
+        frame_seq: u64,
+        submission: Option<u64>,
+        step: TapDeliveryStep,
+    ) {
+        let step = match step {
+            TapDeliveryStep::Offered => DeliveryStep::Offered,
+            TapDeliveryStep::OfferRejected => DeliveryStep::OfferRejected,
+            TapDeliveryStep::SubmitFailed => DeliveryStep::SubmitFailed,
+            TapDeliveryStep::Submitted => DeliveryStep::Submitted,
+            TapDeliveryStep::Flushed => DeliveryStep::Flushed,
+            TapDeliveryStep::FlushFailed => DeliveryStep::FlushFailed,
+            TapDeliveryStep::FlushTimedOut => DeliveryStep::FlushTimedOut,
+            TapDeliveryStep::FlushCancelled => DeliveryStep::FlushCancelled,
+        };
+        // Stage the binding alongside its receipt. A rejected event must not
+        // consume the accepted frame or acknowledge the pending submission.
+        let mut accepted = self.lineage.accepted;
+        let mut flushing = self.lineage.flushing;
+        let mut source = None;
+        let record = match step {
+            DeliveryStep::Offered | DeliveryStep::OfferRejected => {
+                source = self.lineage.frames.get(&frame_seq).and_then(|pending| {
+                    Some(DeliverySource {
+                        units: pending.units.as_ref()?.iter().map(|id| id.0).collect(),
+                        missing_fragments: pending.missing_fragments,
+                    })
+                });
+                None
+            }
+            DeliveryStep::SubmitFailed => {
+                accepted = None;
+                None
+            }
+            DeliveryStep::Submitted => {
+                flushing = accepted
+                    .take()
+                    .filter(|(seq, _)| *seq == frame_seq)
+                    .zip(submission)
+                    .map(|((seq, frame), number)| (seq, number, frame));
+                flushing.map(|(_, _, frame)| frame)
+            }
+            DeliveryStep::Flushed
+            | DeliveryStep::FlushFailed
+            | DeliveryStep::FlushTimedOut
+            | DeliveryStep::FlushCancelled => flushing
+                .take_if(|(seq, number, _)| *seq == frame_seq && Some(*number) == submission)
+                .map(|(_, _, frame)| frame),
+        };
+        let evidence = DeliveryEvidence {
+            frame_seq,
+            submission,
+            step,
+            record,
+            source,
+        };
+        if self.local_delivery_event(timestamp_us, LocalDelivery::Sink(evidence)) {
+            self.lineage.accepted = accepted;
+            self.lineage.flushing = flushing;
+        }
+    }
+
+    fn local_delivery_event(&mut self, timestamp_us: i64, event: LocalDelivery) -> bool {
+        let index = self.draft.transport.len();
+        let mut reject = |error: &(dyn std::error::Error + 'static), code| {
+            if let Some(count) = self.delivery_failures.record() {
+                log_failure!(
+                    WARN,
+                    "analyzer.index_delivery",
+                    error,
+                    yams_diagnostics::reason!(code, index)
+                        .with_origin(yams_diagnostics::SourceLocation::caller()),
+                    "Skipped a local delivery event with an invalid transport identity",
+                    count = count,
+                    index = index
+                );
+            }
+            false
+        };
+        let id = match u32::try_from(index) {
+            Ok(raw) => TransportId(raw),
+            Err(error) => return reject(&error, "delivery.id_exhausted"),
+        };
+        let configs = &mut self.draft.container_configs;
+        let (summary, conflict) = match &event {
+            LocalDelivery::Queue(decision) => (
+                format!("{:?} {:?}", decision.trigger, decision.effect),
+                "delivery.queue_conflict",
+            ),
+            LocalDelivery::Sink(evidence) => (
+                format!("Frame {} {:?}", evidence.frame_seq, evidence.step),
+                "delivery.sink_conflict",
+            ),
+        };
+        if let Err(error) = configs.record_local_delivery(id, event) {
+            return reject(&error, conflict);
+        }
+        self.draft.transport.push(TransportEvent {
+            id,
+            index,
+            timestamp_us,
+            direction: "Local".to_owned(),
+            protocol: "Delivery".to_owned(),
+            summary,
+            byte_range: 0..0,
+            inspect_target: InspectTarget::RawBytes,
+            wire: None,
+        });
+        true
+    }
+
+    fn record_rtp(&mut self, timestamp_us: i64, source: TapRtpSource, decision: RtpDecision) {
+        let (protocol, summary) = match decision {
+            RtpDecision::SequenceGap {
+                expected_seq,
+                actual_seq,
+            } => (
+                "RTP",
+                format!("RTP sequence gap expected={expected_seq} received={actual_seq}"),
+            ),
+            RtpDecision::RtxRecovered {
+                rtx_seq,
+                recovered_seq,
+                repaired_gap,
+                ..
+            } => (
+                "RTX",
+                format!(
+                    "RTX decapsulated seq={recovered_seq} via rtx_seq={rtx_seq} detector_gap_repaired={repaired_gap}"
+                ),
+            ),
+            RtpDecision::RtxSkipped {
+                rtx_seq, reason, ..
+            } => ("RTX", format!("RTX skipped seq={rtx_seq} {reason:?}")),
+            RtpDecision::Admission { seq, outcome } => {
+                ("RTP", format!("RTP reorder seq={seq} {outcome:?}"))
+            }
+        };
+        let index = self.draft.transport.len();
+        let id = TransportId(index as u32);
+        let packet_id = self
+            .lineage
+            .packets
+            .get(&source.unit)
+            .copied()
+            .filter(|packet| {
+                self.draft.packets[packet.0 as usize].inspect_target
+                    == analyzer_inputs::targets::RTP_PACKET
+            });
+        if packet_id.is_none() {
+            self.lineage
+                .waiting_rtp
+                .entry(source.unit)
+                .or_default()
+                .push(id);
+        }
+        self.draft.container_configs.record_rtp_evidence(
+            id,
+            RtpEvidence {
+                unit: source.unit.0,
+                packet_id,
+                track_key: source.track_key,
+                media_ssrc: source.media_ssrc,
+                generation: source.generation.map(|unit| unit.0),
+                decision,
+            },
+        );
+        self.draft.transport.push(TransportEvent {
+            id,
+            index,
+            timestamp_us,
+            direction: "Rx".to_owned(),
+            protocol: protocol.to_owned(),
+            summary,
+            byte_range: 0..0,
+            inspect_target: InspectTarget::RawBytes,
+            wire: None,
+        });
     }
 
     fn handle_handshake(&mut self, ts_us: i64, hs: TapHandshakeEvent) {
@@ -1585,10 +2101,20 @@ impl LiveSessionAccumulator {
 
     pub(crate) fn finish_http(&mut self) -> bool {
         let mut changed = self.finish_chunk(Bytes::new(), true);
+        changed |= self.finish_paired(HttpResponseLane::Primary);
+        changed |= self.finish_paired(HttpResponseLane::Companion);
+        changed | self.finish_mp4(None)
+    }
+
+    fn finish_mp4(&mut self, only: Option<TapUnitId>) -> bool {
+        let mut changed = false;
         if !self.mp4_streams.is_empty() {
             let source = self.wire_buf.snapshot("");
             let first = self.draft.frames.len();
-            for stream in self.mp4_streams.values_mut() {
+            for (id, stream) in &mut self.mp4_streams {
+                if only.is_some_and(|selected| selected != *id) {
+                    continue;
+                }
                 match stream.finish(&mut self.draft, &source, &mut ()) {
                     Ok(released) => changed |= released,
                     Err(error) => match &mut self.mp4_failures {
@@ -1618,6 +2144,239 @@ impl LiveSessionAccumulator {
         changed
     }
 
+    pub(crate) fn push_http_head(
+        &mut self,
+        lane: HttpResponseLane,
+        now: Instant,
+        direction: TapDir,
+        status: Option<u16>,
+        raw: Bytes,
+    ) {
+        if self.paired.is_empty() {
+            // The initializations preceding a pair were serial requests.
+            self.finish_http();
+            self.http = HttpProgress::default();
+        }
+        self.finish_paired(lane);
+        self.paired.insert(lane, PairedHttp::default());
+        let (kind, summary) = http_head(direction, status, &raw);
+        self.append_http(
+            now.saturating_duration_since(self.start_instant)
+                .as_micros() as i64,
+            format!("{lane:?} · {summary}"),
+            WireRecord {
+                kind: kind.wire(),
+                chunk_number: None,
+                bytes: raw,
+                data_range: 0..0,
+                media: Vec::new(),
+            },
+        );
+    }
+
+    pub(crate) fn begin_paired_media(&mut self, lane: HttpResponseLane, window: Range<usize>) {
+        self.paired.entry(lane).or_default().window = Some(window);
+    }
+
+    pub(crate) fn push_paired_body(
+        &mut self,
+        lane: HttpResponseLane,
+        now: Instant,
+        kind: HttpBodyKind,
+        raw: Bytes,
+    ) {
+        // A size line and its delimiter can have another response's bytes
+        // between them. Keep each observation in its own physical record.
+        let state = self.paired.entry(lane).or_default();
+        let len = raw.len();
+        let (part, summary) = match kind {
+            HttpBodyKind::Body => (
+                HttpPartKind::Body,
+                format!("Body +{} · {len} B", state.body_offset),
+            ),
+            HttpBodyKind::ChunkSize { size } => {
+                state.chunk += 1;
+                (
+                    HttpPartKind::ChunkSize,
+                    format!("Chunk #{} · declared {size} B", state.chunk),
+                )
+            }
+            HttpBodyKind::ChunkData => (
+                HttpPartKind::ChunkData,
+                format!("Chunk #{} · data {len} B", state.chunk),
+            ),
+            HttpBodyKind::ChunkDelimiter => (
+                HttpPartKind::ChunkDelimiter,
+                format!("Chunk #{} · delimiter", state.chunk),
+            ),
+            HttpBodyKind::Trailers => (
+                HttpPartKind::Trailers,
+                format!("Last chunk #{} · trailers", state.chunk),
+            ),
+            HttpBodyKind::IncompleteChunk => {
+                let part = match state.open_chunk {
+                    Some((_, 0)) => HttpPartKind::Trailers,
+                    Some(_) => HttpPartKind::ChunkDelimiter,
+                    None => {
+                        state.chunk += 1;
+                        HttpPartKind::ChunkSize
+                    }
+                };
+                (part, format!("Chunk #{} · incomplete", state.chunk))
+            }
+        };
+        let data_len = if matches!(kind, HttpBodyKind::Body | HttpBodyKind::ChunkData) {
+            len
+        } else {
+            0
+        };
+        let chunk_number = (kind != HttpBodyKind::Body).then_some(state.chunk);
+        let id = self.append_http(
+            now.saturating_duration_since(self.start_instant)
+                .as_micros() as i64,
+            format!("{lane:?} · {summary}"),
+            WireRecord {
+                kind: part.wire(),
+                chunk_number,
+                bytes: raw,
+                data_range: 0..data_len,
+                media: Vec::new(),
+            },
+        );
+        let state = self.paired.get_mut(&lane).unwrap();
+        match kind {
+            HttpBodyKind::ChunkSize { size } => state.open_chunk = Some((id, size)),
+            HttpBodyKind::ChunkDelimiter
+            | HttpBodyKind::Trailers
+            | HttpBodyKind::IncompleteChunk => {
+                state.open_chunk = None;
+            }
+            HttpBodyKind::Body | HttpBodyKind::ChunkData => {
+                let start = state.body_offset;
+                state.body_offset += data_len;
+                let Some(window) = &state.window else {
+                    return;
+                };
+                let first = start.max(window.start);
+                let end = state.body_offset.min(window.end);
+                if first < end {
+                    state.parts.push_back((id, first - start..end - start));
+                    state.selected += end - first;
+                    self.drain_paired(lane, false);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn push_paired_box(
+        &mut self,
+        lane: HttpResponseLane,
+        now: Instant,
+        id: TapUnitId,
+        box_type: [u8; 4],
+        len: usize,
+        position: Option<TapBoxPosition>,
+    ) {
+        let Some(state) = self.paired.get_mut(&lane).filter(|s| s.window.is_some()) else {
+            return;
+        };
+        state.stream = Some(position.map_or(TapUnitId(0), |p| p.stream));
+        state.boxes.push_back(PendingBox {
+            timestamp_us: now
+                .saturating_duration_since(self.start_instant)
+                .as_micros() as i64,
+            id,
+            box_type,
+            position,
+            range: 0..len,
+        });
+        self.drain_paired(lane, false);
+    }
+
+    fn drain_paired(&mut self, lane: HttpResponseLane, closing: bool) -> bool {
+        // Commit each complete box immediately, even when the same read
+        // already contains the start of another box. A different response
+        // may complete a box before that remaining prefix is consumed.
+        let mut changed = false;
+        while let Some(state) = self.paired.get_mut(&lane) {
+            let complete = state
+                .boxes
+                .front()
+                .is_some_and(|b| b.range.len() <= state.selected);
+            if !complete && (!closing || state.selected == 0) {
+                break;
+            }
+            let next = if complete {
+                state.boxes.pop_front()
+            } else {
+                None
+            };
+            let mut remaining = next.as_ref().map_or(state.selected, |b| b.range.len());
+            state.selected -= remaining;
+            let start = self.wire_buf.len();
+            while remaining != 0 {
+                // selected counts the unconsumed suffixes of these records.
+                let (id, part) = state.parts.front_mut().unwrap();
+                let index = id.0 as usize;
+                if index < self.published_transport {
+                    self.builder.mark_prefix_changed();
+                }
+                let wire = self.draft.transport[index].wire.as_mut().unwrap();
+                let len = part.len().min(remaining);
+                let local = part.start..part.start + len;
+                let source = self.wire_buf.append_shared(wire.bytes.slice(local.clone()));
+                if let Some(last) = wire.media.last_mut()
+                    && last.source.end == source.start
+                    && last.wire_start + last.source.len() == local.start
+                {
+                    last.source.end = source.end;
+                } else {
+                    wire.media.push(WireMediaMapping {
+                        wire_start: local.start,
+                        source,
+                    });
+                }
+                remaining -= len;
+                part.start = local.end;
+                if Range::is_empty(part) {
+                    state.parts.pop_front();
+                }
+            }
+            changed = true;
+            let Some(b) = next else {
+                // Terminal bytes of an incomplete box have no packet.
+                break;
+            };
+            let packet = mp4::push_box(
+                &mut self.draft,
+                b.box_type,
+                start..self.wire_buf.len(),
+                b.timestamp_us,
+            );
+            self.record_box(b.id, packet, b.position);
+        }
+        changed
+    }
+
+    fn finish_paired(&mut self, lane: HttpResponseLane) -> bool {
+        let mut changed = self.drain_paired(lane, true);
+        let Some(state) = self.paired.remove(&lane) else {
+            return false;
+        };
+        if let Some((id, _)) = state.open_chunk {
+            let index = id.0 as usize;
+            if index < self.published_transport {
+                self.builder.mark_prefix_changed();
+            }
+            self.draft.transport[index].summary.push_str(" · truncated");
+            changed = true;
+        }
+        if let Some(stream) = state.stream {
+            changed |= self.finish_mp4(Some(stream));
+        }
+        changed
+    }
+
     pub(crate) fn begin_http_media(&mut self, window: Range<usize>) {
         let base_offset = self.wire_buf.len();
         self.http.media = Some(MediaResponse {
@@ -1642,6 +2401,9 @@ impl LiveSessionAccumulator {
         let Some(end) = media.next_box.checked_add(len) else {
             return;
         };
+        if let Some(source) = &mut self.draft.live_source {
+            source.container = Some(analyzer_inputs::formats::MP4);
+        }
         media.pending.push_back(PendingMedia::Box(PendingBox {
             timestamp_us: now
                 .saturating_duration_since(self.start_instant)
@@ -1972,30 +2734,39 @@ impl LiveSessionAccumulator {
         let media = self
             .http
             .map_payload(&bytes, data_range.clone(), &mut self.wire_buf);
+        self.append_http(
+            timestamp_us,
+            summary,
+            WireRecord {
+                kind: kind.wire(),
+                chunk_number: (kind == HttpPartKind::Chunk).then_some(self.http.chunk),
+                bytes,
+                data_range,
+                media: media.into_iter().collect(),
+            },
+        );
+        self.drain_http_boxes();
+    }
+
+    fn append_http(&mut self, timestamp_us: i64, summary: String, wire: WireRecord) -> TransportId {
         let index = self.draft.transport.len();
+        let id = TransportId(index as u32);
         self.draft.transport.push(TransportEvent {
-            id: TransportId(index as u32),
+            id,
             index,
             timestamp_us,
-            direction: if kind == HttpPartKind::Request {
-                "Tx"
-            } else {
-                "Rx"
+            direction: match wire.kind.direction {
+                analyzer_core::WireDirection::Tx => "Tx",
+                analyzer_core::WireDirection::Rx => "Rx",
             }
             .to_owned(),
             protocol: "HTTP".to_owned(),
             summary,
             byte_range: 0..0,
-            inspect_target: kind.wire().target,
-            wire: Some(WireRecord {
-                kind: kind.wire(),
-                chunk_number: (kind == HttpPartKind::Chunk).then_some(self.http.chunk),
-                bytes,
-                data_range,
-                media,
-            }),
+            inspect_target: wire.kind.target,
+            wire: Some(wire),
         });
-        self.drain_http_boxes();
+        id
     }
 
     fn handle_signaling(&mut self, ts_us: i64, sig: TapSignalingEvent) {
@@ -2029,40 +2800,7 @@ impl LiveSessionAccumulator {
                     .then_some([0; FLVHeader::LEN]),
                     ..HttpProgress::default()
                 };
-                let (kind, summary) = if direction == TapDir::Tx {
-                    let method = raw_head
-                        .split(|&b| b == b' ')
-                        .next()
-                        .and_then(|token| std::str::from_utf8(token).ok())
-                        .filter(|method| {
-                            matches!(
-                                *method,
-                                "GET"
-                                    | "POST"
-                                    | "HEAD"
-                                    | "OPTIONS"
-                                    | "PUT"
-                                    | "PATCH"
-                                    | "DELETE"
-                                    | "CONNECT"
-                            )
-                        });
-                    (
-                        HttpPartKind::Request,
-                        method.map_or_else(
-                            || "Request".to_owned(),
-                            |method| format!("{method} request"),
-                        ),
-                    )
-                } else {
-                    (
-                        HttpPartKind::Response,
-                        status_code.map_or_else(
-                            || "Invalid or incomplete response".to_owned(),
-                            |status| format!("{status} response"),
-                        ),
-                    )
-                };
+                let (kind, summary) = http_head(direction, status_code, &raw_head);
                 return self.record_http(ts_us, kind, summary, 0..0, raw_head);
             }
             TapSignalingEvent::Sdp {
@@ -2184,7 +2922,19 @@ impl LiveSessionAccumulator {
         }
         if self.format == analyzer_inputs::formats::MPEG_TS {
             if !item.frame.is_metadata() {
-                self.ts_media.insert(item.frame_seq, item.frame);
+                // LiveBacklog may submit its retained header again on
+                // recovery. That submission has no new demux observation.
+                if matches!(item.frame, StreamMediaFrame::VideoConfig { .. })
+                    && self.ts_media.last_video_config.replace(item.frame_seq)
+                        == Some(item.frame_seq)
+                {
+                    self.ts_delivered += 1;
+                    return;
+                }
+                if item.frame.is_video() {
+                    self.ts_media.awaiting_pid.push_back(item.frame_seq);
+                }
+                self.ts_media.frames.insert(item.frame_seq, item.frame);
                 self.resolve_ts(item.frame_seq);
             }
             return;
@@ -2207,17 +2957,44 @@ impl LiveSessionAccumulator {
             },
         );
 
+        let mut replay = None;
         match item.frame {
             video @ (StreamMediaFrame::VideoConfig { .. } | StreamMediaFrame::Video { .. }) => {
                 let input = VideoInput::from_frame(&video).expect("matched video");
                 let codec = input.codec(&self.draft);
                 let tid = self.video_track(&codec, video.video_layer().map(str::to_owned));
-                let record = self.video_states.entry(tid).or_default().index(
-                    &mut self.draft,
-                    frame_id,
-                    input,
-                    |bytes| self.wire_buf.append(bytes),
-                );
+                let state = self.video_states.entry(tid).or_default();
+                if matches!(
+                    codec,
+                    analyzer_inputs::codecs::AVC | analyzer_inputs::codecs::HEVC
+                ) && (self.format == analyzer_inputs::formats::RTSP
+                    || self
+                        .draft
+                        .live_source
+                        .as_ref()
+                        .is_some_and(|source| source.protocol == analyzer_inputs::protocols::WHEP))
+                {
+                    if matches!(video, StreamMediaFrame::VideoConfig { .. }) {
+                        if let Some((seq, original)) = state.rtp_configuration
+                            && seq == item.frame_seq
+                        {
+                            replay = Some(original);
+                        } else {
+                            state.rtp_configuration = Some((item.frame_seq, frame_id));
+                        }
+                    }
+                    let configs = &mut self.draft.container_configs;
+                    if let Some(original) = replay {
+                        configs.record_rtp_replay(frame_id, original);
+                    } else {
+                        configs.record_rtp_parameters(frame_id, None);
+                    }
+                }
+                let record = state
+                    .demuxed
+                    .index(&mut self.draft, frame_id, input, |bytes| {
+                        self.wire_buf.append(bytes)
+                    });
                 let track = &mut self.draft.tracks[tid.0 as usize];
                 if let Some(configuration) = record.configuration {
                     track.decoder_config = Some(configuration);
@@ -2300,8 +3077,11 @@ impl LiveSessionAccumulator {
                 });
             }
         }
-        self.lineage.frames.entry(item.frame_seq).or_default().frame = Some(frame_id);
-        self.resolve_frame(item.frame_seq);
+        self.lineage.accepted = Some((item.frame_seq, frame_id));
+        if replay.is_none() {
+            self.lineage.frames.entry(item.frame_seq).or_default().frame = Some(frame_id);
+            self.resolve_frame(item.frame_seq);
+        }
     }
 
     pub(crate) fn finish_recording(
@@ -2313,7 +3093,7 @@ impl LiveSessionAccumulator {
         self.check_recording()?;
         self.finish_http();
         if self.format == analyzer_inputs::formats::MPEG_TS {
-            if self.ts_delivered != delivered || !self.ts_media.is_empty() {
+            if self.ts_delivered != delivered || !self.ts_media.frames.is_empty() {
                 return Err(analyzer_core::AnalyzerError::InvalidRange(
                     "a delivered sample could not be linked to its original TS packets".into(),
                 ));
@@ -2322,7 +3102,7 @@ impl LiveSessionAccumulator {
                 .draft
                 .frames
                 .iter()
-                .any(|f| f.kind != FrameKind::Config)
+                .any(|f| !matches!(f.kind, FrameKind::Config | FrameKind::Unit))
             {
                 return Err(analyzer_core::AnalyzerError::UnsupportedFormat(
                     "the recording contains no MPEG-TS media samples".into(),
@@ -2359,9 +3139,27 @@ impl LiveSessionAccumulator {
 
     fn prepare_snapshot(&mut self) -> ByteSource {
         self.mp4.finish_batch(&mut self.draft);
+        if self.format == analyzer_inputs::formats::MPEG_TS {
+            // These deliveries have no FrameId yet. Count only the current
+            // waiters so a late join can restore complete coverage.
+            let pending = self
+                .ts_media
+                .frames
+                .values()
+                .filter_map(VideoInput::from_frame)
+                .filter(|video| {
+                    matches!(
+                        video.codec(&self.draft),
+                        analyzer_inputs::codecs::AVC | analyzer_inputs::codecs::HEVC
+                    )
+                })
+                .count();
+            analyzer_inputs::ingest::mpegts::set_pending_video_records(&mut self.draft, pending);
+        }
         let source = self.wire_buf.snapshot(&self.name);
         self.published_frames = self.draft.frames.len();
         self.published_packets = self.draft.packets.len();
+        self.published_transport = self.draft.transport.len();
         source
     }
 
@@ -2371,6 +3169,12 @@ impl LiveSessionAccumulator {
     }
 
     pub fn snapshot_final(&mut self) -> analyzer_core::AnalyzerResult<AnalysisSession> {
+        if self.format == analyzer_inputs::formats::MPEG_TS {
+            let pids: Vec<_> = self.ts_media.by_pid.keys().copied().collect();
+            for pid in pids {
+                self.drain_ts_video(pid, TsStage::EndOfCapture);
+            }
+        }
         let source = self.prepare_snapshot();
         self.builder.snapshot_final(source, &mut self.draft)
     }
@@ -2400,6 +3204,209 @@ mod tests {
         FrameType,
         video::{VideoCodecCommon, VideoFrameUnit},
     };
+
+    #[test]
+    fn delivery_receipts_are_immutable_and_indexed_once_per_event() {
+        use analyzer_inputs::ingest::DeliveryConflict;
+        use client_utils::tap::TapDeliveryStep as Step;
+
+        let mut live = LiveSessionAccumulator::new("delivery", analyzer_inputs::formats::RTSP);
+        let now = Instant::now();
+        let tap = |submission, step| {
+            TapEvent::Qos(TapQosEvent::FrameDelivery {
+                frame_seq: 11,
+                submission,
+                step,
+            })
+        };
+        live.push_tap_event(now, tap(None, Step::Offered));
+        live.push_media_frame(crate::tests::media(11));
+        live.push_tap_event(now, tap(Some(1), Step::Submitted));
+        let before = live.snapshot().unwrap();
+        let query = before.queries();
+        let offer = query.delivery_evidence(TransportId(0)).unwrap();
+        let submission = query.delivery_evidence(TransportId(1)).unwrap();
+        assert_eq!(offer.record, None);
+        assert_eq!(submission.record, Some(FrameId(0)));
+
+        for (id, evidence) in [(TransportId(0), offer), (TransportId(1), submission)] {
+            let configs = &mut live.draft.container_configs;
+            configs
+                .record_local_delivery(id, LocalDelivery::Sink(evidence.clone()))
+                .unwrap();
+            for conflict in [
+                DeliveryEvidence {
+                    record: Some(FrameId(1)),
+                    ..evidence.clone()
+                },
+                DeliveryEvidence {
+                    submission: Some(2),
+                    ..evidence.clone()
+                },
+                DeliveryEvidence {
+                    source: Some(DeliverySource {
+                        units: vec![8],
+                        missing_fragments: 2,
+                    }),
+                    ..evidence.clone()
+                },
+            ] {
+                assert_eq!(
+                    configs.record_local_delivery(id, LocalDelivery::Sink(conflict)),
+                    Err(DeliveryConflict(id))
+                );
+            }
+        }
+        live.push_tap_event(now, tap(Some(1), Step::Flushed));
+        let after = live.snapshot().unwrap();
+        for (session, events) in [
+            (&before, vec![TransportId(1)]),
+            (&after, vec![TransportId(1), TransportId(2)]),
+        ] {
+            let query = session.queries();
+            assert_eq!(query.delivery_evidence(TransportId(0)), Some(offer));
+            assert_eq!(query.delivery_evidence(TransportId(1)), Some(submission));
+            assert!(
+                query
+                    .delivery_events(FrameId(0))
+                    .unwrap()
+                    .iter()
+                    .eq(&events)
+            );
+            assert!(query.delivery_events(FrameId(1)).is_none());
+        }
+    }
+
+    #[test]
+    fn a_conflicting_sink_event_cannot_publish_or_consume_a_frame_binding() {
+        use analyzer_core::{LiveQueueDecision, QueueEffect, QueueTrigger};
+        use client_utils::tap::TapDeliveryStep as Step;
+
+        let mut live = LiveSessionAccumulator::new("delivery", analyzer_inputs::formats::RTSP);
+        let now = Instant::now();
+        let decision = LiveQueueDecision {
+            trigger: QueueTrigger::VideoSelected,
+            effect: QueueEffect::WaitingForKeyframe,
+        };
+        live.push_media_frame(crate::tests::media(11));
+        for step in [Step::Submitted, Step::Flushed] {
+            let index = live.draft.transport.len();
+            let id = TransportId(index as u32);
+            live.draft
+                .container_configs
+                .record_local_delivery(id, LocalDelivery::Queue(decision))
+                .unwrap();
+            let tap = || {
+                TapEvent::Qos(TapQosEvent::FrameDelivery {
+                    frame_seq: 11,
+                    submission: Some(1),
+                    step,
+                })
+            };
+            live.push_tap_event(now, tap());
+            assert_eq!(live.draft.transport.len(), index);
+            live.push_tap_event(now, TapEvent::Qos(TapQosEvent::LiveQueue(decision)));
+            live.push_tap_event(now, tap());
+        }
+        let session = live.snapshot().unwrap();
+        assert_eq!(live.delivery_failures.total(), 2);
+        assert_eq!(session.transport.len(), 4);
+        let query = session.queries();
+        for id in [TransportId(0), TransportId(2)] {
+            assert_eq!(query.live_queue_decision(id), Some(&decision));
+            assert!(query.delivery_evidence(id).is_none());
+        }
+        assert!(
+            query
+                .delivery_events(FrameId(0))
+                .unwrap()
+                .iter()
+                .copied()
+                .eq([TransportId(1), TransportId(3)])
+        );
+    }
+
+    #[test]
+    fn live_queue_event_identity_keeps_both_indexes_consistent_across_snapshots() {
+        use analyzer_core::{
+            LiveQueueDecision, QueueEffect, QueueFrameAction, QueueTrigger, RecoveryCause,
+        };
+        use analyzer_inputs::ingest::DeliveryConflict;
+
+        let trim = |frame_seq, frame| LiveQueueDecision {
+            trigger: QueueTrigger::Offer { frame_seq },
+            effect: QueueEffect::Frame {
+                frame,
+                action: QueueFrameAction::Trimmed {
+                    cause: RecoveryCause::FrameLimit,
+                },
+            },
+        };
+        let mut live = LiveSessionAccumulator::new("queue", analyzer_inputs::formats::RTSP);
+        let decision = trim(22, 11);
+        let tap = || TapEvent::Qos(TapQosEvent::LiveQueue(decision));
+        live.push_tap_event(Instant::now(), tap());
+        let before = live.snapshot().unwrap();
+        let id = before.transport[0].id;
+        let configs = &mut live.draft.container_configs;
+        configs
+            .record_local_delivery(id, LocalDelivery::Queue(decision))
+            .unwrap();
+        assert_eq!(
+            configs.record_local_delivery(id, LocalDelivery::Queue(trim(44, 33))),
+            Err(DeliveryConflict(id))
+        );
+
+        // The same effect observed in another event is still a distinct fact.
+        live.push_tap_event(Instant::now(), tap());
+        let after = live.snapshot().unwrap();
+        for (session, events) in [(&before, vec![id]), (&after, vec![id, TransportId(1)])] {
+            let query = session.queries();
+            for &event in &events {
+                assert_eq!(query.live_queue_decision(event), Some(&decision));
+            }
+            for seq in [11, 22] {
+                assert!(query.live_queue_events(seq).unwrap().iter().eq(&events));
+            }
+            for seq in [33, 44] {
+                assert!(query.live_queue_events(seq).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn unbound_auxiliary_packets_are_distinct_from_ingest_failures() {
+        for (decision, outcome) in [
+            (
+                TapRtpAdmission::AuxiliaryRejected,
+                RtpAdmission::AuxiliaryRejected,
+            ),
+            (TapRtpAdmission::IngestFailed, RtpAdmission::IngestFailed),
+        ] {
+            let mut live = LiveSessionAccumulator::new("rtp", analyzer_inputs::formats::RTSP);
+            live.push_tap_event(
+                Instant::now(),
+                TapEvent::Qos(TapQosEvent::RtpAdmission {
+                    source: TapRtpSource {
+                        unit: TapUnitId(8),
+                        track_key: 1,
+                        media_ssrc: None,
+                        generation: None,
+                    },
+                    seq: 42,
+                    decision,
+                }),
+            );
+            let session = live.snapshot().unwrap();
+            let evidence = session.queries().rtp_evidence(TransportId(0)).unwrap();
+            assert_eq!(
+                evidence.decision,
+                RtpDecision::Admission { seq: 42, outcome }
+            );
+            assert_eq!((evidence.packet_id, evidence.generation), (None, None));
+            assert!(session.frames.is_empty());
+        }
+    }
 
     #[test]
     fn reconstructed_flv_preamble_follows_accepted_tags_and_keeps_earlier_snapshots() {
@@ -2492,8 +3499,45 @@ mod tests {
         };
         let mut live = LiveSessionAccumulator::new("PRIVATE", analyzer_inputs::formats::MP4);
         fail(&mut live);
+        let mut queue = LiveSessionAccumulator::new("PRIVATE", analyzer_inputs::formats::RTSP);
+        let id = TransportId(0);
+        let original = analyzer_core::LiveQueueDecision {
+            trigger: analyzer_core::QueueTrigger::VideoSelected,
+            effect: analyzer_core::QueueEffect::WaitingForKeyframe,
+        };
+        queue
+            .draft
+            .container_configs
+            .record_local_delivery(id, LocalDelivery::Queue(original))
+            .unwrap();
+        for frame_seq in 1..=9 {
+            let conflicting = analyzer_core::LiveQueueDecision {
+                trigger: analyzer_core::QueueTrigger::Offer { frame_seq },
+                ..original
+            };
+            queue.push_tap_event(
+                Instant::now(),
+                TapEvent::Qos(TapQosEvent::LiveQueue(conflicting)),
+            );
+        }
+        assert!(queue.draft.transport.is_empty());
+        assert_eq!(queue.delivery_failures.total(), 9);
+        queue.push_tap_event(
+            Instant::now(),
+            TapEvent::Qos(TapQosEvent::LiveQueue(original)),
+        );
+        let session = queue.snapshot().unwrap();
+        assert_eq!(session.transport.len(), 1);
+        assert_eq!(session.queries().live_queue_decision(id), Some(&original));
+        assert!(session.queries().live_queue_events(1).is_none());
+
         let observed = logs.contents();
-        for operation in ["analyzer.index_flv", "analyzer.index_mp4"] {
+        assert!(observed.contains("delivery.queue_conflict"), "{observed}");
+        for operation in [
+            "analyzer.index_flv",
+            "analyzer.index_mp4",
+            "analyzer.index_delivery",
+        ] {
             let lines: Vec<_> = observed.lines().filter(|l| l.contains(operation)).collect();
             assert_eq!(lines.len(), 4, "{observed}");
             for (line, count) in lines.iter().zip([1, 2, 4, 8]) {

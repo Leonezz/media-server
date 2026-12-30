@@ -62,7 +62,7 @@ pub(super) fn extract_media_msids(
 pub(super) fn resolve_outbound_msids(
     upstream_msids: &[Msid],
     default_stream_id: Option<&str>,
-    cname: &str,
+    local_ufrag: &str,
     default_track_id: &str,
 ) -> Vec<Msid> {
     if !upstream_msids.is_empty() {
@@ -88,9 +88,11 @@ pub(super) fn resolve_outbound_msids(
         return resolved;
     }
 
+    // RFC 8830 MediaStream identity is independent of the synchronization
+    // source. Preserve the original offer's stream ID when no MSID was given.
     let stream_id = default_stream_id
         .map(|s| sanitize_msid_token(s, "yams-stream"))
-        .unwrap_or_else(|| sanitize_msid_token(cname, "yams-stream"));
+        .unwrap_or_else(|| sanitize_msid_token(&format!("yams-{local_ufrag}"), "yams-stream"));
     let track_id = sanitize_msid_token(default_track_id, "track0");
     vec![Msid::with_track(stream_id, track_id)]
 }
@@ -320,7 +322,20 @@ pub(super) fn extract_simulcast_info(
         }
     }
 
-    if simulcast.is_none() {
+    // RFC 8851 permits a single source to carry its own stream ID without
+    // an RFC 8853 layer. Accept only an unambiguous, unrestricted declaration.
+    // Never turn a rejected simulcast list or a SIM fallback label into a RID.
+    if simulcast.is_none()
+        && (!layers.is_empty()
+            || !matches!(rids.as_slice(), [Rid { params: None, .. }])
+            || media.attributes.iter().any(Simulcast::match_attribute)
+            || media
+                .attributes
+                .iter()
+                .filter(|a| Rid::match_attribute(a))
+                .count()
+                != 1)
+    {
         rids.clear();
     }
     (rids, simulcast, layers)

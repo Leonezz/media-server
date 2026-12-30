@@ -42,6 +42,13 @@ pub enum Vp9CodecError {
     #[error("vpcC cannot represent VP9 4:4:0 chroma subsampling")]
     UnrepresentableChroma440,
 
+    #[error("VP9 {field} is {actual}, vpcC declares {expected}")]
+    ConfigurationMismatch {
+        field: &'static str,
+        actual: u8,
+        expected: u8,
+    },
+
     #[error("invalid VP9 profile value: {0} (must be 0..=3)")]
     InvalidProfile(u8),
 
@@ -95,6 +102,11 @@ impl Diagnostic for Vp9CodecError {
             Self::InvalidSyncCode(..) => reason!("vp9.sync_code"),
             Self::InvalidSrgbProfile(profile) => reason!("vp9.srgb_profile", profile),
             Self::UnrepresentableChroma440 => reason!("vp9.chroma_440"),
+            Self::ConfigurationMismatch {
+                field,
+                actual,
+                expected,
+            } => reason!("vp9.configuration_mismatch", field, actual, expected),
             Self::InvalidProfile(profile) => reason!("vp9.profile", profile),
             Self::InvalidColorSpace(value) => reason!("vp9.color_space", value),
             Self::InvalidSampling { profile, x, y } => reason!("vp9.sampling", profile, x, y),

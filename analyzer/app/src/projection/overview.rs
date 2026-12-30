@@ -483,7 +483,7 @@ impl SessionState {
                 ListViewTab::Packets,
                 t!(
                     "overview_packet_summary",
-                    format = session.format.short_label(),
+                    format = session.summary.source_label(),
                     count = session.packets.len()
                 )
                 .into_owned(),

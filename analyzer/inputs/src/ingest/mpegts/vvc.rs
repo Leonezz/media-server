@@ -260,17 +260,14 @@ impl VvcIndex {
         sequence: Option<u64>,
         after_discontinuity: bool,
     ) -> u64 {
-        let Some(scope) = self.scope else {
-            return sequence.unwrap_or(u64::from(after_discontinuity));
-        };
-        if scope == (track, pid, sequence) && !after_discontinuity {
-            return self.epoch;
-        }
-        // A prior CC recovery may already have consumed the next manifest
-        // number. Keep the local generation unique even in that case.
-        self.epoch
-            .saturating_add(1)
-            .max(sequence.unwrap_or_default())
+        super::video_epoch(
+            self.scope.map(|_| self.epoch),
+            sequence,
+            after_discontinuity
+                || self
+                    .scope
+                    .is_some_and(|scope| scope != (track, pid, sequence)),
+        )
     }
 
     fn commit_epoch(

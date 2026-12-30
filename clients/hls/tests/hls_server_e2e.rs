@@ -1,5 +1,8 @@
 //! End-to-end HLS and LL-HLS pull integration tests against `http-server` + `StreamCenter`.
 
+#[path = "../../../analyzer/inputs/tests/mpegts/vvc_fixture.rs"]
+pub mod vvc_fixture;
+
 use std::{net::SocketAddr, time::Duration};
 
 use client_utils::{
@@ -300,6 +303,315 @@ async fn av2_hls(entry: Av2SampleEntryKind) {
         } else {
             assert!(report.segments_fetched > 0);
         }
+    }
+}
+
+#[tokio::test]
+async fn native_client_discovers_mpegts_and_delivers_mp3_from_the_live_server() {
+    use codec_common::audio::{Mp3Config, MpegVersion};
+    use stream_center::events::StreamTrackIds;
+
+    let env = TestHttpEnv::start().await;
+    for (name, selection, low_latency) in [("mp3", "?tracks=audio", false), ("av_mp3", "", true)] {
+        let sid = StreamIdentifier::new("live".into(), name.into()).unwrap();
+        let mut request = PublishRequest::new(PublishProtocol::RTMP, sid.clone());
+        request.track_ids = StreamTrackIds {
+            announced_video_codec: Some(VideoCodecCommon::AVC),
+            announced_audio_codec: Some(AudioCodecCommon::MP3),
+            complete: true,
+            ..Default::default()
+        };
+        let mut publisher = env.center.publish(request).await.unwrap();
+        publisher.ignore_control();
+        let video = build_frames(&(0..15).map(|n| n * 120).collect::<Vec<_>>());
+        publisher.send(video[0].clone()).await.unwrap();
+        let audio = Mp3Config::try_new(MpegVersion::Mpeg1, 48_000, 2).unwrap();
+        publisher
+            .send(MediaFrame::audio_config(0, AudioConfig::Mp3(audio)).unwrap())
+            .await
+            .unwrap();
+
+        let url = Url::parse(&format!(
+            "http://{}/hls/v1/live/{name}/index-ts.m3u8{selection}",
+            env.addr
+        ))
+        .unwrap();
+        let tap = MemoryTap::new();
+        let (mut sink, mut frames) = frame_channel(128);
+        let client = HlsClient::<NativeHttp1Backend>::new(HlsClientConfig {
+            session: SessionOptions::ordered(),
+            low_latency,
+            ..Default::default()
+        })
+        .with_tap(tap.clone());
+        let task = tokio::spawn(async move { client.pull_into_sink(&url, &mut sink).await });
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while env
+                .center
+                .describe(&sid)
+                .await
+                .unwrap()
+                .subscribers
+                .is_empty()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut mp3 = vec![0; 384];
+        mp3[..4].copy_from_slice(&[0xff, 0xfb, 0x94, 0x64]);
+        let mp3 = Bytes::from(mp3);
+        for n in 0..75 {
+            if n % 5 == 0 {
+                publisher.send(video[2 + n / 5 * 2].clone()).await.unwrap();
+            }
+            publisher
+                .send(MediaFrame::Audio {
+                    frame_info: AudioFrameInfo::new(
+                        AudioCodecCommon::MP3,
+                        FrameType::KeyFrame,
+                        SampleRate::Hz48000,
+                        SampleFormat::S16,
+                        ChannelLayout::Stereo,
+                        n as u64 * 24_000_000,
+                    ),
+                    payload: mp3.clone(),
+                })
+                .await
+                .unwrap();
+        }
+        publisher.close().await.unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(6), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.segments_fetched, 3);
+        assert_eq!(report.parts_fetched, 0);
+        let mut audio_count = 0;
+        let mut video_count = 0;
+        let mut mp3_config = false;
+        while let Some(item) = frames.next().await {
+            match item.frame {
+                MediaFrame::AudioConfig { config, .. } => {
+                    assert!(matches!(*config, AudioConfig::Mp3(_)));
+                    mp3_config = true;
+                }
+                MediaFrame::Audio {
+                    frame_info,
+                    payload,
+                } => {
+                    assert!(mp3_config);
+                    assert_eq!(frame_info.codec_id, AudioCodecCommon::MP3);
+                    assert_eq!(frame_info.timestamp_nano, audio_count * 24_000_000);
+                    assert_eq!(payload, mp3);
+                    audio_count += 1;
+                }
+                MediaFrame::Video { frame_info, .. } => {
+                    assert_eq!(frame_info.timestamp.dts(), video_count * 120_000_000);
+                    video_count += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(audio_count, 75);
+        assert_eq!(video_count, if selection.is_empty() { 15 } else { 0 });
+        assert!(tap.snapshot().iter().any(|(_, event)| matches!(
+            event,
+            TapEvent::TransportUnit {
+                direction: TapDir::Rx,
+                kind: TapTransportKind::MpegTsPacket { .. },
+                ..
+            }
+        )));
+    }
+}
+
+#[tokio::test]
+async fn live_hls_ts_preserves_single_layer_vvc_gops_and_rejects_cmaf() {
+    use hls_client::errors::HlsClientError;
+    use mpegts_adapter::{MpegTsDemuxConfig, MpegTsStreamDemuxEngine};
+    use stream_center::events::StreamTrackIds;
+
+    fn demux(bytes: &[u8]) -> Vec<MediaFrame> {
+        let mut demux = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig {
+            strict_eof: true,
+            ..Default::default()
+        });
+        let mut frames = Vec::new();
+        demux.push_bytes(bytes, &mut frames).unwrap();
+        demux.finish_eof(&mut frames).unwrap();
+        assert_eq!(demux.cc_discontinuities(), 0);
+        assert_eq!(demux.sync_losses(), 0);
+        let info = demux.stream_info().unwrap();
+        assert_eq!(info.video_codec, Some(VideoCodecCommon::VVC));
+        assert_eq!(info.audio_codec, None);
+        frames
+    }
+
+    // The independent VTM Annex B sample has one IDR and two trailing pictures.
+    // Assemble the original units across PES boundaries before publishing them.
+    let input = demux(&vvc_fixture::crossing());
+    let [config @ MediaFrame::VideoConfig { .. }, pictures @ ..] = input.as_slice() else {
+        panic!("expected the VTM configuration before the first picture");
+    };
+    let gop: Vec<_> = pictures
+        .iter()
+        .map(|frame| match frame {
+            MediaFrame::Video {
+                payload: VideoFrameUnit::Vvc { unit },
+                ..
+            } => unit.as_ref(),
+            _ => panic!("expected a VVC picture in the VTM fixture"),
+        })
+        .collect();
+    assert_eq!(gop.len(), 3);
+    assert_eq!(
+        gop.iter()
+            .map(|unit| unit.can_start_stream())
+            .collect::<Vec<_>>(),
+        [true, false, false]
+    );
+    let env = TestHttpEnv::start().await;
+    let sid = StreamIdentifier::new("live".into(), "vvc".into()).unwrap();
+    let mut request = PublishRequest::new(PublishProtocol::SRT, sid.clone());
+    request.track_ids = StreamTrackIds {
+        announced_video_codec: Some(VideoCodecCommon::VVC),
+        complete: true,
+        ..Default::default()
+    };
+    let mut publisher = env.center.publish(request).await.unwrap();
+    publisher.ignore_control();
+    publisher.send(config.clone()).await.unwrap();
+
+    let url = Url::parse(&format!(
+        "http://{}/hls/v1/live/vvc/index-ts.m3u8",
+        env.addr
+    ))
+    .unwrap();
+    let tap = MemoryTap::new();
+    let (mut sink, rx) = frame_channel(32);
+    let client = HlsClient::<NativeHttp1Backend>::new(HlsClientConfig {
+        session: SessionOptions::ordered(),
+        low_latency: false,
+        ..Default::default()
+    })
+    .with_tap(tap.clone());
+    // At 30 fps the server's 300 ms minimum cuts two segments of three GOPs each.
+    let timestamp =
+        |index: usize| MediaFrameTimestamp::with_timestamp_nano(index as u64 * 1_000_000_000 / 30);
+    let publish = async {
+        while env
+            .center
+            .describe(&sid)
+            .await
+            .unwrap()
+            .subscribers
+            .is_empty()
+        {
+            tokio::task::yield_now().await;
+        }
+        // This request must not reuse the active TS window for the same publication.
+        let cmaf = url.join("index.m3u8").unwrap();
+        let (mut rejected, _rx) = frame_channel(1);
+        let result = HlsClient::<NativeHttp1Backend>::new(Default::default())
+            .pull_into_sink(&cmaf, &mut rejected)
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(HlsClientError::UnexpectedHttpStatus { status: 406 })
+            ),
+            "{result:?}"
+        );
+        for (i, unit) in gop.iter().copied().cycle().take(18).enumerate() {
+            let kind = if unit.can_start_stream() {
+                FrameType::KeyFrame
+            } else {
+                FrameType::CodedFrames
+            };
+            publisher
+                .send(MediaFrame::Video {
+                    frame_info: VideoFrameInfo::new(VideoCodecCommon::VVC, kind, timestamp(i)),
+                    payload: VideoFrameUnit::Vvc {
+                        unit: Box::new(unit.clone()),
+                    },
+                })
+                .await
+                .unwrap();
+        }
+        publisher.close().await.unwrap();
+        Ok::<_, HlsClientError>(())
+    };
+    let (report, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::try_join!(client.pull_into_sink(&url, &mut sink), publish)
+    })
+    .await
+    .expect("VVC HLS-TS loopback timed out")
+    .expect("VVC HLS-TS pull failed");
+    assert_eq!(report.segments_fetched, 2);
+    assert_eq!(report.parts_fetched, 0);
+    drop(sink);
+    let delivered: Vec<_> = rx.map(|item| item.frame).collect().await;
+
+    let check = |frames: &[MediaFrame], count: usize| {
+        let [MediaFrame::VideoConfig { config, .. }, pictures @ ..] = frames else {
+            panic!("missing VVC configuration before the first picture");
+        };
+        let VideoConfig::Vvc(cfg) = config.as_ref() else {
+            panic!("expected VVC")
+        };
+        assert_eq!((cfg.width(), cfg.height()), (128, 96));
+        assert_eq!(cfg.as_ref(), gop[0].config());
+        assert_eq!(pictures.len(), count);
+        for (i, frame) in pictures.iter().enumerate() {
+            let MediaFrame::Video {
+                frame_info,
+                payload: VideoFrameUnit::Vvc { unit },
+            } = frame
+            else {
+                panic!("missing VVC picture {i}");
+            };
+            assert_eq!(frame_info.codec_id, VideoCodecCommon::VVC);
+            assert_eq!(frame_info.timestamp, timestamp(i));
+            assert_eq!(
+                frame_info.frame_type,
+                if i % gop.len() == 0 {
+                    FrameType::KeyFrame
+                } else {
+                    FrameType::CodedFrames
+                }
+            );
+            assert_eq!(unit.layer_id().get(), 0);
+            assert_eq!(unit.as_ref(), gop[i % gop.len()], "VVC picture {i}");
+        }
+    };
+    check(&delivered, 18);
+
+    // Start a fresh decoder for each HTTP response. The second segment must
+    // include its own program tables, parameter sets and random access picture.
+    let mut segments = Vec::<Vec<u8>>::new();
+    for (_, event) in tap.snapshot() {
+        if let TapEvent::TransportUnit {
+            direction: TapDir::Rx,
+            kind: TapTransportKind::MpegTsPacket { stream_offset, .. },
+            payload,
+            ..
+        } = event
+        {
+            if stream_offset == 0 {
+                segments.push(Vec::new());
+            }
+            let bytes = segments.last_mut().unwrap();
+            assert_eq!(stream_offset, bytes.len() as u64);
+            bytes.extend_from_slice(&payload);
+        }
+    }
+    assert_eq!(segments.len(), 2);
+    for segment in segments {
+        check(&demux(&segment), 9);
     }
 }
 

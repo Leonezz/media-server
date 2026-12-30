@@ -10,7 +10,10 @@ use crate::{
     codec_id::WebCodecsCodec,
     errors::MoqFormatError,
     loc::{AudioLevel, LocHeaderView, LocProperty, VideoFrameMarking},
-    msf::{MsfCatalog, MsfCatalogDelta, MsfCatalogDocument, MsfOperation, MsfTrackRemoveRef},
+    msf::{
+        MsfCatalog, MsfCatalogDelta, MsfCatalogDocument, MsfOperation, MsfPackaging,
+        MsfStreamMapping, MsfTrack, MsfTrackRemoveRef, MsfTrackRole,
+    },
     primitives::{
         FullTrackName, GroupId, Location, ObjectId, PublisherPriority, RequestId, SubgroupId,
         SubscriberPriority, TrackAlias, TrackNamespace,
@@ -453,6 +456,632 @@ fn test_subgroup_stream_loc_properties_and_datagram_roundtrip() {
     };
     let dbuf = dgram.encode_to_bytes().unwrap();
     assert_eq!(ObjectDatagram::decode_exact(dbuf).unwrap(), dgram);
+}
+
+#[test]
+fn msf_snapshot_resolves_inline_config_and_preserves_the_wire_reference() {
+    let bytes = br#"{
+        "version":"draft-02","tracks":[
+            {"name":"stereo","packaging":"loc","namespace":"event\u002Flive",
+             "packagingMetadata":"vendor=x;streamMapping=object;streamMapping=group",
+             "codec":"mp4a.40.2","samplerate":44100,"channelConfig":"2",
+             "bitrate":128000,"role":"audio","isLive":true,"initRef":"asc"}
+        ],"initDataList":[{"id":"asc","type":"inline","data":"EhA="}]
+    }"#;
+    let parsed = MsfCatalogDocument::from_json_slice(bytes).unwrap();
+    let MsfCatalogDocument::Snapshot(ref snapshot) = parsed else {
+        panic!()
+    };
+    let track = &snapshot.tracks[0];
+    assert_eq!(track.namespace.as_deref().unwrap(), ["event", "live"]);
+    assert_eq!(track.stream_mapping().unwrap(), MsfStreamMapping::Object);
+    assert_eq!(
+        snapshot.decoded_init_data(track).unwrap().unwrap().as_ref(),
+        &[0x12, 0x10]
+    );
+    let encoded = parsed.to_json_vec().unwrap();
+    let wire: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(wire["version"], "draft-02");
+    assert_eq!(wire["tracks"][0]["namespace"], "event/live");
+    assert_eq!(
+        wire["tracks"][0]["packagingMetadata"],
+        "vendor=x;streamMapping=object;streamMapping=group"
+    );
+    assert_eq!(wire["tracks"][0]["initRef"], "asc");
+    assert!(wire["tracks"][0].get("initData").is_none());
+    assert_eq!(wire["initDataList"][0]["data"], "EhA=");
+    assert_eq!(
+        MsfCatalogDocument::from_json_slice(&encoded).unwrap(),
+        parsed
+    );
+    for (key, value) in [
+        ("namespace", "missing//segment"),
+        ("parentName", "parent"),
+        ("parentNamespace", "parent"),
+        ("initRef", "unknown"),
+        ("packaging", "cmaf"),
+        ("packagingMetadata", "streamMapping=datagram"),
+        ("packagingMetadata", "a=1;bad"),
+    ] {
+        let mut bad = wire.clone();
+        bad["tracks"][0][key] = value.into();
+        assert!(
+            MsfCatalogDocument::from_json_slice(&serde_json::to_vec(&bad).unwrap()).is_err(),
+            "{key}"
+        );
+    }
+    let mut bad = wire.clone();
+    bad["initDataList"]
+        .as_array_mut()
+        .unwrap()
+        .push(wire["initDataList"][0].clone());
+    assert!(MsfCatalogDocument::from_json_slice(&serde_json::to_vec(&bad).unwrap()).is_err());
+}
+
+#[test]
+fn msf_draft_02_snapshot_and_ordered_delta_use_the_specified_wire_format() {
+    let MsfCatalogDocument::Snapshot(mut snap) = MsfCatalogDocument::from_json_slice(
+        br#"{"version":"draft-02","tracks":[{"name":"audio","packaging":"loc","codec":"opus","isLive":true,"bitrate":128000,"samplerate":48000,"channelConfig":"2"}]}"#,
+    ).unwrap() else { panic!("expected independent catalog") };
+    let MsfCatalogDocument::Delta(delta) = MsfCatalogDocument::from_json_slice(
+        br#"{"generatedAt":1000,"deltaUpdate":[{"op":"remove","tracks":[{"name":"audio"}]}]}"#,
+    )
+    .unwrap() else {
+        panic!("expected ordered delta")
+    };
+    snap.apply_delta(&delta).unwrap();
+    assert!(snap.tracks.is_empty());
+    assert_eq!(snap.generated_at, Some(1000));
+}
+
+fn msf_delta(bytes: &[u8]) -> MsfCatalogDelta {
+    let MsfCatalogDocument::Delta(delta) = MsfCatalogDocument::from_json_slice(bytes).unwrap()
+    else {
+        panic!("expected an MSF delta");
+    };
+    delta
+}
+
+#[test]
+fn msf_delta_applies_operations_in_wire_order_by_full_track_name() {
+    let MsfCatalogDocument::Snapshot(mut snap) = MsfCatalogDocument::from_json_slice(
+        br#"{"version":"draft-02","tracks":[
+            {"name":"v","packaging":"loc","isLive":true,"width":320},
+            {"name":"v","namespace":"cam/east","packaging":"loc","isLive":true,"width":1920,"depends":["base"]},
+            {"name":"base","namespace":"cam/east","packaging":"loc","isLive":true}
+        ]}"#,
+    ).unwrap() else { panic!("expected an MSF snapshot") };
+    let bytes = br#"{"generatedAt":42,"deltaUpdate":[
+        {"op":"update","tracks":[{"parentName":"v","parentNamespace":"cam/east","bitrate":900000}]},
+        {"op":"clone","tracks":[{"parentName":"v","parentNamespace":"cam/east","name":"copy","depends":[]}]},
+        {"op":"remove","tracks":[{"namespace":"cam/east","name":"v"}]},
+        {"op":"add","tracks":[{"namespace":"cam/east","name":"v","packaging":"loc","isLive":false}]},
+        {"op":"update","tracks":[{"parentName":"copy","parentNamespace":"cam/east","isLive":false,
+            "packagingMetadata":"streamMapping=object","namespace":"cam/west","name":"moved"}]},
+        {"op":"remove","tracks":[{"namespace":"cam/east","name":"base"}]}
+    ]}"#;
+    let delta = msf_delta(bytes);
+    assert_eq!(
+        delta
+            .retired_names(&TrackNamespace(vec![]))
+            .collect::<Vec<_>>(),
+        ["v", "copy", "base"].map(|name| FullTrackName::new(
+            TrackNamespace(vec![
+                Bytes::from_static(b"cam"),
+                Bytes::from_static(b"east")
+            ]),
+            name
+        ))
+    );
+    let encoded = MsfCatalogDocument::Delta(delta.clone())
+        .to_json_vec()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&encoded).unwrap(),
+        serde_json::from_slice::<serde_json::Value>(bytes).unwrap()
+    );
+    snap.apply_delta(&delta).unwrap();
+    let [original, moved, replacement] = snap.tracks.as_slice() else {
+        panic!("expected three tracks")
+    };
+    assert_eq!(original.width, Some(320));
+    assert_eq!(original.bitrate, None);
+    assert_eq!(moved.name, "moved");
+    assert_eq!(moved.namespace.as_ref().unwrap(), &["cam", "west"]);
+    assert_eq!(moved.width, Some(1920));
+    assert_eq!(moved.bitrate, Some(900000));
+    assert_eq!(moved.stream_mapping().unwrap(), MsfStreamMapping::Object);
+    assert!(!moved.is_live);
+    assert!(moved.depends.is_empty());
+    assert_eq!(replacement.name, "v");
+    assert_eq!(replacement.namespace.as_ref().unwrap(), &["cam", "east"]);
+    assert_eq!(replacement.width, None);
+    assert_eq!(snap.generated_at, Some(42));
+}
+
+#[test]
+fn msf_delta_binds_explicit_catalog_namespace_on_sources_and_targets() {
+    let scope = TrackNamespace::new(vec![
+        Bytes::from_static(b"cam"),
+        Bytes::from_static(b"east"),
+    ])
+    .unwrap();
+    let doc = MsfCatalogDocument::from_json_slice(
+        br#"{"generatedAt":1,"deltaUpdate":[
+            {"op":"add","tracks":[{"namespace":"cam/east","name":"a","packaging":"loc","isLive":true}]},
+            {"op":"clone","tracks":[{"parentName":"a","parentNamespace":"cam/east","namespace":"cam/east","name":"b"}]},
+            {"op":"update","tracks":[{"parentName":"b","parentNamespace":"cam/east","namespace":"cam/east","width":640}]},
+            {"op":"remove","tracks":[{"namespace":"cam/east","name":"a"}]}
+        ]}"#,
+    ).unwrap();
+    // Explicit and inherited namespaces bind to the same full name.
+    // Their original JSON spelling must remain inspectable.
+    let MsfCatalogDocument::Delta(delta) = doc else {
+        panic!("expected delta")
+    };
+    let inherited = msf_delta(
+        br#"{"generatedAt":1,"deltaUpdate":[
+        {"op":"add","tracks":[{"name":"a","packaging":"loc","isLive":true}]},
+        {"op":"clone","tracks":[{"parentName":"a","name":"b"}]},
+        {"op":"update","tracks":[{"parentName":"b","width":640}]},
+        {"op":"remove","tracks":[{"name":"a"}]}
+    ]}"#,
+    );
+    let mut snap = MsfCatalog::default();
+    let mut implicit = MsfCatalog::default();
+    snap.apply_delta_in(&delta, &scope).unwrap();
+    implicit.apply_delta_in(&inherited, &scope).unwrap();
+    assert_eq!(snap.tracks[0].width, Some(640));
+    assert_eq!(
+        snap.tracks[0].full_track_name(&scope),
+        implicit.tracks[0].full_track_name(&scope)
+    );
+    assert_eq!(
+        delta.retired_names(&scope).collect::<Vec<_>>(),
+        vec![FullTrackName::new(scope.clone(), "a")]
+    );
+    for op in [
+        r#"{"op":"add","tracks":[{"namespace":"cam/west","name":"v","packaging":"loc","isLive":true}]}"#,
+        r#"{"op":"clone","tracks":[{"parentNamespace":"cam/west","parentName":"a","name":"v"}]}"#,
+        r#"{"op":"clone","tracks":[{"namespace":"cam/west","parentName":"a","name":"v"}]}"#,
+        r#"{"op":"update","tracks":[{"parentNamespace":"cam/west","parentName":"v","bitrate":80000}]}"#,
+        r#"{"op":"update","tracks":[{"namespace":"cam/west","parentName":"v","bitrate":80000}]}"#,
+        r#"{"op":"remove","tracks":[{"namespace":"cam/west","name":"v"}]}"#,
+    ] {
+        let input = format!(r#"{{"generatedAt":2,"deltaUpdate":[{op}]}}"#);
+        let mut scoped = MsfCatalog::default();
+        scoped
+            .apply_delta_in(
+                &msf_delta(
+                    br#"{"generatedAt":1,"deltaUpdate":[
+            {"op":"add","tracks":[{"name":"a","packaging":"loc","isLive":true},
+            {"name":"v","packaging":"loc","isLive":true}]}]}"#,
+                ),
+                &scope,
+            )
+            .unwrap();
+        let before = scoped.clone();
+        let result = scoped.apply_delta_in(&msf_delta(input.as_bytes()), &scope);
+        if op.contains("parentNamespace") || op.contains("remove") {
+            assert!(
+                matches!(result, Err(MoqFormatError::MissingTrack { .. })),
+                "{op}"
+            );
+            assert_eq!(scoped, before);
+        } else {
+            // A full MSF catalog may name another namespace. Never treat that
+            // track as an alias of the catalog's local "v".
+            result.unwrap();
+            let foreign = scoped.tracks.last().unwrap().full_track_name(&scope);
+            assert_ne!(foreign.namespace, scope);
+            assert_eq!(foreign.namespace.0[1], "west");
+        }
+    }
+}
+
+#[test]
+fn msf_complete_catalog_allows_metadata_updates_but_no_new_track_at_any_step() {
+    let MsfCatalogDocument::Snapshot(mut catalog) = MsfCatalogDocument::from_json_slice(
+        br#"{"version":"draft-02","isComplete":true,"tracks":[
+            {"name":"a","packaging":"loc","isLive":false,"bitrate":64000}
+        ]}"#,
+    )
+    .unwrap() else {
+        panic!("expected a complete catalog")
+    };
+    let original = catalog.clone();
+    for operation in [
+        r#"{"op":"add","tracks":[{"name":"b","packaging":"loc","isLive":false}]}"#,
+        r#"{"op":"clone","tracks":[{"parentName":"a","name":"b"}]}"#,
+        r#"{"op":"update","tracks":[{"parentName":"a","name":"b"}]}"#,
+        r#"{"op":"update","tracks":[{"parentName":"a","namespace":"other"}]}"#,
+        r#"{"op":"update","tracks":[{"parentName":"a","isLive":true}]}"#,
+        r#"{"op":"remove","tracks":[{"name":"a"}]},
+           {"op":"add","tracks":[{"name":"a","packaging":"loc","isLive":false}]}"#,
+        r#"{"op":"clone","tracks":[{"parentName":"a","name":"b"}]},
+           {"op":"remove","tracks":[{"name":"b"}]}"#,
+    ] {
+        let json = format!(
+            r#"{{"generatedAt":2,"deltaUpdate":[
+                {{"op":"update","tracks":[{{"parentName":"a","bitrate":96000}}]}},{operation}
+            ]}}"#
+        );
+        assert!(
+            catalog.apply_delta(&msf_delta(json.as_bytes())).is_err(),
+            "{operation}"
+        );
+        assert_eq!(catalog, original);
+    }
+    catalog
+        .apply_delta(&msf_delta(
+            br#"{"generatedAt":2,"deltaUpdate":[
+        {"op":"update","tracks":[{"parentName":"a","name":"a","bitrate":96000}]}
+    ]}"#,
+        ))
+        .unwrap();
+    assert_eq!(catalog.tracks[0].bitrate, Some(96_000));
+    assert_eq!(catalog.generated_at, Some(2));
+    assert_eq!(catalog.is_complete, Some(true));
+    catalog
+        .apply_delta(&msf_delta(
+            br#"{"generatedAt":3,"deltaUpdate":[
+        {"op":"remove","tracks":[{"name":"a"}]}
+    ]}"#,
+        ))
+        .unwrap();
+    assert!(catalog.tracks.is_empty());
+    assert_eq!(catalog.is_complete, Some(true));
+}
+
+#[test]
+fn msf_delta_cannot_reopen_ended_tracks_or_a_complete_catalog() {
+    let mut snap = MsfCatalog::default();
+    snap.apply_delta(&msf_delta(
+        br#"{"generatedAt":1,"deltaUpdate":[
+        {"op":"add","tracks":[{"name":"a","packaging":"loc","isLive":true}]},
+        {"op":"update","tracks":[{"parentName":"a","isLive":false}]}
+    ]}"#,
+    ))
+    .unwrap();
+    let ended = snap.clone();
+    for delta in [
+        r#"{"generatedAt":2,"deltaUpdate":[{"op":"update","tracks":[{"parentName":"a","isLive":true}]}]}"#,
+        r#"{"generatedAt":2,"deltaUpdate":[{"op":"remove","tracks":[{"name":"a"}]},
+            {"op":"add","tracks":[{"name":"a","packaging":"loc","isLive":true}]}]}"#,
+    ] {
+        assert!(matches!(
+            snap.apply_delta(&msf_delta(delta.as_bytes())),
+            Err(MoqFormatError::InvalidCatalog("ended track cannot resume"))
+        ));
+        assert_eq!(snap, ended);
+    }
+    let new_track = msf_delta(
+        br#"{"generatedAt":2,"deltaUpdate":[
+        {"op":"clone","tracks":[{"parentName":"a","name":"b","isLive":true}]}
+    ]}"#,
+    );
+    let mut complete = snap.clone();
+    complete.is_complete = Some(true);
+    let mut invalid = complete.clone();
+    invalid.tracks[0].is_live = true;
+    assert!(MsfCatalogDocument::Snapshot(invalid).to_json_vec().is_err());
+    assert!(MsfCatalogDocument::from_json_slice(
+        br#"{"version":"draft-02","isComplete":true,"tracks":[{"name":"a","packaging":"loc","isLive":true}]}"#
+    ).is_err());
+    assert!(matches!(
+        complete.apply_delta(&new_track),
+        Err(MoqFormatError::InvalidCatalog(
+            "completed catalog cannot introduce a track"
+        ))
+    ));
+    assert_eq!(complete.tracks, snap.tracks);
+    assert_eq!(complete.generated_at, Some(1));
+    snap.apply_delta(&new_track).unwrap();
+    assert!(!snap.tracks[0].is_live);
+    assert!(snap.tracks[1].is_live);
+}
+
+#[test]
+fn msf_624_dependencies_distinguish_track_names_from_render_groups() {
+    let MsfCatalogDocument::Snapshot(mut snap) = MsfCatalogDocument::from_json_slice(
+        br#"{"version":"draft-02","tracks":[
+            {"name":"1","packaging":"loc","isLive":true,"renderGroup":1},
+            {"name":"sibling","packaging":"loc","isLive":true,"renderGroup":1},
+            {"name":"child","packaging":"loc","isLive":true,"depends":[1,"1"]}
+        ]}"#,
+    )
+    .unwrap() else {
+        panic!("expected an MSF snapshot")
+    };
+    assert_eq!(
+        serde_json::to_value(&snap).unwrap()["tracks"][2]["depends"],
+        serde_json::json!([1, "1"])
+    );
+    // References resolve against the completed transaction, including later additions.
+    let delta = msf_delta(
+        br#"{"generatedAt":1,"deltaUpdate":[
+        {"op":"update","tracks":[{"parentName":"child","depends":[2,"new"]}]},
+        {"op":"add","tracks":[{"name":"new","packaging":"loc","isLive":true,"renderGroup":2}]}
+    ]}"#,
+    );
+    snap.apply_delta(&delta).unwrap();
+    let before = serde_json::to_value(&snap).unwrap();
+    assert_eq!(
+        before["tracks"][2]["depends"],
+        serde_json::json!([2, "new"])
+    );
+    let remove = msf_delta(
+        br#"{"generatedAt":2,"deltaUpdate":[
+        {"op":"remove","tracks":[{"name":"new"}]}
+    ]}"#,
+    );
+    assert!(snap.apply_delta(&remove).is_err());
+    assert_eq!(serde_json::to_value(&snap).unwrap(), before);
+    snap.apply_delta(&msf_delta(
+        br#"{"generatedAt":2,"deltaUpdate":[
+        {"op":"remove","tracks":[{"name":"new"}]},
+        {"op":"update","tracks":[{"parentName":"child","depends":[]}]}
+    ]}"#,
+    ))
+    .unwrap();
+    assert!(snap.tracks[2].depends.is_empty());
+}
+
+#[test]
+fn msf_624_render_group_and_dependencies_share_the_safe_integer_range() {
+    for number in [
+        "-9007199254740991",
+        "-1",
+        "0",
+        "1.0",
+        "1e2",
+        "9007199254740991",
+    ] {
+        let doc = format!(
+            r#"{{"version":"draft-02","tracks":[
+            {{"name":"one","packaging":"loc","isLive":true,"renderGroup":{number},"altGroup":{number}}},
+            {{"name":"two","packaging":"loc","isLive":true,"depends":[{number}]}}
+        ]}}"#
+        );
+        let snapshot = MsfCatalogDocument::from_json_slice(doc.as_bytes()).unwrap();
+        let encoded = snapshot.to_json_vec().unwrap();
+        let out: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        let expected = number.parse::<f64>().unwrap() as i64;
+        assert_eq!(out["tracks"][0]["renderGroup"], expected);
+        assert_eq!(out["tracks"][0]["altGroup"], expected);
+        assert_eq!(out["tracks"][1]["depends"][0], expected);
+    }
+    for number in [
+        "-9007199254740992",
+        "9007199254740992",
+        "0.5",
+        "null",
+        "false",
+    ] {
+        for field in [
+            format!(r#""renderGroup":{number}"#),
+            format!(r#""altGroup":{number}"#),
+            format!(r#""depends":[{number}]"#),
+        ] {
+            let doc = format!(
+                r#"{{"generatedAt":1,"deltaUpdate":[
+                {{"op":"update","tracks":[{{"parentName":"one",{field}}}]}}
+            ]}}"#
+            );
+            assert!(
+                MsfCatalogDocument::from_json_slice(doc.as_bytes()).is_err(),
+                "{field}"
+            );
+        }
+    }
+}
+
+#[test]
+fn msf_624_dependencies_reject_missing_ambiguous_self_and_dangling_references() {
+    // draft-ietf-moq-msf-02 §5.2.15 requires each name to resolve to exactly one other track.
+    for dep in [r#""missing""#, r#""child""#, r#""1""#, "2", r#""base""#] {
+        let doc = format!(
+            r#"{{"version":"draft-02","tracks":[
+            {{"namespace":"x","name":"base","packaging":"loc","isLive":true,"renderGroup":1}},
+            {{"namespace":"y","name":"base","packaging":"loc","isLive":true}},
+            {{"name":"child","packaging":"loc","isLive":true,"depends":[{dep}]}}
+        ]}}"#
+        );
+        assert!(
+            MsfCatalogDocument::from_json_slice(doc.as_bytes()).is_err(),
+            "{dep}"
+        );
+    }
+    let MsfCatalogDocument::Snapshot(mut snap) = MsfCatalogDocument::from_json_slice(
+        br#"{"version":"draft-02","tracks":[
+            {"name":"parent","packaging":"loc","isLive":true},
+            {"name":"child","packaging":"loc","isLive":true,"depends":["parent"]}
+        ]}"#,
+    )
+    .unwrap() else {
+        panic!("expected an MSF snapshot")
+    };
+    let before = serde_json::to_value(&snap).unwrap();
+    let rename = msf_delta(
+        br#"{"generatedAt":1,"deltaUpdate":[
+        {"op":"update","tracks":[{"parentName":"parent","name":"renamed"}]}
+    ]}"#,
+    );
+    assert!(snap.apply_delta(&rename).is_err());
+    assert_eq!(serde_json::to_value(&snap).unwrap(), before);
+}
+
+#[test]
+fn msf_delta_retains_resources_even_after_the_last_user_is_removed() {
+    let MsfCatalogDocument::Snapshot(mut snap) = MsfCatalogDocument::from_json_slice(
+        br#"{"version":"draft-02","tracks":[{"name":"a","packaging":"loc","isLive":true,"initRef":"first"}],
+             "initDataList":[{"id":"first","type":"inline","data":"AQI="},{"id":"spare","type":"inline","data":"AwQ="}]}"#,
+    ).unwrap() else { panic!("expected an MSF snapshot") };
+    snap.apply_delta(&msf_delta(
+        br#"{"generatedAt":1,"deltaUpdate":[
+        {"op":"remove","tracks":[{"name":"a"}]},
+        {"op":"add","tracks":[{"name":"b","packaging":"loc","isLive":true,"initRef":"spare"}]}
+    ]}"#,
+    ))
+    .unwrap();
+    assert_eq!(
+        snap.decoded_init_data(&snap.tracks[0])
+            .unwrap()
+            .unwrap()
+            .as_ref(),
+        &[3, 4]
+    );
+    assert_eq!(snap.init_data_list[0].id, "first");
+    snap.apply_delta(&msf_delta(
+        br#"{"generatedAt":2,"deltaUpdate":[
+        {"op":"clone","tracks":[{"parentName":"b","name":"c","initRef":"first"}]},
+        {"op":"update","tracks":[{"parentName":"b","initRef":"first"}]}
+    ]}"#,
+    ))
+    .unwrap();
+    for track in &snap.tracks {
+        assert_eq!(
+            snap.decoded_init_data(track).unwrap().unwrap().as_ref(),
+            &[1, 2]
+        );
+    }
+    assert_eq!(snap.init_data_list[1].id, "spare");
+}
+
+#[test]
+fn msf_delta_rejects_missing_or_duplicate_targets_without_partial_changes() {
+    let MsfCatalogDocument::Snapshot(mut snap) = MsfCatalogDocument::from_json_slice(
+        br#"{"version":"draft-02","generatedAt":1,"tracks":[
+            {"name":"a","namespace":"cam/east","packaging":"loc","isLive":true},
+            {"name":"b","packaging":"loc","isLive":true}
+        ]}"#,
+    )
+    .unwrap() else {
+        panic!("expected an MSF snapshot")
+    };
+    let original = snap.clone();
+    for last in [
+        r#"{"op":"remove","tracks":[{"name":"a"}]}"#,
+        r#"{"op":"clone","tracks":[{"parentName":"a","name":"c"}]}"#,
+        r#"{"op":"update","tracks":[{"parentName":"b","parentNamespace":"cam/east","height":720}]}"#,
+        r#"{"op":"add","tracks":[{"name":"b","packaging":"loc","isLive":false}]}"#,
+        r#"{"op":"clone","tracks":[{"parentName":"b","namespace":"cam/east","name":"a"}]}"#,
+        r#"{"op":"update","tracks":[{"parentName":"b","namespace":"cam/east","name":"a"}]}"#,
+        r#"{"op":"remove","tracks":[{"name":"b"},{"name":"b"}]}"#,
+        r#"{"op":"update","tracks":[{"parentName":"b","initRef":"unknown"}]}"#,
+    ] {
+        let bytes = format!(
+            r#"{{"generatedAt":2,"deltaUpdate":[
+            {{"op":"update","tracks":[{{"parentName":"b","height":480}}]}},{last}
+        ]}}"#
+        );
+        assert!(
+            snap.apply_delta(&msf_delta(bytes.as_bytes())).is_err(),
+            "{last}"
+        );
+        assert_eq!(snap, original);
+    }
+}
+
+#[test]
+fn msf_delta_rejects_invalid_shapes_and_legacy_boolean_deltas() {
+    for document in [
+        r#"{"version":1,"tracks":[]}"#,
+        r#"{"generatedAt":1,"deltaUpdate":true,"removeTracks":[{"name":"a"}]}"#,
+        r#"{"deltaUpdate":[{"op":"remove","tracks":[{"name":"a"}]}]}"#,
+        r#"{"generatedAt":1,"deltaUpdate":[]}"#,
+        r#"{"generatedAt":1,"version":"draft-02","deltaUpdate":[{"op":"remove","tracks":[{"name":"a"}]}]}"#,
+        r#"{"generatedAt":1,"deltaUpdate":[{"op":"other","tracks":[]}]}"#,
+        r#"{"generatedAt":1,"deltaUpdate":[{"op":"remove"}]}"#,
+        r#"{"generatedAt":1,"deltaUpdate":[{"op":"remove","tracks":[{"name":"a","bitrate":10}]}]}"#,
+        r#"{"generatedAt":1,"deltaUpdate":[{"op":"clone","tracks":[{"parentName":"a"}]}]}"#,
+        r#"{"generatedAt":1,"deltaUpdate":[{"op":"update","tracks":[{"name":"a","bitrate":10}]}]}"#,
+        r#"{"generatedAt":1,"deltaUpdate":[{"op":"update","tracks":[{"parentName":"a","parentNamespace":"x//y"}]}]}"#,
+        r#"{"generatedAt":1,"deltaUpdate":[{"op":"add","tracks":[{"name":"a","parentName":"b","isLive":true,"packaging":"loc"}]}]}"#,
+    ] {
+        assert!(
+            MsfCatalogDocument::from_json_slice(document.as_bytes()).is_err(),
+            "{document}"
+        );
+    }
+}
+
+#[test]
+fn msf_inline_configuration_survives_clone_and_parent_removal() {
+    let mut video = MsfTrack::new("video-1080", MsfPackaging::Loc, true);
+    video.role = Some(MsfTrackRole::Video);
+    video.packaging_metadata = Some(MsfStreamMapping::Group.metadata().into());
+    video.codec = Some(WebCodecsCodec::Avc1 {
+        profile_idc: 0x64,
+        constraint_flags: 0,
+        level_idc: 0x28,
+    });
+    video.width = Some(1920);
+    video.height = Some(1080);
+    video.framerate = Some(30.0);
+    video.bitrate = Some(4_000_000);
+    video.timescale = Some(1_000_000);
+    video.render_group = Some(1.into());
+    video.alt_group = Some(1.into());
+    let mut snap = MsfCatalog {
+        generated_at: Some(1_700_000_000_000),
+        tracks: vec![video],
+        ..Default::default()
+    };
+    snap.set_inline_init_data(0, &[1, 2, 3, 4]).unwrap();
+    let json = MsfCatalogDocument::Snapshot(snap.clone())
+        .to_json_vec()
+        .unwrap();
+    let MsfCatalogDocument::Snapshot(mut parsed) =
+        MsfCatalogDocument::from_json_slice(&json).unwrap()
+    else {
+        panic!("expected snapshot")
+    };
+    assert_eq!(parsed, snap);
+    assert_eq!(
+        parsed
+            .decoded_init_data(&parsed.tracks[0])
+            .unwrap()
+            .unwrap()
+            .as_ref(),
+        &[1, 2, 3, 4]
+    );
+    let delta = msf_delta(br#"{"generatedAt":1700000001000,"deltaUpdate":[
+        {"op":"add","tracks":[{"name":"audio","packaging":"loc","isLive":true,"role":"audio",
+           "codec":"opus","bitrate":128000,"samplerate":48000,"channelConfig":"2","renderGroup":1}]},
+        {"op":"clone","tracks":[{"parentName":"video-1080","name":"video-720","width":1280,"height":720,"bitrate":1800000}]}
+    ]}"#);
+    let delta_json = MsfCatalogDocument::Delta(delta).to_json_vec().unwrap();
+    parsed.apply_delta(&msf_delta(&delta_json)).unwrap();
+    assert_eq!(parsed.tracks.len(), 3);
+    assert_eq!(parsed.tracks[2].name, "video-720");
+    assert_eq!(parsed.tracks[2].width, Some(1280));
+    parsed
+        .apply_delta(&msf_delta(
+            br#"{"generatedAt":1700000002000,"deltaUpdate":[
+        {"op":"remove","tracks":[{"name":"video-1080"}]}]}"#,
+        ))
+        .unwrap();
+    assert_eq!(parsed.tracks.len(), 2);
+    assert_eq!(
+        parsed
+            .decoded_init_data(&parsed.tracks[1])
+            .unwrap()
+            .unwrap()
+            .as_ref(),
+        &[1, 2, 3, 4]
+    );
+    // The MSF-02 encryption scheme has a named cipher suite, not an SFrame number.
+    let bad_json = br#"{"version":"draft-02","tracks":[{
+        "name":"video","packaging":"loc","isLive":true,
+        "encryptionScheme":"moq-secure-objects","cipherSuite":"153","keyId":"1","trackBaseKey":"AQI="
+    }]}"#;
+    assert!(matches!(
+        MsfCatalogDocument::from_json_slice(bad_json),
+        Err(MoqFormatError::InvalidCatalog(
+            "invalid secure object signaling"
+        ))
+    ));
 }
 
 #[test]

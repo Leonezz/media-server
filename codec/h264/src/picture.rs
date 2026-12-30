@@ -125,28 +125,84 @@ fn same_sequence(a: &Sps, b: &Sps) -> bool {
         && a.get_bit_depth_chroma_minus8() == b.get_bit_depth_chroma_minus8()
 }
 
-/// §7.4.1.2. Ordinary FMO pictures may deliver macroblock zero late.
-/// With separate colour planes the order is checked within each plane.
-/// Crossing from Cr to Y, for example, does not start a new picture.
-struct SliceOrigins {
-    separate: bool,
+/// Header-only checks for one frame or one field, independent of the DPB.
+/// A complementary field starts its own slice order and marking context.
+pub(crate) struct PictureSlices<'a> {
+    first: &'a SliceHeader,
+    sps: &'a Sps,
     last: [Option<u64>; 3],
 }
 
-impl SliceOrigins {
-    fn new(sps: &Sps) -> Self {
-        Self {
-            separate: sps.separate_colour_planes(),
+impl<'a> PictureSlices<'a> {
+    pub(crate) fn try_new(first: &'a SliceHeader, sps: &'a Sps) -> H264CodecResult<Self> {
+        let mut slices = Self {
+            first,
+            sps,
             last: [None; 3],
-        }
+        };
+        slices.observe(first)?;
+        Ok(slices)
     }
 
+    fn check_sequence(&self, active: &Sps) -> H264CodecResult<()> {
+        if !std::ptr::eq(self.sps, active) && !same_sequence(self.sps, active) {
+            return Err(invalid(if self.first.field_pic_flag == Some(true) {
+                "inconsistent AVC field sequence"
+            } else {
+                "inconsistent AVC slices in one access unit"
+            }));
+        }
+        Ok(())
+    }
+
+    /// A different primary picture leaves this group untouched.
+    pub(crate) fn try_add(&mut self, slice: &SliceHeader, active: &Sps) -> H264CodecResult<bool> {
+        if !self.first.same_picture(slice) {
+            return Ok(false);
+        }
+        self.check_sequence(active)?;
+        if slice.slice_group_change_cycle != self.first.slice_group_change_cycle
+            || slice.marking != self.first.marking
+            || slice.no_output_of_prior_pics_flag != self.first.no_output_of_prior_pics_flag
+        {
+            return Err(invalid(if self.first.field_pic_flag == Some(true) {
+                "inconsistent AVC field marking"
+            } else {
+                "inconsistent AVC slices in one access unit"
+            }));
+        }
+        self.observe(slice)?;
+        Ok(true)
+    }
+
+    /// Finish the first field before starting a separate group for the second.
+    pub(crate) fn check_complement(
+        self,
+        next: &SliceHeader,
+        active: &Sps,
+    ) -> H264CodecResult<bool> {
+        if !self.first.complementary_field(next) {
+            return Ok(false);
+        }
+        self.check_sequence(active)?;
+        if !self.complete()
+            || next.redundant_pic_cnt != 0
+            || !(matches!(next.marking, RefMarking::Sliding | RefMarking::None)
+                || matches!(&next.marking, RefMarking::Adaptive(ops) if ops.is_empty()))
+        {
+            return Err(invalid("inconsistent complementary AVC fields"));
+        }
+        Ok(true)
+    }
+
+    // §7.4.1.2. FMO may deliver macroblock zero late. With separate
+    // colour planes the order is checked independently within each plane.
     fn observe(&mut self, slice: &SliceHeader) -> H264CodecResult<()> {
         if slice.redundant_pic_cnt != 0 {
             return Ok(());
         }
         let start = slice.first_mb_in_slice;
-        match (self.separate, slice.colour_plane_id) {
+        match (self.sps.separate_colour_planes(), slice.colour_plane_id) {
             (false, None) => {
                 if start == 0 {
                     self.last[0] = Some(start);
@@ -165,7 +221,19 @@ impl SliceOrigins {
     }
 
     fn complete(&self) -> bool {
-        self.last[0].is_some() && (!self.separate || self.last[1..].iter().all(Option::is_some))
+        self.last[0].is_some()
+            && (!self.sps.separate_colour_planes() || self.last[1..].iter().all(Option::is_some))
+    }
+
+    pub(crate) fn finish(self) -> H264CodecResult<()> {
+        if !self.complete() {
+            return Err(invalid(if self.first.field_pic_flag == Some(true) {
+                "incomplete complementary AVC fields"
+            } else {
+                "missing AVC slice containing macroblock zero"
+            }));
+        }
+        Ok(())
     }
 }
 
@@ -253,9 +321,8 @@ impl PictureTracker {
         let order = self.order.next(&first, sps)?;
         let (prediction_poc, poc) = order.frames();
         let mut lists = Vec::new();
-        let mut origins = SliceOrigins::new(sps);
+        let mut group = PictureSlices::try_new(&first, sps)?;
         let mut add = |slice: &SliceHeader| -> H264CodecResult<()> {
-            origins.observe(slice)?;
             lists.push(SliceReferences {
                 colour_plane_id: slice.colour_plane_id,
                 slice_type: slice.slice_type,
@@ -267,19 +334,12 @@ impl PictureTracker {
         add(&first)?;
         for next in slices {
             let (slice, active) = next?;
-            if !first.same_picture(&slice)
-                || first.slice_group_change_cycle != slice.slice_group_change_cycle
-                || first.marking != slice.marking
-                || first.no_output_of_prior_pics_flag != slice.no_output_of_prior_pics_flag
-                || (!std::ptr::eq(sps, active) && !same_sequence(sps, active))
-            {
+            if !group.try_add(&slice, active)? {
                 return Err(invalid("inconsistent AVC slices in one access unit"));
             }
             add(&slice)?;
         }
-        if !origins.complete() {
-            return Err(invalid("missing AVC slice containing macroblock zero"));
-        }
+        group.finish()?;
         // Every slice must see the same pre-picture DPB. Apply MMCO only once.
         self.dpb.mark(&first, sps, poc, id)?;
         Ok(Picture {
@@ -314,30 +374,14 @@ impl PictureTracker {
         let mut poc = self.order.next(&header, sps)?.marked;
         fields[parity as usize] = poc;
         let mut lists = vec![self.dpb.field_lists(&header, sps, poc, parity, None)?];
-        let mut origins = SliceOrigins::new(sps);
-        origins.observe(&header)?;
+        let mut group = PictureSlices::try_new(&header, sps)?;
         let mut original_marking = None;
         for slice in rest {
             let (slice, active) = slice?;
-            if !std::ptr::eq(sps, active) && !same_sequence(sps, active) {
-                return Err(invalid("inconsistent AVC field sequence"));
-            }
-            let slice = if header.same_picture(&slice) {
-                if slice.slice_group_change_cycle != header.slice_group_change_cycle
-                    || slice.marking != header.marking
-                    || slice.no_output_of_prior_pics_flag != header.no_output_of_prior_pics_flag
-                {
-                    return Err(invalid("inconsistent AVC field marking"));
-                }
+            let slice = if group.try_add(&slice, active)? {
                 &slice
             } else {
-                if original_marking.is_some()
-                    || !origins.complete()
-                    || !header.complementary_field(&slice)
-                    || slice.redundant_pic_cnt != 0
-                    || !(matches!(slice.marking, RefMarking::Sliding | RefMarking::None)
-                        || matches!(&slice.marking,RefMarking::Adaptive(ops) if ops.is_empty()))
-                {
+                if original_marking.is_some() || !group.check_complement(&slice, active)? {
                     return Err(invalid("inconsistent complementary AVC fields"));
                 }
                 let marking = header
@@ -350,10 +394,9 @@ impl PictureTracker {
                 poc = self.order.advance(&slice, sps, true)?.marked;
                 fields[parity as usize] = poc;
                 header = slice;
-                origins = SliceOrigins::new(sps);
+                group = PictureSlices::try_new(&header, active)?;
                 &header
             };
-            origins.observe(slice)?;
             lists.push(self.dpb.field_lists(
                 slice,
                 sps,
@@ -362,9 +405,7 @@ impl PictureTracker {
                 (original_marking.is_some() && reference).then_some(id),
             )?);
         }
-        if !origins.complete() {
-            return Err(invalid("incomplete complementary AVC fields"));
-        }
+        group.finish()?;
         let marking = original_marking.ok_or_else(|| invalid("missing second AVC field"))?;
         let poc = fields[0].min(fields[1]);
         if reference {

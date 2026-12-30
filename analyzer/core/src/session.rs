@@ -9,6 +9,10 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
+pub use stream_types::delivery::{
+    LiveQueueDecision, QueueEffect, QueueFrameAction, QueueTrigger, RecoveryCause,
+    VideoConfigChange,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionOrigin {
@@ -47,6 +51,7 @@ impl SourceId {
 #[derive(Debug, Clone, Default)]
 pub struct Records<C = ()> {
     pub capture: Option<CaptureBoundary>,
+    pub live_source: Option<LiveSource>,
     pub container_configs: C,
     pub frame_times: imbl::HashMap<crate::FrameId, crate::FrameTime>,
     pub container_header_range: Option<Range<usize>>,
@@ -56,6 +61,102 @@ pub struct Records<C = ()> {
     pub packets: crate::SnapshotVec<PacketRecord>,
     pub transport: crate::SnapshotVec<TransportEvent>,
     pub signaling: crate::SnapshotVec<SignalingEvent>,
+}
+
+/// Receive-side evidence from one concrete RTP input, scoped to this
+/// session. The unit is a capture identity, independent of RTP sequence
+/// numbers. Its optional packet link refers to the observed datagram, never
+/// to synthetic bytes reconstructed by a loss detector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct RtpEvidence {
+    pub unit: u64,
+    pub packet_id: Option<PacketId>,
+    pub track_key: u64,
+    pub media_ssrc: Option<u32>,
+    /// First observed accepted unit of this reorder window, when known.
+    pub generation: Option<u64>,
+    pub decision: RtpDecision,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RtpDecision {
+    /// The triggering packet advanced a high-water mark. Loss is not final.
+    SequenceGap {
+        expected_seq: u16,
+        actual_seq: u16,
+    },
+    /// A recovered OSN is a decapsulation result. The flag describes only
+    /// the loss detector. Admission and media contribution are separate.
+    RtxRecovered {
+        rtx_ssrc: u32,
+        rtx_seq: u16,
+        recovered_seq: u16,
+        repaired_gap: bool,
+    },
+    RtxSkipped {
+        rtx_ssrc: u32,
+        rtx_seq: u16,
+        reason: RtxSkip,
+    },
+    Admission {
+        seq: u16,
+        outcome: RtpAdmission,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RtpAdmission {
+    Accepted,
+    Resynchronized,
+    AlreadyBuffered,
+    BehindWindow,
+    RetiredSource,
+    AuxiliaryRejected,
+    UnexpectedPayloadType,
+    IngestFailed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RtxSkip {
+    PaddingProbe,
+    Malformed,
+}
+
+/// A sink operation in one capture. A replay can have the same frame sequence
+/// and a different submission. Only a successful local flush confirms delivery.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DeliveryEvidence {
+    pub frame_seq: u64,
+    pub submission: Option<u64>,
+    pub step: DeliveryStep,
+    /// Actual media accepted by the capture sink for this submission.
+    pub record: Option<FrameId>,
+    /// Original contributors at offer time, even for a rejected offer.
+    /// A later replay can use the same frame sequence without another offer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<DeliverySource>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct DeliverySource {
+    pub units: Vec<u64>,
+    pub missing_fragments: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryStep {
+    Offered,
+    OfferRejected,
+    SubmitFailed,
+    Submitted,
+    Flushed,
+    FlushFailed,
+    FlushTimedOut,
+    FlushCancelled,
 }
 
 /// Immutable queries belonging to exactly one published revision. Readers
@@ -116,6 +217,27 @@ pub trait SessionQueries: Any + Debug + Send + Sync {
     /// A separate metadata record may belong to exactly one packet even
     /// when none of its bytes are present in the packet's payload.
     fn related_packet(&self, _record: TransportId) -> Option<PacketId> {
+        None
+    }
+    /// Runtime observations are absent from recordings without a receive tap.
+    /// A packet can have several independent records and zero or more frames.
+    fn rtp_evidence(&self, _record: TransportId) -> Option<&RtpEvidence> {
+        None
+    }
+    fn delivery_evidence(&self, _event: TransportId) -> Option<&DeliveryEvidence> {
+        None
+    }
+    /// The policy owner recorded this decision independently of the sink.
+    fn live_queue_decision(&self, _event: TransportId) -> Option<&LiveQueueDecision> {
+        None
+    }
+    /// Session-local inputs can trigger a decision or be affected by it
+    /// without ever producing a delivered FrameId.
+    fn live_queue_events(&self, _frame_seq: u64) -> Option<&crate::SnapshotVec<TransportId>> {
+        None
+    }
+    /// Includes the submission and its observed flush outcome, if present.
+    fn delivery_events(&self, _record: FrameId) -> Option<&crate::SnapshotVec<TransportId>> {
         None
     }
     fn backlink_width(&self) -> Option<usize> {
@@ -340,6 +462,14 @@ pub trait ContainerProjection {
     fn initialization(&self, _id: FrameId) -> Option<PacketId> {
         None
     }
+    /// The decoder record used to seed a derived configuration when its
+    /// container did not emit a separate record for that description.
+    fn configuration_base(
+        &self,
+        _configuration: &crate::presentation::Configuration,
+    ) -> Option<std::ops::Range<usize>> {
+        None
+    }
     /// The audible part of an untrimmed packet in the decoder's output
     /// clock. A container can declare a different rate before reconstruction.
     fn audible_samples(&self, _id: FrameId, _output_rate: u32) -> Option<std::ops::Range<usize>> {
@@ -388,6 +518,13 @@ impl AnalysisSession {
             .filter(|frame| frame.payload_range == unit.byte_range)
             .map(|frame| self.sample_ranges(frame))
             .unwrap_or_else(|| std::slice::from_ref(&unit.byte_range))
+    }
+
+    /// Length in the coded unit's own coordinates, excluding packet gaps.
+    pub fn unit_byte_len(&self, unit: &SubUnit) -> Option<usize> {
+        self.unit_ranges(unit)
+            .iter()
+            .try_fold(0usize, |len, range| len.checked_add(range.len()))
     }
 
     pub fn sample_byte_len(&self, frame: &MediaFrame) -> usize {

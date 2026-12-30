@@ -13,7 +13,7 @@ use crate::{
     pipeline::{MediaSinkHandle, SinkReport},
 };
 
-use super::recording::spawn_recording;
+use super::recording::{TrackSelection, recording_start, spawn_recording};
 
 const MAX_PRE_MEDIA_FLV_BYTES: usize = 1024 * 1024;
 
@@ -22,20 +22,70 @@ pub fn spawn_flv_file_sink(
     mode: FlvOutputMode,
     cancel: CancellationToken,
 ) -> MediaSinkHandle {
-    spawn_recording(path, cancel, move |stage, rx, stop| {
-        write_flv(stage.writer()?, rx, mode, &stop)
+    spawn_selected_flv(path, mode, cancel, None)
+}
+
+pub(super) fn spawn_selected_flv(
+    path: PathBuf,
+    mode: FlvOutputMode,
+    cancel: CancellationToken,
+    selection: TrackSelection,
+) -> MediaSinkHandle {
+    spawn_recording(path, cancel, move |stage, mut rx, stop| {
+        let (mut first, tracks) = recording_start(&mut rx, selection);
+        let mux = if tracks.is_some_and(|t| t.audio && t.video) {
+            FlvOutput::for_audio_video()
+        } else {
+            FlvOutput::default()
+        };
+        let rt = tokio::runtime::Handle::current();
+        write_flv_stream(
+            stage.writer()?,
+            mux,
+            |deadline| match deadline {
+                None if first.is_some() => Ok(first.take()),
+                Some(at) if at <= tokio::time::Instant::now() => Err(CompanionTimeout),
+                Some(at) => rt
+                    .block_on(async { tokio::time::timeout_at(at, rx.recv()).await })
+                    .map_err(|_| CompanionTimeout),
+                None => Ok(rx.next()),
+            },
+            mode,
+            &stop,
+        )
     })
 }
 
+struct CompanionTimeout;
+
+#[cfg(test)]
 fn write_flv(
     writer: &mut impl Write,
-    frames: impl IntoIterator<Item = ClientResult<MediaFrame>>,
+    frames: impl IntoIterator<Item = MediaFrame>,
+    mode: FlvOutputMode,
+    stop: &CancellationToken,
+) -> ClientResult<SinkReport> {
+    let mut input = frames.into_iter().map(Ok);
+    write_flv_stream(
+        writer,
+        FlvOutput::default(),
+        |_| Ok(input.next()),
+        mode,
+        stop,
+    )
+}
+
+fn write_flv_stream(
+    writer: &mut impl Write,
+    mut mux_state: FlvOutput,
+    mut receive: impl FnMut(
+        Option<tokio::time::Instant>,
+    ) -> Result<Option<ClientResult<MediaFrame>>, CompanionTimeout>,
     mode: FlvOutputMode,
     stop: &CancellationToken,
 ) -> ClientResult<SinkReport> {
     let mut header_flushed = false;
     let mut pre_media_buf = Vec::new();
-    let mut mux_state = FlvOutput::default();
     let mut frames_consumed = 0u64;
     let mut bytes_written = 0u64;
     let mut skipped = 0u64;
@@ -47,20 +97,30 @@ fn write_flv(
         FlvOutputMode::EnhancedModex => FlvMuxOptions::enhanced(true),
     };
 
-    for frame in frames {
-        let frame = frame?;
-        // Standard mode filters enhanced-only video. Let the muxer reject
-        // codecs that have no FLV representation, even after valid audio.
-        if matches!(mode, FlvOutputMode::Standard)
-            && let Some(codec) = options.unsupported_video(&frame)
-            && FlvMuxOptions::enhanced(false).supports_video(codec)
-        {
-            filtered += 1;
-            continue;
-        }
-        let codec = frame.get_codec_name();
-        let dts_ns = frame.get_decode_timestamp_ns();
-        let tags = match mux_state.push(frame, options) {
+    let mut deadline = None;
+    loop {
+        let next = receive(deadline);
+        let eof = matches!(next, Ok(None));
+        let (batch, dts_ns, codec) = match next {
+            Ok(Some(frame)) => {
+                let frame = frame?;
+                // Standard mode filters enhanced-only video. Let the muxer reject
+                // codecs that have no FLV representation, even after valid audio.
+                if matches!(mode, FlvOutputMode::Standard)
+                    && let Some(codec) = options.unsupported_video(&frame)
+                    && FlvMuxOptions::enhanced(false).supports_video(codec)
+                {
+                    filtered += 1;
+                    continue;
+                }
+                let codec = frame.get_codec_name();
+                let dts_ns = frame.get_decode_timestamp_ns();
+                (mux_state.push(frame, options), dts_ns, codec)
+            }
+            // Script-only input must not create a recording, even at EOF.
+            Ok(None) | Err(CompanionTimeout) => (mux_state.flush_media(), 0, "pending"),
+        };
+        let tags = match batch {
             Err(err @ FlvAdapterError::NaluTooLarge(_)) => {
                 skipped += 1;
                 first_skip.get_or_insert(err);
@@ -79,6 +139,11 @@ fn write_flv(
                 .with_reason(err.diagnostic())
             })?,
         };
+        if mux_state.has_pending_media() {
+            deadline.get_or_insert_with(|| tokio::time::Instant::now() + FlvOutput::COMPANION_WAIT);
+        } else {
+            deadline = None;
+        }
         for (frame, tag) in tags {
             let tag_bytes = tag.encode_to_bytes().ctx(ClientError::FlvFormat, |err| {
                 frame!(
@@ -131,6 +196,9 @@ fn write_flv(
                 frames_consumed += 1;
             }
         }
+        if eof {
+            break;
+        }
     }
 
     if frames_consumed == 0 {
@@ -175,6 +243,9 @@ fn write_flv(
         ..Default::default()
     })
 }
+
+#[cfg(test)]
+mod audio_interop;
 
 #[cfg(test)]
 mod tests {
@@ -287,7 +358,7 @@ mod tests {
         let mut bytes = Vec::new();
         let report = write_flv(
             &mut bytes,
-            frames.into_iter().map(Ok),
+            frames,
             FlvOutputMode::EnhancedModex,
             &CancellationToken::new(),
         )
@@ -321,7 +392,7 @@ mod tests {
         let mut recording = Vec::new();
         let report = write_flv(
             &mut recording,
-            frames.into_iter().map(Ok),
+            frames,
             FlvOutputMode::Standard,
             &CancellationToken::new(),
         )
@@ -414,6 +485,115 @@ mod tests {
         [narrow, oversize, valid]
     }
 
+    #[tokio::test]
+    async fn flv_recording_freezes_negotiated_tracks_after_fallback_before_the_first_frame() {
+        use crate::pipeline::{
+            SinkCompletion,
+            sinks::recording::{FileOutput, publish_recordings},
+        };
+        use client_utils::sink::PlaybackTracks;
+        use flv_adapter::FlvDemuxState;
+        use flv_formats::tag::flv_tag_header::FLVTagType;
+        use tokio_util::bytes::Bytes;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known.flv");
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let stop = CancellationToken::new();
+        let file = FileOutput::plan(&path, None).unwrap();
+        assert!(file.needs_track_selection());
+        let sink = file.spawn(FlvOutputMode::Standard, stop.clone(), Some(rx));
+        tx.send_replace(Some(PlaybackTracks {
+            audio: true,
+            video: true,
+        }));
+        let [avc, _, video] = avc_recording_frames();
+        let mut input = FlvDemuxState::default();
+        let mut frames = vec![avc, video];
+        for (time, data) in [(0, b"\xaf\0\x11\x90".as_slice()), (61, b"\xaf\x01\x01")] {
+            frames.extend(
+                input
+                    .demux_body(FLVTagType::Audio, time, Bytes::from_static(data))
+                    .unwrap(),
+            );
+        }
+        for frame in frames {
+            sink.tx.send(frame).await.unwrap();
+        }
+        drop(sink.tx);
+        let SinkCompletion::Prepared(staged, report) = sink.task.await.unwrap().unwrap() else {
+            panic!("expected recording")
+        };
+        assert_eq!(report.frames_consumed, 2);
+        publish_recordings(vec![staged], &stop).unwrap();
+        let replay = decode(&std::fs::read(path).unwrap());
+        let times: Vec<_> = replay
+            .iter()
+            .filter(|frame| !frame.is_sequence_header())
+            .map(|frame| (frame.is_video(), frame.get_decode_timestamp_ms()))
+            .collect();
+        assert_eq!(times, [(true, 39), (false, 0)]);
+    }
+
+    #[test]
+    fn recording_preserves_late_audio_and_drains_the_first_track_on_eof_or_timeout() {
+        use flv_adapter::FlvDemuxState;
+        use flv_formats::tag::flv_tag_header::FLVTagType;
+        use tokio_util::bytes::Bytes;
+        let audio = |ms, bytes: &'static [u8]| {
+            FlvDemuxState::default()
+                .demux_body(FLVTagType::Audio, ms, Bytes::from_static(bytes))
+                .unwrap()
+                .pop()
+                .unwrap()
+        };
+
+        for action in ["audio", "eof", "timeout"] {
+            let [avc, _, video] = avc_recording_frames();
+            let aac = audio(0, b"\xaf\0\x11\x90");
+            let mut input = [avc, aac, video].into_iter();
+            let mut bytes = Vec::new();
+            let mut end = false;
+            let report = write_flv_stream(
+                &mut bytes,
+                FlvOutput::default(),
+                |deadline| {
+                    if let Some(frame) = input.next() {
+                        assert!(deadline.is_none());
+                        return Ok(Some(Ok(frame)));
+                    }
+                    if end {
+                        assert!(deadline.is_none(), "stale deadline after {action}");
+                        return Ok(None);
+                    }
+                    assert!(deadline.is_some());
+                    end = true;
+                    match action {
+                        "audio" => Ok(Some(Ok(audio(61, b"\xaf\x01\x01")))),
+                        "timeout" => Err(CompanionTimeout),
+                        _ => Ok(None),
+                    }
+                },
+                FlvOutputMode::Standard,
+                &CancellationToken::new(),
+            )
+            .unwrap();
+            let frames = decode(&bytes);
+            let samples: Vec<_> = frames
+                .iter()
+                .filter(|f| !f.is_sequence_header())
+                .map(|f| (f.is_video(), f.get_decode_timestamp_ms()))
+                .collect();
+            if action == "audio" {
+                assert_eq!(samples, [(true, 39), (false, 0)]);
+            } else {
+                assert_eq!(samples, [(true, 0)]);
+            }
+            assert_eq!(report.frames_consumed, samples.len() as u64);
+            assert_eq!(report.bytes_sent, bytes.len() as u64);
+        }
+    }
+
     #[test]
     fn recording_buffers_early_scripts_through_a_skipped_sample() {
         let [config, oversize, first] = avc_recording_frames();
@@ -424,7 +604,7 @@ mod tests {
         let mut bytes = Vec::new();
         let report = write_flv(
             &mut bytes,
-            [script(90), config, script(120), oversize, first].map(Ok),
+            [script(90), config, script(120), oversize, first],
             FlvOutputMode::Standard,
             &CancellationToken::new(),
         )
@@ -456,7 +636,7 @@ mod tests {
         let mut bytes = Vec::new();
         let report = write_flv(
             &mut bytes,
-            [config, first].map(Ok),
+            [config, first],
             FlvOutputMode::Standard,
             &CancellationToken::new(),
         )
@@ -490,7 +670,7 @@ mod tests {
         let write = |frames: Vec<MediaFrame>| {
             write_flv(
                 &mut Vec::new(),
-                frames.into_iter().map(Ok),
+                frames,
                 FlvOutputMode::Enhanced,
                 &CancellationToken::new(),
             )

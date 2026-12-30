@@ -14,7 +14,7 @@ use analyzer_app::{
     AnalysisView, DecodeGen, SessionId, StageDataKind, VideoStep, messages::Notice,
 };
 use analyzer_core::{FrameId, SourceId, TrackId};
-use analyzer_playback::DecodeState;
+use analyzer_playback::{ChannelView, DecodeState, VideoSelection};
 use analyzer_runtime::video_preview::{PreviewCursor, PreviewError, WINDOW};
 use gpui::{App, Context, Entity, RenderImage};
 use rust_i18n::t;
@@ -55,6 +55,41 @@ impl Target {
             anchor: VideoStep::at_selection(&tab.session, frame_id, tab.decode_selection),
         })
     }
+
+    fn pending_rgb(store: &EngineStore) -> Option<Self> {
+        let target = Self::current(store)?;
+        (target.awaiting_rgb(store.active_tab(), store.active_channel_view())
+            && store.active_decode_state().is_none())
+        .then_some(target)
+    }
+
+    fn awaiting_rgb(self, tab: &analyzer_app::SessionState, channel: ChannelView) -> bool {
+        channel == ChannelView::Rgb
+            && (tab.decode_selection == self.anchor.selection
+                || (tab.decode_selection == VideoSelection::Default
+                    && self.anchor.selection.is_record_preview(&tab.session, self.anchor.id)))
+            // A continuation can share the same decode as its first field.
+            && tab.selection.selected_frame == Some(self.anchor.id)
+            && tab.pending_decode_frame == Some(self.anchor.id)
+    }
+}
+
+// Only the viewport may borrow this image while the selected picture is
+// being reconstructed. It carries no native planes or inspection results.
+struct PausedImage {
+    target: Target,
+    image: Arc<RenderImage>,
+}
+
+impl PausedImage {
+    fn current(&self, store: &EngineStore) -> bool {
+        Target::pending_rgb(store) == Some(self.target)
+    }
+
+    fn take_stale(slot: &mut Option<Self>, store: &EngineStore) -> Option<Arc<RenderImage>> {
+        slot.take_if(|paused| !paused.current(store))
+            .map(|paused| paused.image)
+    }
 }
 
 struct Run {
@@ -69,11 +104,31 @@ impl Run {
         !self.stop.load(Ordering::Relaxed)
     }
 
-    fn clear(&mut self, cx: &mut App) {
+    fn stop(
+        &mut self,
+        pending: Option<Target>,
+        release: impl FnOnce(Arc<RenderImage>),
+    ) -> Option<PausedImage> {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(image) = self.image.take() {
-            cx.drop_image(image, None);
+        let image = self.image.take()?;
+        if let Some(target) = pending
+            && target.anchor != self.target.anchor
+            && target.generation > self.target.generation
+            && target
+                == (Target {
+                    anchor: self.shown,
+                    generation: target.generation,
+                    ..self.target
+                })
+        {
+            return Some(PausedImage { target, image });
         }
+        release(image);
+        None
+    }
+
+    fn clear(&mut self, cx: &mut App) {
+        self.stop(None, |image| cx.drop_image(image, None));
     }
 }
 
@@ -81,6 +136,7 @@ pub(crate) struct VideoPreview {
     engine: Entity<EngineStore>,
     // Keep the slot until the background cursor acknowledges cancellation.
     run: Option<Run>,
+    paused: Option<PausedImage>,
 }
 
 fn interval(from: VideoStep, to: VideoStep) -> Duration {
@@ -100,15 +156,35 @@ impl VideoPreview {
                 run.clear(cx);
                 cx.notify();
             }
+            if let Some(image) = PausedImage::take_stale(&mut this.paused, engine.read(cx)) {
+                cx.drop_image(image, None);
+                cx.notify();
+            }
         })
         .detach();
         cx.on_release(|this, cx| {
             if let Some(run) = &mut this.run {
                 run.clear(cx);
             }
+            this.clear_paused(cx);
         })
         .detach();
-        Self { engine, run: None }
+        Self {
+            engine,
+            run: None,
+            paused: None,
+        }
+    }
+
+    fn clear_paused(&mut self, cx: &mut App) {
+        if let Some(paused) = self.paused.take() {
+            cx.drop_image(paused.image, None);
+        }
+    }
+
+    pub(crate) fn paused_image(&self, store: &EngineStore) -> Option<Arc<RenderImage>> {
+        let paused = self.paused.as_ref()?;
+        paused.current(store).then(|| paused.image.clone())
     }
 
     pub(crate) fn shown(&self) -> Option<VideoStep> {
@@ -143,8 +219,7 @@ impl VideoPreview {
             return;
         };
         let (target, shown) = (run.target, run.shown);
-        run.clear(cx);
-        if Target::current(self.engine.read(cx)) == Some(target) {
+        let pending = if Target::current(self.engine.read(cx)) == Some(target) {
             self.engine.update(cx, |store, cx| {
                 if shown != target.anchor
                     && let Some(command) = shown.command(&store.active_tab().session)
@@ -173,9 +248,16 @@ impl VideoPreview {
                     });
                     store.engine.set_status(message, true);
                     cx.notify();
+                    return None;
                 }
-            });
-        }
+                // Selection installs a new generation. Bind to that exact
+                // request, never to the generation from the start of playback.
+                Target::pending_rgb(store)
+            })
+        } else {
+            None
+        };
+        self.paused = run.stop(pending, |image| cx.drop_image(image, None));
         cx.notify();
     }
 
@@ -199,6 +281,7 @@ impl VideoPreview {
             .video_steps(target.track, Some(start))
             .next()
             .map(|_| start);
+        self.clear_paused(cx);
         let stop = Arc::new(AtomicBool::new(false));
         self.run = Some(Run {
             target,
@@ -299,10 +382,246 @@ impl VideoPreview {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use analyzer_app::AppCommand;
+    use analyzer_core::EntityAnchor;
+
+    fn select(store: &mut EngineStore, frame: FrameId) {
+        store
+            .engine
+            .reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(frame)));
+    }
+
+    fn playback() -> (EngineStore, Run) {
+        playing_from(
+            "v.ivf",
+            include_bytes!("../../../decode/tests/vp8.ivf"),
+            FrameId(0),
+        )
+    }
+
+    fn playing_from(name: &str, bytes: &'static [u8], start: FrameId) -> (EngineStore, Run) {
+        let session = analyzer_inputs::Inputs::from_bytes(name, bytes.into(), None).unwrap();
+        let mut store = EngineStore::new(vec![(
+            "video".into(),
+            None,
+            analyzer_app::PreparedSession::new(session),
+        )]);
+        select(&mut store, start);
+        store.engine.active_tab_mut().analysis_view = AnalysisView::Video;
+        let target = Target::current(&store).unwrap();
+        let tab = store.active_tab();
+        let start = target.anchor;
+        let shown = tab
+            .video_steps(target.track, Some(start))
+            .next()
+            .or_else(|| tab.video_steps(target.track, None).next())
+            .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut cursor = PreviewCursor::new(
+            analyzer_decode::playback(),
+            store.active_tab().session.clone(),
+        );
+        let image = cursor.picture(shown, &[], &stop).unwrap();
+        (
+            store,
+            Run {
+                target,
+                shown,
+                image: Some(render_image(image)),
+                stop,
+            },
+        )
+    }
+
+    fn pause(store: &mut EngineStore, run: &mut Run) -> PausedImage {
+        select(store, run.shown.id);
+        run.stop(Target::pending_rgb(store), |_| {
+            panic!("released before analysis")
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn pause_keeps_only_the_display_image_for_the_new_pending_selection() {
+        let (mut store, mut run) = playback();
+        let image = Arc::downgrade(run.image.as_ref().unwrap());
+        let paused = pause(&mut store, &mut run);
+        assert!(paused.current(&store));
+        assert!(!run.active());
+        assert!(run.image.is_none());
+        assert_eq!(paused.target.anchor, run.shown);
+        assert_ne!(paused.target.generation, run.target.generation);
+        assert!(Arc::ptr_eq(&image.upgrade().unwrap(), &paused.image));
+        assert!(store.active_decode_state().is_none());
+        assert!(store.active_render_image().is_none());
+        assert!(store.active_histogram().is_none());
+        assert!(store.active_reference_usage().is_none());
+        assert!(!store.active_display_only());
+        // The asynchronous worker can acknowledge cancellation after pause.
+        assert!(run.stop(None, |_| panic!("released twice")).is_none());
+        drop(paused);
+        assert!(image.upgrade().is_none());
+    }
+
+    #[test]
+    fn stale_generation_cannot_replace_or_resurrect_the_paused_image() {
+        let (mut store, mut run) = playback();
+        let paused = pause(&mut store, &mut run);
+        let stale = analyzer_app::DecodeSummary {
+            session_id: paused.target.session,
+            frame_id: paused.target.anchor.id,
+            decode_gen: run.target.generation,
+            width: 0,
+            height: 0,
+            corrupted: true,
+            error: Some("late error".into()),
+        };
+        assert!(!store.engine.active_tab_mut().apply_decode_summary(stale));
+        assert!(paused.current(&store));
+        select(&mut store, FrameId(2));
+        assert!(!paused.current(&store));
+        select(&mut store, paused.target.anchor.id);
+        assert!(Target::pending_rgb(&store).is_some());
+        assert!(!paused.current(&store));
+    }
+
+    #[test]
+    fn selecting_a_continuation_invalidates_the_image_even_with_the_same_decode() {
+        let (mut store, mut run) = playing_from(
+            "fields.mp4",
+            include_bytes!("../../../decode/tests/paff-samples.mp4"),
+            FrameId(13),
+        );
+        let paused = pause(&mut store, &mut run);
+        select(&mut store, FrameId(2));
+        assert_eq!(
+            store.active_tab().selection.selected_frame,
+            Some(FrameId(2))
+        );
+        assert_eq!(
+            store.active_tab().pending_decode_frame,
+            Some(paused.target.anchor.id)
+        );
+        assert!(Target::current(&store) == Some(paused.target));
+        assert!(!paused.current(&store));
+    }
+
+    #[test]
+    fn pending_image_is_scoped_to_one_default_rgb_view() {
+        let (mut store, mut run) = playback();
+        let paused = pause(&mut store, &mut run);
+        assert!(
+            !paused
+                .target
+                .awaiting_rgb(store.active_tab(), ChannelView::LumaY)
+        );
+        let selection = store.active_tab().decode_selection;
+        store.engine.active_tab_mut().decode_selection =
+            VideoSelection::Action(analyzer_core::presentation::DecodeActionId(0));
+        assert!(!paused.current(&store));
+        store.engine.active_tab_mut().decode_selection = selection;
+        store.engine.active_tab_mut().video_focus.comparison = Some(
+            analyzer_app::VideoComparison::Pinned(analyzer_app::VideoPin {
+                frame: FrameId(0),
+                selection: VideoSelection::Default,
+            }),
+        );
+        assert!(!paused.current(&store));
+        store.engine.active_tab_mut().video_focus.comparison = None;
+        Arc::make_mut(&mut store.engine.active_tab_mut().session).revision += 1;
+        assert!(!paused.current(&store));
+    }
+
+    #[test]
+    fn cancelled_or_mismatched_pause_releases_once() {
+        let (mut store, run) = playback();
+        select(&mut store, run.shown.id);
+        let target = Target::pending_rgb(&store).unwrap();
+        for pending in [
+            None,
+            Some(Target {
+                session: SessionId(target.session.0 + 1),
+                ..target
+            }),
+            Some(Target {
+                source: SourceId::allocate(),
+                ..target
+            }),
+            Some(Target {
+                revision: target.revision + 1,
+                ..target
+            }),
+            Some(Target {
+                generation: run.target.generation,
+                ..target
+            }),
+            Some(Target {
+                track: TrackId(target.track.0 + 1),
+                ..target
+            }),
+            Some(Target {
+                anchor: VideoStep::at_record(&store.active_tab().session, FrameId(2)),
+                ..target
+            }),
+        ] {
+            let mut run = Run {
+                image: run.image.clone(),
+                stop: Arc::default(),
+                ..run
+            };
+            let mut releases = 0;
+            assert!(run.stop(pending, |_| releases += 1).is_none());
+            assert!(run.stop(None, |_| releases += 1).is_none());
+            assert_eq!(releases, 1);
+        }
+        // Pause before the first picture arrived has no image to transfer.
+        let mut run = Run { image: None, ..run };
+        assert!(
+            run.stop(Some(target), |_| panic!("nothing to release"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn native_completion_or_failure_ends_the_preview() {
+        use analyzer_runtime::decode::{DecodeKey, DecodeMode, DecodeOutput, DecodeQueue};
+        for (decoder, failed) in [
+            (analyzer_decode::playback(), false),
+            (analyzer_playback::Playback::default(), true),
+        ] {
+            let (mut store, mut run) = playback();
+            let paused = pause(&mut store, &mut run);
+            let key = DecodeKey {
+                selection: store.active_tab().decode_selection,
+                session_id: paused.target.session,
+                frame_id: paused.target.anchor.id,
+                decode_gen: paused.target.generation,
+                mode: DecodeMode::Video(ChannelView::Rgb),
+            };
+            let mut queue = DecodeQueue::new(decoder);
+            queue.enqueue(key, store.active_tab().session.clone(), None);
+            let done = queue.next_job(key.session_id).unwrap().run();
+            let Some(DecodeOutput::Video(rendered)) = queue.finish(done) else {
+                panic!("expected video result")
+            };
+            let summary = rendered.summary();
+            assert_eq!(summary.error.is_some(), failed);
+            let image = Arc::downgrade(&paused.image);
+            let mut slot = Some(paused);
+            assert!(PausedImage::take_stale(&mut slot, &store).is_none());
+            assert!(store.engine.active_tab_mut().apply_decode_summary(summary));
+            assert!(!slot.as_ref().unwrap().current(&store));
+            let retired = PausedImage::take_stale(&mut slot, &store).unwrap();
+            assert!(Arc::ptr_eq(&image.upgrade().unwrap(), &retired));
+            drop(retired);
+            assert!(image.upgrade().is_none());
+            assert!(PausedImage::take_stale(&mut slot, &store).is_none());
+        }
+    }
 
     #[test]
     fn av2_preview_pause_commits_the_exact_display_in_a_shared_trigger() {
-        use analyzer_app::{AppCommand, PreparedSession};
+        use analyzer_app::PreparedSession;
         use analyzer_core::presentation::DisplayEventId;
 
         let bytes = include_bytes!("../../../inputs/tests/svt-av2.ivf");
@@ -328,6 +647,8 @@ mod tests {
         store.engine.reduce(commit);
         let paused = Target::current(&store).unwrap();
         assert_eq!(paused.anchor, shown);
+        assert!(paused.awaiting_rgb(store.active_tab(), ChannelView::Rgb));
+        assert!(!start.awaiting_rgb(store.active_tab(), ChannelView::Rgb));
         assert_ne!(paused.generation, start.generation);
         store.engine.reduce(AppCommand::NavigateBack);
         assert_eq!(Target::current(&store).unwrap().anchor, start.anchor);

@@ -7,7 +7,7 @@ use std::{fmt, str::FromStr};
 use wire_codec::{
     DelimitedFields, FieldSpec, InspectLabel, StructSchema, TextCursor, TextFieldError,
     TextInspect, WireSchema,
-    cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
+    cicp::{CicpColorPrimaries, CicpMatrixCoefficientsV4, CicpTransferCharacteristics},
 };
 
 #[cfg(feature = "av2")]
@@ -28,14 +28,23 @@ const EQUALS: char = '=';
 #[wire_transient(dot, doc = "Period separating two decimal code points.")]
 pub struct CodecColour {
     /// Chromaticity coordinates of the primaries.
-    #[wire(reference(spec = media_standards::H273_V4, role = semantics, clause = "8.1"))]
+    #[wire(
+        values = wire_codec::cicp::CicpColorPrimariesV4,
+        reference(spec = media_standards::H273_V4, role = semantics, clause = "8.1"),
+    )]
     pub colour_primaries: CicpColorPrimaries,
     /// Opto-electronic transfer characteristics.
-    #[wire(reference(spec = media_standards::H273_V4, role = semantics, clause = "8.2"))]
+    #[wire(
+        values = wire_codec::cicp::CicpTransferCharacteristicsV4,
+        reference(spec = media_standards::H273_V4, role = semantics, clause = "8.2"),
+    )]
     pub transfer_characteristics: CicpTransferCharacteristics,
     /// Matrix coefficients converting between colour representations.
-    #[wire(reference(spec = media_standards::H273_V4, role = semantics, clause = "8.3"))]
-    pub matrix_coefficients: CicpMatrixCoefficients,
+    #[wire(
+        values = wire_codec::cicp::CicpMatrixCoefficientsV4,
+        reference(spec = media_standards::H273_V4, role = semantics, clause = "8.3"),
+    )]
+    pub matrix_coefficients: CicpMatrixCoefficientsV4,
 }
 
 impl CodecColour {
@@ -48,7 +57,7 @@ impl CodecColour {
             )
             && !matches!(
                 self.matrix_coefficients,
-                CicpMatrixCoefficients::FutureReserved(_)
+                CicpMatrixCoefficientsV4::FutureReserved(_)
             )
     }
 }

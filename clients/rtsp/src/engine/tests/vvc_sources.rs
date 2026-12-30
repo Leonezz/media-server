@@ -89,10 +89,16 @@ fn consecutive_source_switches_keep_the_ordered_au_with_or_without_bye_in_one_re
         engine.feed_inbound(now, &wire);
         let mut frames = Vec::new();
         let mut read = |engine: &mut RtspClientEngine, tap: &mut MemoryTap| {
-            while let Some(event) = engine.step(now, tap).unwrap() {
-                if let RtspClientEvent::MediaFrame(item) = event {
-                    frames.push(item.frame);
+            loop {
+                while let Some(event) = engine.step(now, tap).unwrap() {
+                    if let RtspClientEvent::MediaFrame(item) = event {
+                        frames.push(item.frame);
+                    }
                 }
+                let Some(index) = engine.pending_ingest() else {
+                    break;
+                };
+                engine.poll_ingest_track(now, index, tap).unwrap();
             }
             frames.iter().filter(|f| f.is_video_key_frame()).count()
         };
@@ -193,21 +199,14 @@ fn vvc_opus_engine(now: Instant, don: bool) -> RtspClientEngine {
     } else {
         ""
     };
-    let mut engine = play_engine_with_sdp(
+    play_engine_with_sdp(
         now,
         &format!(
             "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=av\r\nt=0 0\r\n\
         m=video 0 RTP/AVP 108\r\na=rtpmap:108 H266/90000\r\n{fmtp}a=control:track1\r\n\
         m=audio 0 RTP/AVP 111\r\na=rtpmap:111 opus/48000/2\r\na=control:track2\r\n"
         ),
-    );
-    let setup = RtspResponse::builder(RtspStatus::OK)
-        .header(RtspHeader::Transport, "RTP/AVP/TCP;unicast;interleaved=2-3")
-        .unwrap()
-        .build()
-        .unwrap();
-    engine.commit_track_setup(now, 1, &setup).unwrap();
-    engine
+    )
 }
 
 fn opus_packet(i: u16) -> Bytes {
@@ -228,7 +227,7 @@ fn missing_vvc_preserves_fast_start_backpressure_and_original_audio_evidence() {
     let now = Instant::now();
     let mut engine = vvc_opus_engine(now, false);
     let mut tap = MemoryTap::new();
-    // Span more timestamps than the per-track lineage history.
+    // Keep the first packet identities through a full audio startup prefix.
     for i in 0..40 {
         engine
             .process_inbound_track_packet(
@@ -425,6 +424,7 @@ fn explicit_teardown_discards_the_wait_without_assigning_a_frame_sequence() {
     assert!(engine.interleave.poll_timeout().is_none());
     assert_eq!(engine.frames_received(), before);
     assert_eq!(lineage(&tap).1.len() as u64, before);
+    assert_eq!(engine.tap_seq.frame_cursor(), before);
 }
 
 #[test]
@@ -469,4 +469,49 @@ fn vvc_bye_and_repeated_eof_keep_audio_behind_unfinished_don_batches() {
         }
     }
     assert_eq!(delivered, [120, 70]);
+}
+
+#[test]
+fn rtcp_translates_vvc_and_opus_before_dts_interleave_and_lineage_delivery() {
+    use client_utils::sink::RtpSync;
+    let now = Instant::now();
+    let mut play = SyncPlayback {
+        engine: vvc_opus_engine(now, false),
+        now,
+        ntp_seconds: 10,
+        sequence: [0; 2],
+    };
+    play.engine.start_playout();
+    play.report(0, 123, 0, "av", false);
+    play.report(1, 124, 6_000, "av", false);
+    let mut tap = MemoryTap::new();
+    let key = VvcRtpPayload::Aggregation(vtm_nals()[..7].to_vec());
+    let video = vvc_trace_packet(123, 0, 0, true, None, key);
+    for (index, packet) in [(0, video), (1, opus_packet(0))] {
+        play.engine
+            .process_inbound_track_packet(now, index, false, packet, &mut tap)
+            .unwrap();
+    }
+    assert_eq!(
+        play.engine.playout.sync(),
+        Some(RtpSync::Aligned {
+            audio_minus_video_ns: -125_000_000
+        })
+    );
+    assert!(play.engine.finish_ingest(now, &mut tap));
+    assert_eq!(play.samples(), [(false, 0), (true, 125_000_000)]);
+    let (packets, evidence) = lineage(&tap);
+    assert_eq!(packets.len(), 2);
+    let samples: Vec<_> = play
+        .engine
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            RtspClientEvent::MediaFrame(f) if !f.frame.is_sequence_header() => {
+                Some(evidence[f.frame_seq as usize].as_slice())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(samples, [&packets[1..], &packets[..1]]);
 }

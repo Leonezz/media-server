@@ -1,4 +1,5 @@
 import { belongsToPublication } from '../../domains/association.ts';
+import { SEGMENT_PLAYBACK } from '../../core/media/media-request.ts';
 import { deliveryFailures, domainFor, projectNode } from '../../domains/telemetry.ts';
 import { formatBytes } from '../../lib/utils.ts';
 import type {
@@ -18,20 +19,21 @@ export function protocolActivity(
     node.meta.kind === kind && node.lifecycle.state === 'active' &&
     belongsToPublication(node, stream));
 
-  if (hint === 'hls_play' || hint === 'dash_play') {
-    const protocol = hint === 'hls_play' ? 'hls' : 'dash';
-    const windows = matching('cmaf_packager_session');
+  const player = Object.entries(SEGMENT_PLAYBACK).find(([id]) => hint === `${id}_play`)?.[1];
+  if (player) {
+    const windows = matching('cmaf_packager_session').filter(node =>
+      ((node.snapshot as CmafPackagerSnapshot).segment_format ?? 'cmaf') === player.format);
     if (!windows.length) return null;
     let requests = 0, bytes = 0, errors = 0, failures = 0, completed = 0;
     for (const node of windows) {
-      const d = (node.snapshot as CmafPackagerSnapshot).delivery[protocol];
+      const d = (node.snapshot as CmafPackagerSnapshot).delivery[player.delivery];
       requests += d.requests;
       bytes += d.body_bytes;
       errors += d.request_errors;
       failures += deliveryFailures(d);
       completed += d.completed;
     }
-    return `${protocol.toUpperCase()} · ${windows.length} 个活跃窗口累计 ${requests} 次请求 · 正文完成 ${completed} · ${formatBytes(bytes)} · 状态错误 ${errors} · 失败及超时 ${failures}`;
+    return `${player.label} · ${windows.length} 个活跃窗口累计 ${requests} 次请求 · 正文完成 ${completed} · ${formatBytes(bytes)} · 状态错误 ${errors} · 失败及超时 ${failures}`;
   }
   if (hint === 'httpfmp4_play') {
     const pulls = matching('httpfmp4_session').map(n => n.snapshot as HttpFmp4SessionSnapshot);

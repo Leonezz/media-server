@@ -26,7 +26,7 @@ pub mod ivf;
 pub mod matroska;
 pub mod moq;
 pub mod mp4;
-mod mpeg;
+pub(crate) mod mpeg;
 pub mod mpegps;
 pub mod mpegts;
 pub mod ogg;
@@ -155,6 +155,11 @@ pub struct ContainerConfigs {
     pub(crate) audio_configs: imbl::HashMap<FrameId, crate::audio::IndexedAudioConfig>,
     pub(crate) matroska: matroska::Records,
     pub(crate) loc_packets: imbl::HashMap<crate::TransportId, crate::PacketId>,
+    pub(crate) rtp_evidence: imbl::HashMap<crate::TransportId, crate::RtpEvidence>,
+    pub(crate) rtp_parameters: crate::index::parameters::rtp::RtpRecords,
+    pub(crate) local_delivery: imbl::HashMap<crate::TransportId, LocalDelivery>,
+    pub(crate) live_queue_events: imbl::HashMap<u64, crate::SnapshotVec<crate::TransportId>>,
+    pub(crate) delivery_events: imbl::HashMap<FrameId, crate::SnapshotVec<crate::TransportId>>,
     pub(crate) ogg: ogg::Records,
     pub(crate) ivf: ivf::IvfRecords,
     pub(crate) mp4: mp4::Mp4Records,
@@ -172,6 +177,8 @@ pub(crate) enum RecordOutput {
     Suppress,
     /// The composition time of the sample is absent from the movie timeline.
     ExcludeClock,
+    /// A suppressed physical observation with neither decoding nor presentation time.
+    Untimed,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -195,7 +202,72 @@ impl RecordMetadata {
     }
 }
 
+/// One local transport event is either a queue decision or a sink receipt.
+/// Their reverse indexes use distinct identities, including for a replay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalDelivery {
+    Queue(crate::LiveQueueDecision),
+    Sink(crate::DeliveryEvidence),
+}
+
+#[derive(Debug, Clone, Copy, thiserror::Error, PartialEq, Eq)]
+#[error("transport event {0:?} already has different local delivery evidence")]
+pub struct DeliveryConflict(pub crate::TransportId);
+
 impl ContainerConfigs {
+    /// Only the first registration adds reverse links. Repeating that exact
+    /// evidence is idempotent, and a conflict leaves all indexes unchanged.
+    pub fn record_local_delivery(
+        &mut self,
+        event: crate::TransportId,
+        evidence: LocalDelivery,
+    ) -> Result<(), DeliveryConflict> {
+        use imbl::hashmap::Entry;
+
+        match self.local_delivery.entry(event) {
+            Entry::Occupied(entry) if *entry.get() == evidence => Ok(()),
+            Entry::Occupied(_) => Err(DeliveryConflict(event)),
+            Entry::Vacant(entry) => {
+                match entry.insert(evidence) {
+                    LocalDelivery::Queue(decision) => {
+                        for seq in decision.related_frames() {
+                            self.live_queue_events.entry(seq).or_default().push(event);
+                        }
+                    }
+                    LocalDelivery::Sink(receipt) => {
+                        if let Some(record) = receipt.record {
+                            self.delivery_events.entry(record).or_default().push(event);
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn record_rtp_evidence(
+        &mut self,
+        record: crate::TransportId,
+        evidence: crate::RtpEvidence,
+    ) {
+        self.rtp_evidence.insert(record, evidence);
+    }
+
+    /// Resolve a late datagram only through the original capture unit.
+    pub fn link_rtp_packet(
+        &mut self,
+        record: crate::TransportId,
+        unit: u64,
+        packet: crate::PacketId,
+    ) {
+        if let Some(evidence) = self.rtp_evidence.get_mut(&record)
+            && evidence.unit == unit
+            && evidence.packet_id.is_none()
+        {
+            evidence.packet_id = Some(packet);
+        }
+    }
+
     pub(crate) fn metadata(&self, id: FrameId) -> RecordMetadata {
         self.project
             .and_then(|lookup| lookup(self, id))
@@ -355,6 +427,7 @@ fn avc_nalu_label(ty: NALUType, len: usize) -> String {
 pub(crate) struct NaluSample {
     pub damaged: bool,
     pub hevc: HevcAccessUnitHeaders,
+    pub hevc_base_vcl: Option<SubUnitId>,
     pub failures: analyzer_core::LengthFailures,
 }
 
@@ -376,6 +449,9 @@ impl NaluSample {
             let header = match HevcNaluHeader::from_prefix(bytes) {
                 Ok(header) => {
                     self.hevc.observe(header);
+                    if self.hevc.base_vcl().is_some() {
+                        self.hevc_base_vcl.get_or_insert(id);
+                    }
                     Some(header)
                 }
                 Err(_) => {
@@ -459,8 +535,10 @@ impl SampleFraming for crate::AnalysisSession {
     /// Width of the NAL length prefix in this coded sample. Parameter sets in
     /// configuration records have their own lengths, independent of this width.
     fn sample_nalu_length_size(&self, id: FrameId) -> Option<u8> {
+        if let Some(binding) = self.framing().and_then(|index| index.widths.binding(id)) {
+            return Some(binding.state.value);
+        }
         match self.format {
-            crate::formats::FLV => Some(self.framing()?.widths.binding(id)?.state.value),
             // A failed payload still uses the width of its validated
             // description. Configuration records have no sample clock.
             crate::formats::MATROSKA => {
@@ -477,7 +555,9 @@ impl SampleFraming for crate::AnalysisSession {
     /// independent of the active inspector and of the size of a coded picture.
     /// A damaged sample or incomplete prefix alone is not evidence of a short NAL.
     fn truncated_nalu_size(&self, id: FrameId) -> Option<(u64, usize)> {
-        if let Some(index) = self.framing() {
+        if let Some(index) = self.framing()
+            && index.widths.binding(id).is_some()
+        {
             let analyzer_core::LengthFailure::ShortPayload {
                 declared,
                 available,

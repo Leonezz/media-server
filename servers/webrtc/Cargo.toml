@@ -24,8 +24,9 @@ uuid = { workspace = true, features = ["v4"] }
 
 yams-net = { workspace = true }
 codec-common = { workspace = true }
+media-core = { workspace = true }
 observability = { workspace = true }
-rtp-adapter = { workspace = true }
+rtp-adapter = { workspace = true, features = ["opus-red"] }
 rtp-formats = { workspace = true, features = ["codecs"] }
 rtp-session = { workspace = true }
 sdp-formats = { workspace = true }
@@ -45,7 +46,6 @@ wire-codec = { workspace = true, features = ["framed"] }
 yams-diagnostics = { workspace = true, features = ["test-support"] }
 tracing-subscriber = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
-media-core = { workspace = true }
 stream-center = { workspace = true, features = ["test-support"] }
 codec-aac = { workspace = true }
 webrtc-signaling = { workspace=true, features=["test-support"] }

@@ -301,7 +301,7 @@ impl VvcAnnexB {
                     prefix,
                     VvcCodecError::AnnexB {
                         offset: zeros,
-                        reason: "expected a start code",
+                        reason: VvcCodecError::EXPECTED_START_CODE,
                     },
                 ))
             });
@@ -334,7 +334,7 @@ impl VvcAnnexB {
                     if nal_range.is_empty() {
                         return Err(VvcCodecError::AnnexB {
                             offset: nal_range.start,
-                            reason: "empty NAL unit",
+                            reason: VvcCodecError::EMPTY_NAL_UNIT,
                         });
                     }
                     let parsed = c
@@ -362,7 +362,7 @@ impl VvcAnnexB {
                     BitPos::new((base + offset) as u32, 0),
                     VvcCodecError::AnnexB {
                         offset,
-                        reason: "missing required zero_byte",
+                        reason: VvcCodecError::MISSING_REQUIRED_ZERO_BYTE,
                     },
                 ));
             }

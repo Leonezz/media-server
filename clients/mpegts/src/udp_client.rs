@@ -166,6 +166,7 @@ impl<T: WireTap> UdpTsClient<T> {
             self.config.rtp_gap_wait,
             demux_cfg,
         );
+        rtp_bridge.demux_mut().set_parameter_tracing(T::ENABLED);
         let mut rtp_pkt_units = TapMpegTsPackets::default();
         let mut rtp_packets_seen = 0u64;
         let mut rtp_raw_inband: Vec<bool> = Vec::with_capacity(16);

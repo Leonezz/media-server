@@ -214,7 +214,7 @@ impl<'a> EvidenceFields<'a> {
                 if let Some(previous) = self
                     .session
                     .framing()
-                    .and_then(|index| index.widths.declaration(change.before.origin))
+                    .and_then(|index| index.widths.declaration(change.before?.origin))
                 {
                     self.request(
                         previous.record,

@@ -457,6 +457,41 @@ fn vvc_capabilities_distinguish_the_producer_from_the_default_preview() {
 }
 
 #[test]
+fn packet_inspection_binds_the_prefix_to_its_enclosing_sample() {
+    // The mdat's first frame and the sample at this offset are different.
+    for (file, offset, length) in [
+        ("../display-source/tests/support/hlg-main10.mp4", 209, 85),
+        ("../decode/tests/paff-samples.mp4", 868, 561),
+    ] {
+        let inspect = |selector| {
+            let result = report(&[
+                "inspect",
+                file,
+                selector,
+                "2",
+                "--layer",
+                "container",
+                "--offset",
+                &offset.to_string(),
+                "--explain",
+            ]);
+            let row = &result["data"]["rows"][0];
+            assert_eq!(
+                row["span"]["media_bits"],
+                json!([offset * 8, (offset + 4) * 8])
+            );
+            assert_eq!(row["value"], length);
+            row["explanation"]["prefix_width"].clone()
+        };
+        let expected = inspect("--record");
+        assert_eq!(expected["value"], 4);
+        assert_eq!(expected["origin"]["kind"], "description");
+        assert_eq!(expected["origin"]["id"]["entry"], 1);
+        assert_eq!(inspect("--packet"), expected);
+    }
+}
+
+#[test]
 fn vvc_default_preview_reports_the_last_display_clock_instead_of_the_release_pts() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("reordered.ts");
@@ -1079,6 +1114,7 @@ fn explanations_follow_the_declaring_schema_across_mounts_and_pages() {
     assert_eq!(explained["coverage"], plain["coverage"]);
     let definition = &rows[0]["explanation"];
     assert!(definition["key"].as_str().unwrap().ends_with(".slice_type"));
+    assert_eq!(definition["value_domain"], "Code");
     assert!(definition["owner"].is_string() && definition["summary"].is_string());
     let sources = definition["sources"].as_array().unwrap();
     assert!(sources.iter().any(|s| s["document"] == "ITU-T H.264"
@@ -1157,9 +1193,39 @@ fn equal_field_names_do_not_transfer_the_sample_width_to_configuration_arrays() 
     let sample = lengths("11");
     let prefix = &sample["data"]["rows"][0];
     assert_eq!(prefix["span"]["effective_bits"], 32);
+    assert_eq!(prefix["explanation"]["value_domain"], "Numeric");
     let width = &prefix["explanation"]["prefix_width"];
     assert_eq!(width["value"], 4);
     assert_eq!(width["origin"]["record"], 1);
+    let bound = &prefix["explanation"]["length_bound"];
+    assert_eq!(bound["prefix"]["node"], prefix["node"]);
+    assert_eq!(bound["prefix"]["span"], prefix["span"]);
+    assert_eq!(bound["declared_bytes"], 64);
+    assert_eq!(bound["available_bytes"], 4);
+    assert_eq!(bound["progress"], json!({"kind":"short_by","bytes":60}));
+    assert_eq!(bound["payload"]["status"], "Truncated");
+    assert_eq!(
+        bound["payload"]["span"]["media_bits"],
+        json!([21656, 21688])
+    );
+    let payload = report(&[
+        "inspect",
+        "--demo",
+        "--record",
+        "11",
+        "--layer",
+        "frame",
+        "--path",
+        "nalu",
+        "--limit",
+        "1",
+        "--explain",
+    ]);
+    let row = &payload["data"]["rows"][0];
+    assert_eq!(row["node"], bound["payload"]["node"]);
+    assert_eq!(row["tree"], bound["tree"]);
+    assert_eq!(row["explanation"]["length_bound"], *bound);
+    assert!(row["explanation"].get("prefix_width").is_none());
     let arrays = config["data"]["rows"].as_array().unwrap();
     assert_eq!(arrays.len(), 2);
     for length in arrays {
@@ -1310,6 +1376,15 @@ mod flv_evidence {
     const AUDIO: (u8, u8) = (0x04, 8);
 
     fn explain(
+        envelope: (u8, u8),
+        tags: &[(u32, &[u8])],
+        selector: &[&str],
+        expected_exit: i32,
+    ) -> Value {
+        explain_report(envelope, tags, selector, expected_exit)["data"].take()
+    }
+
+    fn explain_report(
         (flags, kind): (u8, u8),
         tags: &[(u32, &[u8])],
         selector: &[&str],
@@ -1338,9 +1413,9 @@ mod flv_evidence {
             "--require-complete",
         ];
         args.extend_from_slice(selector);
-        let mut result = json_status(&args, expected_exit);
+        let result = json_status(&args, expected_exit);
         assert_eq!(result["coverage"]["complete"], expected_exit == 0);
-        result["data"].take()
+        result
     }
 
     #[test]
@@ -1356,15 +1431,48 @@ mod flv_evidence {
         for second in [0, 33] {
             let mut body = b"\xa6\x11avc1\x01\0\0\x05\0\0\0\x09\xf0\x02\0\0\x05\0\0".to_vec();
             body.extend_from_slice(&[second, 0x09, 0xf0]);
-            let data = explain(VIDEO, &[(100, &body)], &selector, 0);
+            // The FLV header identifies both offsets. Its two nonempty
+            // track payloads remain opaque even under a narrower path filter.
+            let report = explain_report(VIDEO, &[(100, &body)], &selector, 5);
+            assert_eq!(
+                report["diagnostics"],
+                json!([{"code":"opaque_payload","tree":0}])
+            );
+            let data = &report["data"];
+            assert_eq!(data["trees"][0]["root_ok"], true);
+            assert_eq!(data["trees"][0]["opaque_ranges"], 2);
+            assert_eq!(data["trees"][0]["diagnostic_count"], 0);
             let rows = data["rows"].as_array().unwrap();
             assert_eq!(rows.len(), 2);
-            for (row, offset) in rows.iter().zip([0, second]) {
+            for (i, (row, offset)) in rows.iter().zip([0, second]).enumerate() {
+                assert!(
+                    row["path"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with(&format!("track[{i}].track_data.composition_time"))
+                );
+                assert_eq!(row["opaque"], false);
+                assert_eq!(row["span"]["effective_bits"], 24);
                 assert_eq!(row["value"], offset);
                 assert!(row["explanation"]["summary"].is_string());
                 assert!(row["explanation"].get("clock").is_none());
             }
         }
+        // Each track contains just its three-byte offset. An empty range
+        // contributes no unknown bits and must not cause a partial result.
+        let offsets_only = explain(
+            VIDEO,
+            &[(100, b"\xa6\x11avc1\x01\0\0\x03\0\0\0\x02\0\0\x03\0\0\x21")],
+            &selector,
+            0,
+        );
+        assert_eq!(offsets_only["trees"][0]["opaque_ranges"], 0);
+        assert_eq!(offsets_only["rows"][1]["value"], 33);
+        assert!(
+            offsets_only["rows"][1]["explanation"]
+                .get("clock")
+                .is_none()
+        );
         let single = explain(
             VIDEO,
             &[(100, b"\xa1avc1\0\0\0\0\0\0\x02\x09\xf0")],

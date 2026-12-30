@@ -54,11 +54,7 @@ impl RtspTargetUrl {
             }
         };
 
-        let host = parsed
-            .host_str()
-            .filter(|h| !h.is_empty())
-            .map(|h| h.trim_start_matches('[').trim_end_matches(']'))
-            .filter(|h| !h.is_empty())
+        let host = client_utils::host::url_dial_host(&parsed)
             .ok_or_else(|| RtspClientError::InvalidUrl("missing host".into()))?
             .to_owned();
         let default_port = if is_tls {
@@ -305,6 +301,25 @@ mod tests {
                 .parse()
                 .unwrap()
         ));
+    }
+
+    #[test]
+    fn ipv6_dial_address_and_control_authority_have_distinct_forms() {
+        let plain = RtspTargetUrl::parse("rtsp://[::1]:8554/live/cam").unwrap();
+        assert_eq!(plain.host(), "::1");
+        assert_eq!(plain.port(), 8554);
+        let track: RtspSDPControl = "trackID=0".parse().unwrap();
+        assert_eq!(
+            resolve_rtsp_control_url(plain.request_uri(), Some(&track))
+                .unwrap()
+                .as_str(),
+            "rtsp://[::1]:8554/live/cam/trackID=0"
+        );
+        let tls = RtspTargetUrl::parse("rtsps://viewer:pw@[2001:db8::a]/live/cam").unwrap();
+        assert!(tls.is_tls());
+        assert_eq!(tls.host(), "2001:db8::a");
+        assert_eq!(tls.port(), DEFAULT_RTSPS_PORT);
+        assert_eq!(tls.request_uri().as_str(), "rtsps://[2001:db8::a]/live/cam");
     }
 
     #[test]

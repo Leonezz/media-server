@@ -141,7 +141,7 @@ async fn offer_handoff_preserves_first_object_overrides_and_original_end_times()
         quiet(&mut viewer);
         router.offer_accepted(reader);
         assert!(
-            matches!(next(&mut viewer), Action::Live(id, Live::Object(obj, _, _, _, Some(deadline)))
+            matches!(next(&mut viewer), Action::Live(id, Live::Object(obj, _, _, _, ForwardingDeadlines { finish_by: Some(deadline), .. }))
             if id == reader.id && obj.location == location(1) && deadline == header + Duration::from_millis(15))
         );
         let expected = reset
@@ -282,12 +282,18 @@ async fn offer_handoff_reservations_do_not_crowd_out_active_traffic_or_cancellat
         router.receive(source, object(index, 1));
     }
     for _ in 0..OUTBOX / 2 {
-        assert!(router.send(viewer.id, Action::Resume(RequestId(2))));
+        assert!(router.send(
+            viewer.id,
+            Action::UpstreamUpdate(RequestId(2), UpstreamUpdate::Resume(None))
+        ));
     }
     router.receive(source, object(OUTBOX as u64 / 2, 1));
     assert!(!viewer.stop.is_cancelled());
     for _ in 0..OUTBOX / 2 {
-        assert!(matches!(next(&mut viewer), Action::Resume(_)));
+        assert!(matches!(
+            next(&mut viewer),
+            Action::UpstreamUpdate(_, UpstreamUpdate::Resume(None))
+        ));
     }
     assert!(matches!(next(&mut viewer), Action::Cancel(id, _) if id == reader.id));
     quiet(&mut viewer);

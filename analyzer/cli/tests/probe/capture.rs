@@ -124,6 +124,10 @@ fn events(body: &str) -> Vec<Value> {
     let mut last = None;
     for event in &events[1..events.len() - 2] {
         assert_eq!(event["event"], "snapshot");
+        assert_eq!(
+            event["summary"]["live_source"],
+            json!({"protocol":"httpflv","transport":"http","container":"Flv"})
+        );
         assert_eq!(event["usage"], event["boundary"]["usage"]);
         assert_eq!(event["snapshot"]["revision"], event["revision"]);
         assert_eq!(event["snapshot"]["source_id"], end["snapshot"]["source_id"]);
@@ -190,6 +194,35 @@ fn follow_flushes_revisions_and_runs_one_plan_on_the_final_prefix() {
     );
 }
 
+#[test]
+fn capture_plans_can_correlate_parameter_changes_in_one_snapshot() {
+    let body = with_stream(Response::Flv, |url| {
+        plan::from_stdin(
+            &["capture", url, "--protocol", "httpflv", "--plan", "-"],
+            json!({"version":1,"queries":[
+                {"id":"declarations","command":"query.parameters"},
+                {"id":"changes","command":"query.parameter-changes"},
+                {"id":"consumers","command":"query.units"}
+            ]})
+            .to_string(),
+            0,
+        )
+    });
+    let report: Value = serde_json::from_str(&body).unwrap();
+    let steps = report["data"]["rows"].as_array().unwrap();
+    assert_eq!(steps.len(), 3);
+    for step in steps {
+        assert_eq!(step["exit_code"], 0);
+        let result = &step["result"];
+        assert_eq!(result["source"]["snapshot"], report["capture"]["snapshot"]);
+        assert!(
+            !result["data"]["rows"].as_array().unwrap().is_empty(),
+            "{}",
+            step["id"]
+        );
+    }
+}
+
 fn failed_capture(raw: Vec<u8>) -> Value {
     let body = with_stream(Response::Wire(raw), |url| {
         plan::from_stdin(
@@ -224,6 +257,8 @@ fn failed_capture(raw: Vec<u8>) -> Value {
             .any(
                 |row| row["explanation"]["key"] == framing["binding"]["value"]["field"]
                     && row["explanation"]["quantity"] == "PayloadBytes"
+                    && row["explanation"]["length_bound"]["progress"]
+                        == json!({"kind":"short_by","bytes":60})
             )
     );
     field["data"]["evidence"].clone()
@@ -306,6 +341,11 @@ fn the_last_tag_distinguishes_exact_budget_rejection_and_truncation() {
     ] {
         let exit = if exceeded.is_some() { 5 } else { 0 };
         let result = capture(Response::Flv, max_bytes, max_records, exit);
+        assert_eq!(result["summary"]["format"], "Flv");
+        assert_eq!(
+            result["summary"]["live_source"],
+            json!({"protocol":"httpflv","transport":"http","container":"Flv"})
+        );
         let boundary = &result["capture"]["boundary"];
         let usage = &boundary["usage"];
         assert_eq!(boundary["accepted_inputs"], usage["records"]);

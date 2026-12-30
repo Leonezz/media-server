@@ -1,5 +1,6 @@
 use std::{
     f64::consts::TAU,
+    num::NonZeroU32,
     time::{Duration, Instant},
 };
 
@@ -492,6 +493,15 @@ fn fill_test_pattern(w: usize, h: usize, frame_idx: u64, y: &mut [u8], u: &mut [
     }
 }
 
+// Scale the absolute frame number once. Repeatedly adding the integer
+// duration would put frame 15 at 499,999,995 ns for a 30 Hz source.
+fn video_time_ns(index: u64, rate: NonZeroU32) -> ClientResult<u64> {
+    let rate = u128::from(rate.get());
+    let ns = (u128::from(index) * Duration::from_secs(1).as_nanos() + rate / 2) / rate;
+    u64::try_from(ns)
+        .map_err(|_| ClientError::InvalidArgument("synthetic video timestamp overflow".into()))
+}
+
 pub fn spawn_synthetic_source(
     args: SyntheticArgs,
     cancel: CancellationToken,
@@ -502,7 +512,7 @@ pub fn spawn_synthetic_source(
             "synthetic source cannot disable both video and audio".into(),
         ));
     }
-    let fps = args.fps.max(1);
+    let fps = NonZeroU32::new(args.fps).unwrap_or(NonZeroU32::MIN);
     let layer_specs: Vec<SimulcastSpec> = if args.video == SyntheticVideoChoice::None {
         Vec::new()
     } else if args.simulcast.is_empty() {
@@ -527,7 +537,7 @@ pub fn spawn_synthetic_source(
             rid,
             spec.width,
             spec.height,
-            fps,
+            fps.get(),
             args.gop,
             spec.bitrate_bps,
         )?);
@@ -543,11 +553,23 @@ pub fn spawn_synthetic_source(
     let task = tokio::task::spawn_blocking(move || -> ClientResult<SourceReport> {
         let started = Instant::now();
         let mut frames_emitted = 0u64;
-        let frame_ns_video = 1_000_000_000u64 / u64::from(fps);
         let mut next_video_ns = 0u64;
         let mut next_audio_ns = 0u64;
         let mut video_idx = 0u64;
-        let mut audio_config_emitted = false;
+        // Encoder setup already established the audio track. Declare it
+        // before the first coded sample starts a downstream probe deadline.
+        // In particular, encoding a second simulcast layer can take longer
+        // than that deadline. Keep the order and timestamps of all samples.
+        let mut audio_config = audio_encoder.as_ref().map(|enc| enc.config_frame(0));
+        let mut emit = |frame: MediaFrame| {
+            if !frame.is_sequence_header()
+                && let Some(config) = audio_config.take()
+                && tx.blocking_send(config).is_err()
+            {
+                return false;
+            }
+            tx.blocking_send(frame).is_ok()
+        };
         let mut phase = 0.0f64;
         let phase_step = audio_encoder
             .as_ref()
@@ -596,7 +618,7 @@ pub fn spawn_synthetic_source(
                         if matches!(f, MediaFrame::Video { .. }) {
                             frames_emitted += 1;
                         }
-                        if tx.blocking_send(f).is_err() {
+                        if !emit(f) {
                             return Ok(SourceReport {
                                 kind: "synthetic".into(),
                                 target: None,
@@ -608,24 +630,22 @@ pub fn spawn_synthetic_source(
                         }
                     }
                 }
-                video_idx += 1;
-                next_video_ns += frame_ns_video;
+                video_idx = video_idx.checked_add(1).ok_or_else(|| {
+                    ClientError::InvalidArgument("synthetic video counter overflow".into())
+                })?;
+                next_video_ns = video_time_ns(video_idx, fps)?;
                 continue;
             }
 
             if let Some(enc) = &mut audio_encoder {
-                if !audio_config_emitted {
-                    if tx.blocking_send(enc.config_frame(next_audio_ns)).is_err() {
-                        break;
-                    }
-                    audio_config_emitted = true;
-                }
                 let frame = enc.encode_frame(&mut phase, phase_step, next_audio_ns)?;
                 frames_emitted += 1;
-                if tx.blocking_send(frame).is_err() {
+                if !emit(frame) {
                     break;
                 }
-                next_audio_ns += AUDIO_FRAME_NS;
+                next_audio_ns = next_audio_ns.checked_add(AUDIO_FRAME_NS).ok_or_else(|| {
+                    ClientError::InvalidArgument("synthetic audio timestamp overflow".into())
+                })?;
             }
         }
 
@@ -653,6 +673,19 @@ pub fn spawn_synthetic_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synthetic_timeline_hits_exact_gop_boundaries_without_accumulating_roundoff() {
+        let rate = NonZeroU32::new(30).unwrap();
+        let time = |i| video_time_ns(i, rate).unwrap();
+        assert_eq!([time(1), time(2)], [33_333_333, 66_666_667]);
+        assert_eq!(
+            [time(15), time(30), time(45)],
+            [500_000_000, 1_000_000_000, 1_500_000_000]
+        );
+        assert_eq!(time(30 * 86_400), 86_400_000_000_000);
+        assert!(video_time_ns(u64::MAX, rate).is_err());
+    }
 
     #[tokio::test]
     async fn video_only_source_advances_without_an_audio_clock() {
@@ -722,12 +755,17 @@ mod tests {
                     video_configs.push(layer_id.clone());
                 }
                 MediaFrame::AudioConfig { .. } => {
+                    assert!(video_layers.is_empty() && audio_frames == 0);
+                    assert_eq!(frame.get_presentation_timestamp_ns(), 0);
                     audio_configs += 1;
                 }
                 MediaFrame::Video { frame_info, .. } => {
+                    assert_eq!(audio_configs, 1, "Opus must precede the first layer's IDR");
+                    assert!(video_configs.contains(&frame_info.layer_id));
                     video_layers.push(frame_info.layer_id.clone());
                 }
                 MediaFrame::Audio { .. } => {
+                    assert_eq!(audio_configs, 1);
                     audio_frames += 1;
                 }
                 MediaFrame::Metadata { .. } => {}

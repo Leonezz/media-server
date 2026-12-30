@@ -271,16 +271,17 @@ impl LegacyVideoTagHeader {
 #[derive(Debug, WireSchema)]
 #[wire(
     name = "video_tag_header",
+    version = 2,
     spec = media_standards::FLV_10_1,
     syntax = "Annex E.4.3.1",
     reference(spec = media_standards::ENHANCED_RTMP_V1, role = syntax),
     reference(spec = media_standards::ENHANCED_RTMP_V2, role = syntax)
 )]
-#[wire_transient(
+#[wire_scope(
     enhanced,
     direct_only,
     doc = "Enhanced RTMP extended video tag header entered when bit 7 (IsExHeader) is set.",
-    reference(spec = media_standards::ENHANCED_RTMP_V1, role = syntax),
+    reference(spec = media_standards::ENHANCED_RTMP_V1, clause = "Table 4", role = syntax),
     reference(spec = media_standards::ENHANCED_RTMP_V2, role = syntax)
 )]
 pub enum VideoTagHeader {

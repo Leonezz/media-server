@@ -67,6 +67,31 @@ mod tests {
     }
 
     #[test]
+    fn av01_reserved_decimal_retains_its_code_and_original_token() {
+        use wire_codec::{BitCoding, NodeStatus, SyntaxValue, TextInspect, ValueStatus};
+
+        let input = " av01.0.13H.10.0.112.03.16.09.0 ";
+        let report = Av01CodecStringParams::inspect_text(input);
+        let error = input.parse::<Av01CodecStringParams>().unwrap_err();
+        assert_eq!(report.parsed.unwrap_err().to_string(), error.to_string());
+        let node = report.tree.find_by_path("color_primaries").unwrap();
+        assert_eq!(node.coding, BitCoding::Text);
+        assert_eq!(node.span.byte_range(), 21..23);
+        assert_eq!(&input[node.span.byte_range()], "03");
+        assert_eq!(
+            report.tree.node_at_bit(node.span.start),
+            BitHit::Node(node.id)
+        );
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(node.value, SyntaxValue::UInt(3));
+        assert_eq!(node.value_info().unwrap().status, ValueStatus::Reserved);
+        let diagnostic = &report.tree.diagnostics[0];
+        assert_eq!(diagnostic.node_id, node.id);
+        assert_eq!(diagnostic.span, node.span);
+        assert_eq!(diagnostic.message, error.to_string());
+    }
+
+    #[test]
     fn av01_fields_have_source_offsets_without_echoing_the_codec_string() {
         use wire_codec::{NodeStatus, SyntaxValue, TextInspect};
         use yams_diagnostics::{Diagnostic, find_source};
@@ -315,6 +340,15 @@ mod tests {
             assert_eq!(report.parsed.unwrap(), declaration);
             let node = report.tree.find_by_path("matrix_coefficients").unwrap();
             assert_eq!(node.span.byte_range(), 26..28);
+            assert_eq!(
+                node.value_info().unwrap().status,
+                wire_codec::ValueStatus::Reserved
+            );
+            assert!(
+                node.semantics()
+                    .refs()
+                    .any(|r| r.spec == &media_standards::H273_V1)
+            );
             let matrix = declaration.matrix_coefficients;
             assert!(matches!(matrix, CicpMatrixCoefficients::FutureReserved(v) if v.get() == code));
             assert_eq!(declaration.to_string(), &token[5..]);
@@ -324,8 +358,6 @@ mod tests {
             assert_eq!(read.color_config.matrix_coefficients, matrix);
             assert_eq!(read.to_obu().unwrap(), obu);
         }
-        sequence.color_config.matrix_coefficients = CicpMatrixCoefficients::IptC2;
-        assert!(sequence.to_obu().is_err());
     }
 
     #[test]
@@ -675,6 +707,37 @@ mod tests {
                 "av01.0.13H.10.0.112.09.16.09.0"
             ))
         );
+        // The sample entry embeds a sequence header, the codec string spells
+        // the same codes in decimal. They must use the very same table rows.
+        let text = <Av01CodecStringParams as wire_codec::TextInspect>::inspect_text(
+            "av01.0.13H.10.0.112.09.16.09.0",
+        );
+        for (field, code, expected) in [
+            ("color_primaries", 9, "BT.2020"),
+            ("transfer_characteristics", 16, "PQ (SMPTE 2084)"),
+            ("matrix_coefficients", 9, "BT.2020 NCL"),
+        ] {
+            let path = format!(
+                "config_obus.av1_obu_stream.obu[0].sequence_header_obu.seq_bits.color_config.{field}"
+            );
+            let bits = report.tree.find_by_path(&path).unwrap();
+            let decimal = text.tree.find_by_path(field).unwrap();
+            assert_eq!(bits.value, wire_codec::SyntaxValue::UInt(code));
+            assert_eq!(bits.value, decimal.value);
+            assert_eq!(bits.span.effective_bits, 8);
+            assert_eq!(
+                report.tree.node_at_bit(bits.span.start),
+                BitHit::Node(bits.id)
+            );
+            let row = bits.value_info().unwrap();
+            assert_eq!(row.label, expected);
+            assert!(std::ptr::eq(row, decimal.value_info().unwrap()));
+            assert!(
+                bits.semantics()
+                    .refs()
+                    .any(|r| r.spec == &media_standards::H273_V1)
+            );
+        }
         let decoded_av1c = Av1CodecConfigurationRecord::decode_exact(av1c_bytes).unwrap();
         assert_eq!(decoded_av1c, av1c);
         assert_eq!(

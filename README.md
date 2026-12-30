@@ -13,6 +13,7 @@
 | What do you want to do? | Start with |
 | --- | --- |
 | Route a camera or encoder feed to browsers and players without transcoding | [YAMS Server](#yams-server) · `yam_server` with the optional [Studio console](#yams-studio) |
+| Try RTMP publish and HTTP-FLV playback scheduling on two nodes | [Cluster PoC](docs/reference.md#集群调度-poc) · build `yam_agent` and `yam_scheduler` from source |
 | Publish a file, record a stream or test a set of protocol pairs in CI | [YAMS Client](#yams-client) · `yam_client` |
 | Inspect the timing, reference pictures, bitstream and audio at one instant | [YAMS Analyzer](#yams-analyzer) · desktop |
 | Inspect a frame in the terminal, capture a live stream or generate a JSON report | [yams-probe](#yams-probe) · CLI and TUI |
@@ -32,6 +33,8 @@ Start [YAMS Server](https://yams.zhuwenq.cc/en/#server) with the [loopback-only 
 ```
 
 A local agent can [read node state](docs/reference.md#节点状态与实时同步) at `GET /rest/v1/node` or follow publications, subscriptions and relay jobs over SSE at `GET /rest/v1/node/watch`.
+
+To test scheduling locally, run `cargo build -p yams --bin yam_server --bin yam_agent --bin yam_scheduler` followed by `python3 tests/cluster_poc.py` with FFmpeg installed. Each agent discovers the media ports over HTTP. Clients ask the scheduler for a URL and stream directly to or from the selected server. The scheduler has no authentication. Use it only on a trusted test network.
 
 <a id="yams-studio"></a>
 
@@ -55,6 +58,10 @@ Look for `"passed": 2` and `"failed": 0`. Each case reports the codecs, frame co
 <summary>Check WebRTC, try Client offline or test an existing URL</summary>
 
 With the same server running, use `./yam_client --format json matrix --ingest whip --egress whep` to check WebRTC. Add `--include-advanced` to also exercise simulcast layer switching, ICE restart, ICE over TCP and MoQ FETCH.
+
+Upgrade MoQ publishers, servers and players together. Rust and Studio now use the MSF `draft-02` catalog with `initRef` and ordered updates. Numeric version 1 catalogs are rejected. See [catalog and transport interoperability](docs/reference.md) for the current FETCH limitations.
+
+To diagnose live MoQ playback, check each case's `playback.moq.setup_progress` in the matrix report. Use `stats.video_frames` and `stats.audio_frames` to confirm media delivery. Byte counts include handshake and control traffic. The matrix also checks for PTS regressions within each synthetic track and counts objects discarded from earlier groups in `playback.moq.late_objects`.
 
 Generate 60 frames in total across both tracks. The JSON report should show `frames_forwarded` equal to 60.
 
@@ -138,6 +145,7 @@ Run the [CLI](https://yams.zhuwenq.cc/en/#download-probe) beside the original sa
 ```sh
 ./yams-probe doctor train-passage.mp4 --format json
 ./yams-probe inspect train-passage.mp4 --frame 453
+./yams-probe query units train-passage.mp4 --record 453 --format json
 ./yams-probe extract train-passage.mp4 --start 428 --end 570 --output train-clip.mp4
 ```
 
@@ -189,13 +197,15 @@ For applications that publish opaque MOQT objects, set `object_relay_port = 4444
 
 In the [server’s Studio console](#yams-studio), you can inspect RTMP and RTSP sessions, generate client commands, publish over WHIP and upload fragmented MP4 for CMAF. To publish or play MoQ, the browser must support the WebTransport features above and the relevant WebCodecs encoders or decoders. The players support WHEP layer switching, HTTP-FLV, HTTP-fMP4, HLS and DASH.
 
-**Server repackages encoded frames without transcoding.** HLS and DASH share a CMAF segment window. A route works when the source codecs fit the destination protocol, container and player. For example, HTTP-fMP4 can carry both tracks of the H.264/AAC train clip. WHEP negotiates Opus audio, so the same source plays with video only over WHEP.
+**Server repackages encoded frames without transcoding.** The H.264/AAC train clip keeps both tracks over HTTP-fMP4. A WHEP player offering Opus alone for audio receives only video from that source. Native WHIP and WHEP peers can also negotiate matching AAC-LC parameters. Use Opus for browser interoperability.
 
-The workspace supports H.264, HEVC, VP8, VP9 and AV1 video, plus AAC, Opus, MP3 and AC-3 audio on selected paths. Analyzer also opens [local recordings and elementary streams](docs/reference.md#analyzer), including MP4, FLV, IVF, MP3, AC-3 and local HLS/DASH recordings.
+HLS and DASH share a CMAF window by default. For MP3, request the separate MPEG-TS playlist `index-ts.m3u8` or the ISO BMFF manifest `manifest-isoff.mpd` on a clear stream. Both use complete segments. Check the player's codec support before selecting a route.
+
+The workspace supports H.264, HEVC, VP8, VP9 and AV1 video, plus AAC, Opus, MP3, AC-3 and E-AC-3 audio on selected paths. Analyzer also opens [local recordings and elementary streams](docs/reference.md#analyzer), including MP4, FLV, IVF, MP3, AC-3, E-AC-3 and local HLS/DASH recordings.
 
 | Video | Ingest and delivery | Analyzer inputs and limits |
 | --- | --- | --- |
-| H.266 / VVC | Publish or pull single-layer VVC over RTSP (RTP with optional interleaving) or in MPEG-TS over SRT or RIST (Simple and Main). Read a recording with `push --source ts` or `pipe --in-format ts` and record to `.ts`. MPEG-TS can split temporal layers across PIDs. The client also reads TS segments and low-latency parts from external HLS media playlists. | Preview supported pictures from Annex B, MPEG-TS and RTSP captures. Test fixtures cover monochrome, 4:2:0, 4:2:2 and 4:4:4 at 8, 10 and 12 bits. MP4 and Matroska expose only track and sample information. |
+| H.266 / VVC | Publish or pull single-layer VVC over RTSP (RTP with optional interleaving) or in MPEG-TS over SRT or RIST (Simple and Main). Read a recording with `push --source ts` or `pipe --in-format ts` and record to `.ts`. MPEG-TS can split temporal layers across PIDs. The client also reads TS segments and low-latency parts from external HLS media playlists. For server playback with a compatible player, use `index-ts.m3u8`. | Preview supported pictures from Annex B, MPEG-TS and RTSP captures. Test fixtures cover monochrome, 4:2:0, 4:2:2 and 4:4:4 at 8, 10 and 12 bits. MP4 and Matroska expose only track and sample information. |
 | AV2 ([experimental MP4 binding](docs/reference.md#av2-isobmff)) | Publish one AV2 texture stream from MP4 or `AV02` IVF via CMAF and pull via HTTP-fMP4, HLS or DASH. Embedded layers share one timestamp per temporal unit. IVF requires explicit decode timing. HLS and DASH require a matching codec declaration in the selected manifest entry. | Open length-prefixed OBU streams, `AV02` IVF or MP4/fMP4 with `av02` or `au02`. Preview supported 8- or 10-bit monochrome, 4:2:0, 4:2:2 and 4:4:4 streams, including multiple extended and embedded layers. Display selection applies film grain. Analyzer previews MP4 with an embedded opacity layer or a linked AV2 alpha track. MP4 clips preserve supported multilayer samples and keep both tracks when alpha is linked. |
 
 YAMS cannot mux or decode VVC in MP4 because the project has not obtained ISO/IEC 14496-15:2024. YAMS has not adopted an RTP payload standard for AV2.
