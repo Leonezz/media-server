@@ -572,7 +572,7 @@ pub fn build_av2_repeat_ivf(hint: u8) -> Bytes {
     bytes.into()
 }
 
-/// Three pairs of texture and monochrome images. Only the LCR auxiliary role changes.
+/// Three pairs of texture and auxiliary pictures. Only the LCR role changes.
 #[cfg(any(test, feature = "test-support"))]
 pub fn build_av2_auxiliary_mp4(plane: analyzer_core::presentation::AuxiliaryPlane) -> Bytes {
     use analyzer_core::presentation::AuxiliaryPlane;

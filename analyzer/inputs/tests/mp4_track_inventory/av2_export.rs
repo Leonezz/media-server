@@ -1048,6 +1048,15 @@ fn direct_pixels(payload: &[u8], color: Option<(u16, bool)>) -> SampleEntry {
     entry
 }
 
+fn allows_colour_preview(
+    s: &analyzer_inputs::AnalysisSession,
+    event: analyzer_inputs::presentation::DisplayEventId,
+) -> bool {
+    use analyzer_inputs::ingest::{av2_allows_colour_preview, elementary::assemblies};
+    let instruction = s.presentation().display_instruction(event).unwrap();
+    av2_allows_colour_preview(s, assemblies(s).unwrap().for_action(instruction).unwrap())
+}
+
 #[test]
 fn direct_depth_follows_the_selected_stream_through_renumbering_and_sparse_redisplay() {
     let entry = direct_pixels(&[0, 0, 0, 1, 1, 8, 0xc0], None);
@@ -1068,6 +1077,8 @@ fn direct_depth_follows_the_selected_stream_through_renumbering_and_sparse_redis
         .iter()
         .zip([true, false, false, true, false])
     {
+        // Both the monochrome depth view and its neighbour remain inspectable.
+        assert!(allows_colour_preview(&s, event.id));
         let role = is_depth.then_some(AuxiliaryPlane::Depth);
         assert_eq!(graph.auxiliary_plane(event.id), role);
         assert_eq!(graph.picture_plane(event.target.unwrap()), role);
@@ -1819,6 +1830,9 @@ fn av2_auxiliary_lcr_follows_the_original_instruction_through_sparse_replacement
         s.mp4_av2_plane(event(5).id),
         Plane::Auxiliary(AuxiliaryPlane::Segmentation)
     );
+    assert!(!allows_colour_preview(&s, event(3).id));
+    assert!(allows_colour_preview(&s, event(4).id));
+    assert!(!allows_colour_preview(&s, event(5).id));
     assert_eq!(graph.action(event(3).trigger).unwrap().record, ids[3]);
     assert_eq!(s.display_clock_record(event(3).id), Some(ids[1]));
     assert_eq!(graph.displays_for_record(ids[3]).count(), 0);
@@ -1919,6 +1933,10 @@ fn av2_auxiliary_roles_follow_the_selected_frame_in_obu_and_ivf() {
                 );
                 let record = graph.display_instruction(aux.id).unwrap().record;
                 assert!(!graph.displays_for_record(record).any(|e| e.id == aux.id));
+                if matches!(plane, AuxiliaryPlane::Depth | AuxiliaryPlane::Segmentation) {
+                    assert!(allows_colour_preview(&file, texture.id));
+                    assert!(!allows_colour_preview(&file, aux.id));
+                }
             }
         }
     }
@@ -2019,6 +2037,11 @@ fn av2_auxiliary_lcr_tracks_a_stream_across_physical_x_reassignment() {
         s.mp4_av2_plane(d[3].id),
         Mp4Av2Plane::Auxiliary(AuxiliaryPlane::Depth)
     );
+    // The unannotated texture and the monochrome depth plane are both
+    // viewable after the latter moves to a different physical layer.
+    for event in d {
+        assert!(allows_colour_preview(&s, event.id));
+    }
     assert_eq!(g.displays_for_record(ids[1]).count(), 1);
     assert_eq!(g.displays_for_record(ids[2]).count(), 0);
 }

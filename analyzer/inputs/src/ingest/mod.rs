@@ -70,21 +70,32 @@ pub fn av2_container_color(
     av2_direct_description(session, output)?.color
 }
 
-/// Keep raw components available when the direct declaration cannot
-/// supply an RGB image. A verified, single-channel auxiliary picture
-/// can be inspected explicitly as monochrome.
+/// Keep raw components available without interpreting depth or segmentation
+/// data as a colour texture. Monochrome auxiliary images remain viewable.
 pub fn av2_allows_colour_preview(
     session: &crate::AnalysisSession,
     output: &elementary::FrameAssembly,
 ) -> bool {
     use analyzer_core::presentation::AuxiliaryPlane;
+    use codec_av2::seq::Av2ChromaFormat;
     let elementary::FrameSyntax::Av2 {
-        auxiliary_plane, ..
+        auxiliary_plane,
+        chroma_format,
+        ..
     } = output.syntax
     else {
         return false;
     };
     if auxiliary_plane == Some(AuxiliaryPlane::Conflicting) {
+        return false;
+    }
+    // An LCR can describe another layer beyond the direct pixi, or an
+    // elementary stream with no container declaration at all.
+    if matches!(
+        auxiliary_plane,
+        Some(AuxiliaryPlane::Depth | AuxiliaryPlane::Segmentation)
+    ) && chroma_format != Av2ChromaFormat::Monochrome
+    {
         return false;
     }
     let pixi = av2_direct_description(session, output).and_then(mp4::Mp4Description::av2_pixels);

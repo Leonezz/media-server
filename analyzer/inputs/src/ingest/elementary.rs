@@ -12,6 +12,7 @@ use codec_av2::{
     frame::{Av2FrameSources, Av2ReferenceSnapshot, Av2ReferenceSources},
     lcr::{Av2LcrAuxiliaryType, Av2LcrXLayerInfo},
     obu::{Av2Obu, Av2ObuHeader, Av2ObuType},
+    seq::Av2ChromaFormat,
 };
 use codec_vvc::{
     VvcAccessUnit, VvcAccessUnitAssembler, VvcAnnexB, VvcApsType, VvcAssemblyPosition, VvcConfig,
@@ -108,6 +109,8 @@ pub enum FrameSyntax {
         /// First coded OBU of the preceding TU on this uninterrupted assembly branch.
         previous: Option<SubUnitId>,
         header: Av2ObuHeader,
+        /// Sampling layout from this instruction's active sequence.
+        chroma_format: Av2ChromaFormat,
         /// The effective LCR or container role at this instruction, including ambiguity.
         auxiliary_plane: Option<AuxiliaryPlane>,
         output: Av2Output,
@@ -1259,6 +1262,7 @@ impl AssemblyIndex {
                     },
                     previous,
                     header: frame.header(),
+                    chroma_format: config.syntax().prefix.chroma_format_idc,
                     auxiliary_plane: av2_auxiliary_plane(frame),
                     output: frame.output(),
                     order_hint: frame.info().order_hint.or(frame.info().sef_order_hint),

@@ -116,11 +116,34 @@ fn av2_depth_and_segmentation_displays_are_explicit_only() {
                 assert_eq!(texture["data"]["samples"]["y"], 168);
                 assert!(texture["data"]["samples"]["alpha"].is_null());
                 assert_eq!(texture["data"]["av2_block"]["unit_id"], 5);
+                assert!(texture["data"]["preview"]["rgb"].is_array());
             }
             for selected in [pixel("--display", "3"), pixel("--picture", "3")] {
                 assert_eq!(selected["data"]["samples"]["y"], 166);
                 assert!(selected["data"]["samples"]["alpha"].is_null());
                 assert_eq!(selected["data"]["av2_block"]["unit_id"], 6);
+                if matches!(plane, AuxiliaryPlane::Depth | AuxiliaryPlane::Segmentation) {
+                    assert_eq!(selected["data"]["samples"]["cb"], 202);
+                    assert_eq!(selected["data"]["samples"]["cr"], 78);
+                    assert!(selected["data"]["frame"]["matrix"].is_null());
+                    assert_eq!(selected["data"]["preview"]["rgb"], serde_json::Value::Null);
+                }
+            }
+            if matches!(plane, AuxiliaryPlane::Depth | AuxiliaryPlane::Segmentation) {
+                let png = dir.path().join(format!("{label}.png"));
+                probe(
+                    &[
+                        "video",
+                        "frame",
+                        file,
+                        "--display",
+                        "3",
+                        "-o",
+                        png.to_str().unwrap(),
+                    ],
+                    4,
+                );
+                assert!(!png.exists());
             }
         }
     }

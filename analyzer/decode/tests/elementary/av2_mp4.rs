@@ -588,6 +588,8 @@ fn auxiliary_movie(out_of_band: bool, omit_last_mask: bool, role: Auxiliary) -> 
 
 #[test]
 fn av2_auxiliary_lcr_keeps_the_texture_as_the_default_without_applying_alpha() {
+    use analyzer_playback::ChannelView;
+
     // AVM 1.0.0, pair 2 at (50,32). The top M-layer is a different picture.
     for out_of_band in [false, true] {
         for role in [Auxiliary::Depth, Auxiliary::Segmentation] {
@@ -597,14 +599,27 @@ fn av2_auxiliary_lcr_keeps_the_texture_as_the_default_without_applying_alpha() {
             assert_eq!(events.len(), 6, "{:?}", session.diagnostics);
             let record = graph.action(events[2].trigger).unwrap().record;
             let mut decoder = playback().video();
-            for (selection, expected) in [
-                (VideoSelection::Default, 168),
-                (VideoSelection::Display(events[3].id), 166),
-                (VideoSelection::Picture(events[3].target.unwrap()), 166),
-                (VideoSelection::Display(events[2].id), 168),
+            for (selection, expected, texture) in [
+                (VideoSelection::Default, 168, true),
+                (VideoSelection::Display(events[3].id), 166, false),
+                (
+                    VideoSelection::Picture(events[3].target.unwrap()),
+                    166,
+                    false,
+                ),
+                (VideoSelection::Display(events[2].id), 168, true),
             ] {
                 let image = ready(decoder.decode_selection(&session, record, selection, || false));
-                assert_eq!(image.probe_pixel(50, 32).unwrap().luma_y, expected);
+                let pixel = image.probe_pixel(50, 32).unwrap();
+                assert_eq!(pixel.luma_y, expected);
+                assert_eq!(pixel.rgb.is_some(), texture);
+                assert_eq!(image.matrix().is_some(), texture);
+                assert_eq!(image.to_rgba(ChannelView::Rgb).is_some(), texture);
+                if !texture {
+                    assert_eq!((pixel.chroma_u, pixel.chroma_v), (202, 78));
+                    assert!(image.to_rgba(ChannelView::LumaY).is_some());
+                    assert!(image.to_rgba(ChannelView::ChromaU).is_some());
+                }
                 assert!(image.planes.alpha().is_none());
             }
             let thumbnail = ready(
@@ -612,7 +627,9 @@ fn av2_auxiliary_lcr_keeps_the_texture_as_the_default_without_applying_alpha() {
                     .video()
                     .decode_thumbnail(&session, record, || false),
             );
-            assert_eq!(thumbnail.probe_pixel(50, 32).unwrap().luma_y, 168);
+            let pixel = thumbnail.probe_pixel(50, 32).unwrap();
+            assert_eq!(pixel.luma_y, 168);
+            assert!(pixel.rgb.is_some());
         }
     }
 }

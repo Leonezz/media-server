@@ -778,7 +778,7 @@ AV2 长度前缀完整但值为零时，只标记该前缀损坏并继续检查�
 
 AV2 样例的记录 1 依次显示画面 2 和画面 1。选择显示事件 2 可查到画面 1 左上角的亮度值 72。`vtm-ols.vvc` 的 OLS 1 选中层 ID 3。可在 `source.vvc_operating_point` 核对请求的选层参数，在结果行的 `spatial` 查看实际层 ID。`vvenc-b.vvc` 的显示事件 0 对应画面 3。`vtm.vvc` 指定位置的 10 位 Y、Cb、Cr 值分别是 64、196、437。
 
-**AV2 辅助图。** 裸流、IVF 和 MP4 按每条指令实际选用的层配置识别辅助图。默认播放、按记录或时间选帧以及缩略图只跟随主画面。`yams-probe query pictures` 标注重建图所属的角色，`query displays` 标注显示指令的角色，两者在重显时可以不同。`auxiliary` 可为 `alpha`、`depth`、`segmentation` 或 `gain_map`。未指定和保留的类型分别标作 `unspecified`、`reserved`，并在 `auxiliary_type` 保留原始码值。局部与全局声明矛盾时标作 `conflicting`。可按 `--display` 或 `--picture` 单独查看可解码的辅助图。只有满足 MP4 配对条件的 Alpha 图可为主画面提供透明度。
+**AV2 辅助图。** 裸流、IVF 和 MP4 按每条指令实际选用的层配置识别辅助图。默认播放、按记录或时间选帧以及缩略图只跟随主画面。`yams-probe query pictures` 标注重建图所属的角色，`query displays` 标注显示指令的角色，两者在重显时可以不同。`auxiliary` 可为 `alpha`、`depth`、`segmentation` 或 `gain_map`。未指定和保留的类型分别标作 `unspecified`、`reserved`，并在 `auxiliary_type` 保留原始码值。局部与全局声明矛盾时标作 `conflicting`。可按 `--display` 或 `--picture` 单独查看可解码的辅助图。单色深度图和分割图可按灰度预览。对多分量深度图和分割图，`video pixel` 保留原始分量，`preview.rgb` 为 `null`，`video frame` 拒绝写出彩色图像。只有满足 MP4 配对条件的 Alpha 图可为主画面提供透明度。
 
 **AV2 内嵌透明度。** 对 `av02` 样本项，Analyzer 按 `av2C` 的层配置和 `pixi` 识别颜色与透明度。对 `au02`，则跟踪样本中实际生效的层配置。预览按显示指令配对，透明度取自遮罩画面的亮度平面。`yams-probe query displays` 的 `alpha_display` 指向对应遮罩，遮罩行的 `auxiliary` 为 `alpha`。显式重显和它同时释放的旧画面可以使用不同遮罩。显式选择 AV2 操作点时，只在保留的输出中匹配颜色和遮罩。被排除的层不会造成歧义，未选层的原始记录仍可检查。关联不明确、缺少对应输出或不能确认像素对齐时，合成预览会失败。用 `--picture` 仍可单独检查可解码的原始画面。已有 `au02` 的内嵌透明度层可随原样本一起复制，部分播放器会忽略这些层。`av02` 的内嵌透明度需要逐层 `pixi` 和容器关联，当前采用的 ISOBMFF 版次无法写出，导出 MP4 会在创建文件前拒绝。若无需保留容器中的画幅等样本属性，可改用 AV2 裸流保留各层。
 
