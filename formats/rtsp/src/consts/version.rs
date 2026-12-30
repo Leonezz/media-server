@@ -1,6 +1,6 @@
 use std::{fmt, str::FromStr};
 
-use wire_codec::InspectLabel;
+use wire_codec::{ContextualField, FieldSpec, InspectLabel};
 
 use crate::errors::RtspMessageError;
 
@@ -19,6 +19,16 @@ pub enum RtspVersion {
 }
 
 impl RtspVersion {
+    /// Versioned fields declare the 2.0 table first and the 1.0 table second.
+    /// A future version cannot inherit either assignment without evidence.
+    pub(crate) fn select(&self, field: ContextualField<2>) -> FieldSpec {
+        match self {
+            Self::V2 => field.when(true),
+            Self::V1 => field.when(false),
+            Self::Other(_) => field.unresolved(),
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<(), RtspMessageError> {
         if let Self::Other(value) = self {
             value.parse::<Self>()?;

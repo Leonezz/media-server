@@ -12,7 +12,11 @@ use url::Url;
 use wire_codec::WireSchema;
 
 use crate::{
-    consts::{common::CRLF_STR, methods::RtspMethod, version::RtspVersion},
+    consts::{
+        common::CRLF_STR,
+        methods::{MethodV1, MethodV2, RtspMethod},
+        version::RtspVersion,
+    },
     header::RtspHeaders,
 };
 
@@ -118,7 +122,8 @@ impl RtspTarget {
 pub struct RtspRequest {
     /// RTSP request method token (includes RTSP 1.0 ANNOUNCE/RECORD and RTSP 2.0 PLAY_NOTIFY).
     #[wire(
-        values = RtspMethod,
+        contextual_values = MethodV2,
+        fallback_values = MethodV1,
         syntax = "7.1",
         reference(spec = media_standards::RFC2326, clause = "6.1", role = syntax)
     )]

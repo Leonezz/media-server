@@ -4,13 +4,20 @@ use std::{fmt, str::FromStr};
 
 use bytes::{Buf, Bytes};
 use transport::TransportHeader;
-use wire_codec::{ByteReader, WireDecode};
+use wire_codec::{ByteReader, FieldSpec, TextCursor, TextInspectWith, WireDecode};
 
 use crate::{
-    consts::common::CRLF_STR,
+    consts::{common::CRLF_STR, version::RtspVersion},
     errors::{RtspMessageError, RtspMessageResult},
     util::try_read_line,
 };
+
+// RFC 7826 §20.1. Applies to header names and Transport extension modes.
+fn is_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_\x60|~".contains(&b))
+}
 
 // The canonical wire spelling and case-insensitive lookup share one table.
 macro_rules! header_names {
@@ -58,7 +65,7 @@ macro_rules! header_names {
                 $(if s.eq_ignore_ascii_case(header_names::$name) {
                     return Ok(Self::$variant);
                 })+
-                if s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_\x60|~".contains(&b)) {
+                if !is_token(s) {
                     return Err(RtspMessageError::UnknownHeader);
                 }
                 Ok(Self::Extension(s.to_ascii_lowercase()))
@@ -135,6 +142,26 @@ impl fmt::Display for RtspHeader {
 }
 
 impl wire_codec::InspectLabel for RtspHeader {}
+
+impl RtspHeader {
+    pub(crate) fn inspect_value<'a, C: TextCursor<'a>>(
+        &self,
+        cursor: &mut C,
+        field: FieldSpec,
+        value: &'a str,
+        version: &RtspVersion,
+    ) {
+        if C::TRACING && *self == Self::Transport {
+            // Transport validation belongs to SETUP. Retain child diagnostics
+            // without changing whether the enclosing message can be framed.
+            let _ = cursor.scope_str(field, value, |c| {
+                TransportHeader::decode_text_with(c, version)
+            });
+        } else {
+            cursor.record_str(field, value);
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContentType {

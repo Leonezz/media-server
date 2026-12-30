@@ -2,7 +2,10 @@ use std::{fmt, str::FromStr};
 
 use num::Integer;
 
-use crate::{consts::version::RtspVersion, errors::RtspMessageError};
+use crate::{
+    consts::{methods::method_names, version::RtspVersion},
+    errors::RtspMessageError,
+};
 
 // Both the abbreviated default-UDP form and an explicit lower transport
 // occur on the wire. Lookup must not depend on the normalized Display form.
@@ -81,12 +84,20 @@ impl fmt::Debug for TransportProtocol {
 }
 
 wire_codec::value_table! {
-    TransportModeCode, "rtsp.transport.mode", media_standards::RFC2326, "12.39",
+    TransportModeV1, "rtsp.transport.mode.v1", media_standards::RFC2326, "12.39",
     [
-        (Text("\"PLAY\""), Assigned, "PLAY", "Stream delivery to the client."),
-        (Text("\"RECORD\""), Assigned, "RECORD", "RTSP 1.0 recording on the server."),
-        (Text("PLAY"), Assigned, "PLAY", "Stream delivery to the client."),
-        (Text("RECORD"), Assigned, "RECORD", "RTSP 1.0 recording on the server."),
+        (Text(method_names::PLAY), Assigned, method_names::PLAY, "Stream delivery to the client."),
+        (Text(method_names::RECORD), Assigned, method_names::RECORD, "RTSP 1.0 recording on the server."),
+    ]
+}
+
+// RTSP 1.0 uses case-sensitive Method tokens. RTSP 2.0 defines a quoted
+// mode list whose only assigned mode is the ABNF literal "PLAY".
+wire_codec::value_table! {
+    TransportModeV2, "rtsp.transport.mode.v2", media_standards::RFC7826, "18.54",
+    ascii_case_insensitive,
+    [
+        (Text(method_names::PLAY), Assigned, method_names::PLAY, "Stream delivery to the client."),
     ]
 }
 
@@ -100,8 +111,8 @@ pub enum TransportMode {
 impl fmt::Display for TransportMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Play => write!(f, "PLAY"),
-            Self::Record => write!(f, "RECORD"),
+            Self::Play => f.write_str(method_names::PLAY),
+            Self::Record => f.write_str(method_names::RECORD),
             Self::Other(str) => write!(f, "{}", str),
         }
     }
@@ -349,7 +360,7 @@ pub struct TransportHeader {
     )]
     pub ssrc_list: Vec<u32>,
     /// Permitted stream operation mode(s) (`PLAY` in RTSP 1.0/2.0; `RECORD` in RTSP 1.0).
-    #[wire(values = TransportModeCode)]
+    #[wire(contextual_values = TransportModeV2, fallback_values = TransportModeV1, syntax = "20.2.3")]
     pub mode: Vec<TransportMode>,
     /// Destination address/port specification(s) for media delivery.
     #[wire(
@@ -477,7 +488,7 @@ impl fmt::Display for TransportHeader {
         }
         if !self.mode.is_empty() {
             result.push(format!(
-                "mode={}",
+                "mode=\"{}\"",
                 self.mode
                     .iter()
                     .map(|mode| mode.to_string())
@@ -547,6 +558,77 @@ impl wire_codec::TextInspect for TransportHeader {
     const SCHEMA: &'static wire_codec::StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: wire_codec::TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
+        Self::decode_header(cursor, None)
+    }
+}
+
+impl wire_codec::TextInspectWith<&RtspVersion> for TransportHeader {
+    type Error = RtspMessageError;
+    const SCHEMA: &'static wire_codec::StructSchema = &Self::SCHEMA;
+
+    fn decode_text_with<'a, C: wire_codec::TextCursor<'a>>(
+        cursor: &mut C,
+        version: &RtspVersion,
+    ) -> Result<Self, Self::Error> {
+        Self::decode_header(cursor, Some(version))
+    }
+}
+
+impl TransportHeader {
+    fn read_modes<'a, C: wire_codec::TextCursor<'a>>(
+        &mut self,
+        cursor: &mut C,
+        value: &'a str,
+        version: Option<&RtspVersion>,
+    ) -> Result<(), RtspMessageError> {
+        // Quotation marks delimit the entire list, never an individual mode.
+        // RTSP 1.0 peers also send a bare Method (RFC 2326 §12.39).
+        let field = Self::F.mode;
+        let quoted = value.strip_prefix('"').and_then(|s| s.strip_suffix('"'));
+        let list = quoted.unwrap_or(value);
+        if list.contains('"') || (quoted.is_none() && matches!(version, Some(RtspVersion::V2))) {
+            return cursor.try_map_str(field.unresolved(), value, |_| {
+                Err(RtspMessageError::InvalidRtspMessageFormat(
+                    "invalid transport mode quoting",
+                ))
+            });
+        }
+        let selected = version.map_or(field.unresolved(), |v| v.select(field));
+        let parse = |raw: &str| {
+            if !super::is_token(raw) {
+                return Err(RtspMessageError::InvalidRtspMessageFormat(
+                    "invalid transport mode token",
+                ));
+            }
+            // Preserve the legacy parser's tolerance of lowercase mode=record.
+            // Only the value table selected above declares an assignment.
+            Ok(if raw.eq_ignore_ascii_case(method_names::PLAY) {
+                TransportMode::Play
+            } else if !matches!(version, Some(RtspVersion::V2))
+                && raw.eq_ignore_ascii_case(method_names::RECORD)
+            {
+                TransportMode::Record
+            } else {
+                TransportMode::Other(raw.to_owned())
+            })
+        };
+        let indexed = list.contains(',') || !self.mode.is_empty();
+        for part in list.split(',') {
+            let token = part.trim_matches([' ', '\t']);
+            let mode = if indexed {
+                cursor.try_map_str_indexed(selected, self.mode.len() as u32, token, parse)?
+            } else {
+                cursor.try_map_str(selected, token, parse)?
+            };
+            self.mode.push(mode);
+        }
+        Ok(())
+    }
+
+    fn decode_header<'a, C: wire_codec::TextCursor<'a>>(
+        cursor: &mut C,
+        version: Option<&RtspVersion>,
+    ) -> Result<Self, RtspMessageError> {
         let f = &Self::F;
         let mut result = Self::default();
         for param in cursor.remaining_str().split(';') {
@@ -557,7 +639,7 @@ impl wire_codec::TextInspect for TransportHeader {
             let (k, v) = param
                 .split_once('=')
                 .map(|(k, v)| (k.trim(), v.trim()))
-                .unwrap_or((param, ""));
+                .unwrap_or((param, &param[param.len()..]));
             match k {
                 "RTP/AVP" | "RTP/AVP/UDP" => {
                     result.profile = Some(cursor.try_map_str(f.profile, k, |_| {
@@ -632,18 +714,7 @@ impl wire_codec::TextInspect for TransportHeader {
                             .push(cursor.try_map_str(f.src_addr, addr, |a| a.parse())?);
                     }
                 }
-                "mode" => {
-                    for mode in v.split(',') {
-                        let m = cursor.try_map_str(f.mode, mode, |raw| {
-                            Ok::<_, RtspMessageError>(match raw.trim().to_uppercase().as_str() {
-                                "PLAY" | "\"PLAY\"" => TransportMode::Play,
-                                "RECORD" | "\"RECORD\"" => TransportMode::Record,
-                                _ => TransportMode::Other(v.to_owned()),
-                            })
-                        })?;
-                        result.mode.push(m);
-                    }
-                }
+                key if key.eq_ignore_ascii_case("mode") => result.read_modes(cursor, v, version)?,
                 "interleaved" => {
                     cursor.try_map_str(f.interleaved, v, |raw| {
                         result.interleaved =
@@ -991,11 +1062,118 @@ mod tests {
     }
 
     #[test]
+    fn mode_lookup_obeys_the_transport_grammar_of_the_message_version() {
+        use wire_codec::{SyntaxValue, TextInspect, TextInspectWith, ValueKey};
+
+        for (version, token, key) in [
+            (RtspVersion::V2, "\"pLaY\"", Some("PLAY")),
+            (RtspVersion::V2, "\"RECORD\"", None),
+            (RtspVersion::V1, "\"pLaY\"", None),
+            (RtspVersion::V1, "\"PLAY\"", Some("PLAY")),
+            (RtspVersion::V1, "RECORD", Some("RECORD")),
+            (RtspVersion::V1, "rEcOrD", None),
+            (RtspVersion::Other("RTSP/2.1".into()), "\"PLAY\"", None),
+        ] {
+            let input = format!("RTP/AVP/TCP;unicast;mode={token}");
+            let report = TransportHeader::inspect_text_with(&input, &version);
+            let plain = TransportHeader::parse_text_with(&input, &version).unwrap();
+            assert_eq!(report.parsed.unwrap().to_string(), plain.to_string());
+            let mode = report.tree.find_by_path("mode").unwrap();
+            let raw = token.trim_matches('"');
+            assert_eq!(&input[mode.span.byte_range()], raw);
+            assert_eq!(mode.value, SyntaxValue::Text(raw.into()));
+            assert_eq!(mode.value_info().map(|v| v.key), key.map(ValueKey::Text));
+            assert_eq!(mode.meaning.as_deref(), key);
+            let rewritten = plain.to_string();
+            assert!(rewritten.contains(";mode=\""));
+            assert_eq!(
+                TransportHeader::parse_text_with(&rewritten, &version)
+                    .unwrap()
+                    .to_string(),
+                rewritten
+            );
+        }
+        let unbound = TransportHeader::inspect_text("RTP/AVP;mode=\"pLaY\"");
+        assert!(matches!(
+            unbound.parsed.unwrap().mode.as_slice(),
+            [TransportMode::Play]
+        ));
+        let mode = unbound.tree.find_by_path("mode").unwrap();
+        assert!(mode.value_info().is_none());
+        assert!(mode.desc.semantics.values.is_none());
+    }
+
+    #[test]
+    fn quoted_mode_lists_store_each_extension_once_and_serialize_with_one_pair_of_quotes() {
+        use wire_codec::{TextInspect, TextInspectWith};
+
+        let raw = "RTP/AVP/TCP;MoDe=\"pLaY, foo, pLaY,\tBaR, rEcOrD\"";
+        let v2 = TransportHeader::inspect_text_with(raw, &RtspVersion::V2);
+        let v2 = v2.parsed.unwrap();
+        assert!(matches!(
+            v2.mode.as_slice(),
+            [TransportMode::Play, TransportMode::Other(foo), TransportMode::Play,
+             TransportMode::Other(bar), TransportMode::Other(record)]
+            if foo == "foo" && bar == "BaR" && record == "rEcOrD"
+        ));
+        let canonical = "RTP/AVP/TCP;mode=\"PLAY,foo,PLAY,BaR,rEcOrD\"";
+        assert_eq!(v2.to_string(), canonical);
+        for input in [raw, canonical] {
+            let parsed = TransportHeader::parse_text_with(input, &RtspVersion::V2).unwrap();
+            assert_eq!(parsed.to_string(), canonical);
+        }
+        let v1 = "RTP/AVP/TCP;mode=\"PLAY,foo,RECORD\"";
+        for parsed in [
+            v1.parse::<TransportHeader>().unwrap(),
+            TransportHeader::inspect_text(v1).parsed.unwrap(),
+            TransportHeader::parse_text_with(v1, &RtspVersion::V1).unwrap(),
+        ] {
+            assert!(
+                matches!(parsed.mode.as_slice(), [TransportMode::Play, TransportMode::Other(ext), TransportMode::Record] if ext == "foo")
+            );
+            assert_eq!(parsed.to_string(), v1);
+        }
+    }
+
+    #[test]
+    fn incomplete_quotes_and_invalid_modes_are_diagnosed_at_the_original_slice() {
+        use wire_codec::{NodeStatus, TextInspectWith};
+
+        for (value, path, invalid) in [
+            ("PLAY", "mode", "PLAY"),
+            ("\"PLAY,foo", "mode", "\"PLAY,foo"),
+            ("PLAY,foo\"", "mode", "PLAY,foo\""),
+            ("\"PLAY\",\"foo\"", "mode", "\"PLAY\",\"foo\""),
+            ("\"\"", "mode", ""),
+            ("\"PLAY,,foo\"", "mode[1]", ""),
+            ("\"PLAY,\"", "mode[1]", ""),
+            ("\"PLAY,foo bar\"", "mode[1]", "foo bar"),
+            ("\"PLAY,foo/2\"", "mode[1]", "foo/2"),
+        ] {
+            let input = format!("RTP/AVP/TCP;mode={value};unicast");
+            let report = TransportHeader::inspect_text_with(&input, &RtspVersion::V2);
+            let error = TransportHeader::parse_text_with(&input, &RtspVersion::V2).unwrap_err();
+            assert_eq!(report.parsed.unwrap_err().to_string(), error.to_string());
+            let node = report.tree.find_by_path(path).unwrap();
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(&input[node.span.byte_range()], invalid);
+            assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+            assert!(node.value_info().is_none());
+            assert!(node.meaning.is_none());
+            if path == "mode[1]" {
+                let first = report.tree.find_by_path("mode[0]").unwrap();
+                assert_eq!(first.meaning.as_deref(), Some("PLAY"));
+                assert_eq!(node.span.byte_range().start, input.find(',').unwrap() + 1);
+            }
+        }
+    }
+
+    #[test]
     fn transport_header_distinguishes_rtsp_1_0_and_2_0_parameter_sources() {
-        use wire_codec::{RefOrigin, RefRole, TextInspect};
+        use wire_codec::{RefOrigin, RefRole, TextInspectWith};
 
         let v1 = "RTP/AVP;unicast;destination=192.0.2.1;client_port=5000-5001;server_port=6000-6001;port=7000-7001;ttl=16;append;mode=\"RECORD\"";
-        let v1_report = TransportHeader::inspect_text(v1);
+        let v1_report = TransportHeader::inspect_text_with(v1, &RtspVersion::V1);
         assert!(v1_report.parsed.is_ok());
         let profile = v1_report.tree.find_by_path("profile").unwrap();
         assert_eq!(
@@ -1005,7 +1183,7 @@ mod tests {
         let mode = v1_report.tree.find_by_path("mode").unwrap();
         assert_eq!(
             mode.value_info().unwrap().key,
-            wire_codec::ValueKey::Text("\"RECORD\"")
+            wire_codec::ValueKey::Text("RECORD")
         );
         for field in [
             "destination",
@@ -1029,7 +1207,7 @@ mod tests {
         );
 
         let v2 = "RTP/AVP/TCP;unicast;interleaved=0-1;dest_addr=192.0.2.53:4588;src_addr=198.51.100.241:6256;setup=active;connection=new;RTCP-mux;MIKEY=AQID;ssrc=DEADBEEF";
-        let v2_report = TransportHeader::inspect_text(v2);
+        let v2_report = TransportHeader::inspect_text_with(v2, &RtspVersion::V2);
         assert!(v2_report.parsed.is_ok());
         for field in ["dest_addr", "src_addr", "mikey"] {
             let node = v2_report.tree.find_by_path(field).unwrap();

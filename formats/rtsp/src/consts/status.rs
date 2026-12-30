@@ -1,118 +1,243 @@
-//! RTSP 2.0 status assignments from RFC 7826 Table 4.
-use std::fmt::Display;
+//! RTSP wire status codes. The status line's version selects their assignments.
+use std::fmt;
 
-use wire_codec::InspectLabel;
+use wire_codec::{
+    InspectLabel, InspectValues, RefRole, SpecRef, ValueInfo, ValueKey, ValueStatus, ValueTable,
+};
 
+use super::version::RtspVersion;
 use crate::errors::RtspMessageError;
 
-pub mod status_description {
-    pub const CONTINUE: &str = "Continue";
-    pub const OK: &str = "OK";
-    pub const MOVED_PERMANENTLY: &str = "Moved Permanently";
-    pub const FOUND: &str = "Found";
-    pub const SEE_OTHER: &str = "See Other";
-    pub const NOT_MODIFIED: &str = "Not Modified";
-    pub const USE_PROXY: &str = "Use Proxy";
-    pub const BAD_REQUEST: &str = "Bad Request";
-    pub const UNAUTHORIZED: &str = "Unauthorized";
-    pub const PAYMENT_REQUIRED: &str = "Payment Required";
-    pub const FORBIDDEN: &str = "Forbidden";
-    pub const NOT_FOUND: &str = "Not Found";
-    pub const METHOD_NOT_ALLOWED: &str = "Method Not Allowed";
-    pub const NOT_ACCEPTABLE: &str = "Not Acceptable";
-    pub const PROXY_AUTHENTICATION_REQUIRED: &str = "Proxy Authentication Required";
-    pub const REQUEST_TIMEOUT: &str = "Request Timeout";
-    pub const GONE: &str = "Gone";
-    pub const PRECONDITION_FAILED: &str = "Precondition Failed";
-    pub const REQUEST_MESSAGE_BODY_TOO_LARGE: &str = "Request Message Body Too Large";
-    pub const REQUEST_URI_TOO_LONG: &str = "Request-URI Too Long";
-    pub const UNSUPPORTED_MEDIA_TYPE: &str = "Unsupported Media Type";
-    pub const PARAMETER_NOT_UNDERSTOOD: &str = "Parameter Not Understood";
-    pub const RESERVED: &str = "reserved";
-    pub const NOT_ENOUGH_BANDWIDTH: &str = "Not Enough Bandwidth";
-    pub const SESSION_NOT_FOUND: &str = "Session Not Found";
-    pub const METHOD_NOT_VALID_IN_THIS_STATE: &str = "Method Not Valid in This State";
-    pub const HEADER_FIELD_NOT_VALID_FOR_RESOURCE: &str = "Header Field Not Valid for Resource";
-    pub const INVALID_RANGE: &str = "Invalid Range";
-    pub const PARAMETER_IS_READ_ONLY: &str = "Parameter Is Read-Only";
-    pub const AGGREGATE_OPERATION_NOT_ALLOWED: &str = "Aggregate Operation Not Allowed";
-    pub const ONLY_AGGREGATE_OPERATION_ALLOWED: &str = "Only Aggregate Operation Allowed";
-    pub const UNSUPPORTED_TRANSPORT: &str = "Unsupported Transport";
-    pub const DESTINATION_UNREACHABLE: &str = "Destination Unreachable";
-    pub const DESTINATION_PROHIBITED: &str = "Destination Prohibited";
-    pub const DATA_TRANSPORT_NOT_READY_YET: &str = "Data Transport Not Ready Yet";
-    pub const NOTIFICATION_REASON_UNKNOWN: &str = "Notification Reason Unknown";
-    pub const KEY_MANAGEMENT_ERROR: &str = "Key Management Error";
-    pub const CONNECTION_AUTHORIZATION_REQUIRED: &str = "Connection Authorization Required";
-    pub const CONNECTION_CREDENTIALS_NOT_ACCEPTED: &str = "Connection Credentials Not Accepted";
-    pub const FAILURE_TO_ESTABLISH_SECURE_CONNECTION: &str =
-        "Failure to Establish Secure Connection";
-    pub const INTERNAL_SERVER_ERROR: &str = "Internal Server Error";
-    pub const NOT_IMPLEMENTED: &str = "Not Implemented";
-    pub const BAD_GATEWAY: &str = "Bad Gateway";
-    pub const SERVICE_UNAVAILABLE: &str = "Service Unavailable";
-    pub const GATEWAY_TIMEOUT: &str = "Gateway Timeout";
-    pub const RTSP_VERSION_NOT_SUPPORTED: &str = "RTSP Version Not Supported";
-    pub const OPTION_NOT_SUPPORTED: &str = "Option Not Supported";
-    pub const PROXY_UNAVAILABLE: &str = "Proxy Unavailable";
+pub(crate) struct StatusV1;
+pub(crate) struct StatusV2;
+const V2_CODES: &[SpecRef] =
+    &[media_standards::RFC7826.reference(RefRole::ValueTable, Some("Table 4"))];
+
+// One list drives the accepted business codes, their default phrases and both
+// inspection tables. Some RTSP 1.0 codes are defined but not accepted by this
+// decoder. A complete rejected token can still be inspected.
+macro_rules! status_codes {
+    (
+        both { $($code:literal $variant:ident $name:ident $label:literal;)+ }
+        v2_only { $($extra:literal $other:ident $other_name:ident $other_label:literal;)+ }
+    ) => {
+        pub mod status_description {
+            $(pub const $name: &str = $label;)+
+            $(pub const $other_name: &str = $other_label;)+
+        }
+
+        /// Accepted numeric codes. Variant names follow RTSP 2.0 and do not
+        /// determine a response's meaning without its protocol version.
+        #[repr(u16)]
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub enum RtspStatus {
+            $($variant = $code,)+
+            $($other = $extra,)+
+        }
+
+        impl TryFrom<u16> for RtspStatus {
+            type Error = RtspMessageError;
+
+            fn try_from(value: u16) -> Result<Self, Self::Error> {
+                match value {
+                    $($code => Ok(Self::$variant),)+
+                    $($extra => Ok(Self::$other),)+
+                    _ => Err(RtspMessageError::UnknownStatusCode(value)),
+                }
+            }
+        }
+
+        impl RtspStatus {
+            pub(crate) const fn reason_phrase(self, version: &RtspVersion) -> Option<&'static str> {
+                match (version, self) {
+                    (RtspVersion::V1, $(Self::$variant)|+) => Some(self.v1_phrase()),
+                    (RtspVersion::V2, _) => Some(self.default_phrase()),
+                    _ => None,
+                }
+            }
+
+            const fn default_phrase(self) -> &'static str {
+                match self {
+                    $(Self::$variant => status_description::$name,)+
+                    $(Self::$other => status_description::$other_name,)+
+                }
+            }
+
+            const fn decimal(self) -> &'static str {
+                match self {
+                    $(Self::$variant => stringify!($code),)+
+                    $(Self::$other => stringify!($extra),)+
+                }
+            }
+        }
+
+        impl InspectValues for StatusV1 {
+            const TABLE: &'static ValueTable = &ValueTable::new(
+                "rtsp.status.v1",
+                &[],
+                &ValueTable::sorted([
+                    $(RtspStatus::$variant.v1_assignment(),)+
+                    v1_code(201, "Created"),
+                    v1_code(250, "Low on Storage Space"),
+                    v1_code(300, "Multiple Choices"),
+                    v1_code(411, "Length Required"),
+                ]),
+            );
+        }
+
+        impl InspectValues for StatusV2 {
+            const TABLE: &'static ValueTable = &ValueTable::new(
+                "rtsp.status.v2",
+                V2_CODES,
+                &ValueTable::sorted([
+                    $(RtspStatus::$variant.v2_assignment(),)+
+                    $(RtspStatus::$other.v2_assignment(),)+
+                ]),
+            );
+        }
+    };
 }
 
-#[repr(u16)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
-#[inspect(table = "rtsp.status", spec = media_standards::RFC7826, clause = "Table 4")]
-pub enum RtspStatus {
-    Continue = 100,
-    OK = 200,
-    MovedPermanently = 301,
-    Found = 302,
-    SeeOther = 303,
-    NotModified = 304,
-    UseProxy = 305,
-    BadRequest = 400,
-    Unauthorized = 401,
-    /// Reserved for future use.
-    #[inspect(status = reserved, clause = "17.4.3")]
-    PaymentRequired = 402,
-    Forbidden = 403,
-    NotFound = 404,
-    MethodNotAllowed = 405,
-    NotAcceptable = 406,
-    ProxyAuthenticationRequired = 407,
-    RequestTimeout = 408,
-    Gone = 410,
-    PreconditionFailed = 412,
-    RequestMessageBodyTooLarge = 413,
-    RequestUriTooLong = 414,
-    UnsupportedMediaType = 415,
-    ParameterNotUnderstood = 451,
-    /// Reserved in RTSP 2.0. RTSP 1.0 used this for a missing conference.
-    #[inspect(status = reserved, reference(spec = media_standards::RFC2326, clause = "11.3.3"))]
-    Reserved = 452,
-    NotEnoughBandwidth = 453,
-    SessionNotFound = 454,
-    MethodNotValidInThisState = 455,
-    HeaderFieldNotValidForResource = 456,
-    InvalidRange = 457,
-    ParameterIsReadOnly = 458,
-    AggregateOperationNotAllowed = 459,
-    OnlyAggregateOperationAllowed = 460,
-    UnsupportedTransport = 461,
-    DestinationUnreachable = 462,
-    DestinationProhibited = 463,
-    DataTransportNotReadyYet = 464,
-    NotificationReasonUnknown = 465,
-    KeyManagementError = 466,
-    ConnectionAuthorizationRequired = 470,
-    ConnectionCredentialsNotAccepted = 471,
-    FailureToEstablishSecureConnection = 472,
-    InternalServerError = 500,
-    NotImplemented = 501,
-    BadGateWay = 502,
-    ServiceUnavailable = 503,
-    GatewayTimeout = 504,
-    RtspVersionNotSupported = 505,
-    OptionNotSupported = 551,
-    ProxyUnavailable = 553,
+status_codes! {
+    both {
+        100 Continue CONTINUE "Continue";
+        200 OK OK "OK";
+        301 MovedPermanently MOVED_PERMANENTLY "Moved Permanently";
+        302 Found FOUND "Found";
+        303 SeeOther SEE_OTHER "See Other";
+        304 NotModified NOT_MODIFIED "Not Modified";
+        305 UseProxy USE_PROXY "Use Proxy";
+        400 BadRequest BAD_REQUEST "Bad Request";
+        401 Unauthorized UNAUTHORIZED "Unauthorized";
+        402 PaymentRequired PAYMENT_REQUIRED "Payment Required";
+        403 Forbidden FORBIDDEN "Forbidden";
+        404 NotFound NOT_FOUND "Not Found";
+        405 MethodNotAllowed METHOD_NOT_ALLOWED "Method Not Allowed";
+        406 NotAcceptable NOT_ACCEPTABLE "Not Acceptable";
+        407 ProxyAuthenticationRequired PROXY_AUTHENTICATION_REQUIRED "Proxy Authentication Required";
+        408 RequestTimeout REQUEST_TIMEOUT "Request Timeout";
+        410 Gone GONE "Gone";
+        412 PreconditionFailed PRECONDITION_FAILED "Precondition Failed";
+        413 RequestMessageBodyTooLarge REQUEST_MESSAGE_BODY_TOO_LARGE "Request Message Body Too Large";
+        414 RequestUriTooLong REQUEST_URI_TOO_LONG "Request-URI Too Long";
+        415 UnsupportedMediaType UNSUPPORTED_MEDIA_TYPE "Unsupported Media Type";
+        451 ParameterNotUnderstood PARAMETER_NOT_UNDERSTOOD "Parameter Not Understood";
+        452 Reserved RESERVED "reserved";
+        453 NotEnoughBandwidth NOT_ENOUGH_BANDWIDTH "Not Enough Bandwidth";
+        454 SessionNotFound SESSION_NOT_FOUND "Session Not Found";
+        455 MethodNotValidInThisState METHOD_NOT_VALID_IN_THIS_STATE "Method Not Valid in This State";
+        456 HeaderFieldNotValidForResource HEADER_FIELD_NOT_VALID_FOR_RESOURCE "Header Field Not Valid for Resource";
+        457 InvalidRange INVALID_RANGE "Invalid Range";
+        458 ParameterIsReadOnly PARAMETER_IS_READ_ONLY "Parameter Is Read-Only";
+        459 AggregateOperationNotAllowed AGGREGATE_OPERATION_NOT_ALLOWED "Aggregate Operation Not Allowed";
+        460 OnlyAggregateOperationAllowed ONLY_AGGREGATE_OPERATION_ALLOWED "Only Aggregate Operation Allowed";
+        461 UnsupportedTransport UNSUPPORTED_TRANSPORT "Unsupported Transport";
+        462 DestinationUnreachable DESTINATION_UNREACHABLE "Destination Unreachable";
+        463 DestinationProhibited DESTINATION_PROHIBITED "Destination Prohibited";
+        500 InternalServerError INTERNAL_SERVER_ERROR "Internal Server Error";
+        501 NotImplemented NOT_IMPLEMENTED "Not Implemented";
+        502 BadGateWay BAD_GATEWAY "Bad Gateway";
+        503 ServiceUnavailable SERVICE_UNAVAILABLE "Service Unavailable";
+        504 GatewayTimeout GATEWAY_TIMEOUT "Gateway Timeout";
+        505 RtspVersionNotSupported RTSP_VERSION_NOT_SUPPORTED "RTSP Version Not Supported";
+        551 OptionNotSupported OPTION_NOT_SUPPORTED "Option Not Supported";
+    }
+    v2_only {
+        464 DataTransportNotReadyYet DATA_TRANSPORT_NOT_READY_YET "Data Transport Not Ready Yet";
+        465 NotificationReasonUnknown NOTIFICATION_REASON_UNKNOWN "Notification Reason Unknown";
+        466 KeyManagementError KEY_MANAGEMENT_ERROR "Key Management Error";
+        470 ConnectionAuthorizationRequired CONNECTION_AUTHORIZATION_REQUIRED "Connection Authorization Required";
+        471 ConnectionCredentialsNotAccepted CONNECTION_CREDENTIALS_NOT_ACCEPTED "Connection Credentials Not Accepted";
+        472 FailureToEstablishSecureConnection FAILURE_TO_ESTABLISH_SECURE_CONNECTION "Failure to Establish Secure Connection";
+        553 ProxyUnavailable PROXY_UNAVAILABLE "Proxy Unavailable";
+    }
+}
+
+const fn v1_code(code: u16, label: &'static str) -> ValueInfo {
+    const CODES: &[SpecRef] =
+        &[media_standards::RFC2326.reference(RefRole::ValueTable, Some("7.1.1"))];
+    ValueInfo {
+        key: ValueKey::Exact(code as u64),
+        label,
+        summary: None,
+        status: ValueStatus::Assigned,
+        refs: CODES,
+    }
+}
+
+impl RtspStatus {
+    // A bare status can supply a phrase only if both editions agree.
+    fn shared_phrase(self) -> Option<&'static str> {
+        self.reason_phrase(&RtspVersion::V1)
+            .filter(|phrase| *phrase == self.default_phrase())
+    }
+
+    const fn v1_phrase(self) -> &'static str {
+        match self {
+            Self::Found => "Moved Temporarily",
+            Self::RequestTimeout => "Request Time-out",
+            Self::RequestMessageBodyTooLarge => "Request Entity Too Large",
+            Self::RequestUriTooLong => "Request-URI Too Large",
+            Self::Reserved => "Conference Not Found",
+            Self::DestinationProhibited => "Key Management Failure",
+            Self::GatewayTimeout => "Gateway Time-out",
+            _ => self.default_phrase(),
+        }
+    }
+
+    const fn v1_assignment(self) -> ValueInfo {
+        // RFC 2326 §11 reuses HTTP/1.1 (RFC 2068) status definitions.
+        const PAYMENT: &[SpecRef] = &[
+            media_standards::RFC2326.reference(RefRole::ValueTable, Some("7.1.1")),
+            media_standards::RFC2068.reference(RefRole::Semantics, Some("10.4.3")),
+        ];
+        const CONFERENCE: &[SpecRef] =
+            &[media_standards::RFC2326.reference(RefRole::ValueTable, Some("11.3.3"))];
+        const KEY_MANAGEMENT: &[SpecRef] =
+            &[media_standards::RFC4567.reference(RefRole::ValueTable, Some("3.2"))];
+        let mut row = v1_code(self as u16, self.v1_phrase());
+        match self {
+            Self::PaymentRequired => {
+                row.status = ValueStatus::Reserved;
+                row.refs = PAYMENT;
+            }
+            Self::Reserved => row.refs = CONFERENCE,
+            Self::DestinationProhibited => row.refs = KEY_MANAGEMENT,
+            _ => {}
+        }
+        row
+    }
+
+    const fn v2_assignment(self) -> ValueInfo {
+        const SEE_OTHER: &[SpecRef] =
+            &[media_standards::RFC7826.reference(RefRole::Constraint, Some("17.3.4"))];
+        const PAYMENT: &[SpecRef] =
+            &[media_standards::RFC7826.reference(RefRole::Semantics, Some("17.4.3"))];
+        const RESERVED: &[SpecRef] =
+            &[media_standards::RFC7826.reference(RefRole::Constraint, Some("17.4.16"))];
+        let (status, refs): (_, &[SpecRef]) = match self {
+            Self::SeeOther => (ValueStatus::Forbidden, SEE_OTHER),
+            Self::PaymentRequired => (ValueStatus::Reserved, PAYMENT),
+            Self::Reserved => (ValueStatus::Reserved, RESERVED),
+            _ => (ValueStatus::Assigned, &[]),
+        };
+        ValueInfo {
+            key: ValueKey::Exact(self as u64),
+            label: self.default_phrase(),
+            summary: None,
+            status,
+            refs,
+        }
+    }
+}
+
+// An unbound status is just a number. The response reader supplies its version.
+impl InspectLabel for RtspStatus {}
+
+impl fmt::Debug for RtspStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&u16::from(*self), f)
+    }
 }
 
 impl From<RtspStatus> for u16 {
@@ -121,143 +246,18 @@ impl From<RtspStatus> for u16 {
     }
 }
 
-impl TryFrom<u16> for RtspStatus {
-    type Error = RtspMessageError;
-    fn try_from(value: u16) -> Result<Self, Self::Error> {
-        match value {
-            100 => Ok(Self::Continue),
-            200 => Ok(Self::OK),
-            301 => Ok(Self::MovedPermanently),
-            302 => Ok(Self::Found),
-            303 => Ok(Self::SeeOther),
-            304 => Ok(Self::NotModified),
-            305 => Ok(Self::UseProxy),
-            400 => Ok(Self::BadRequest),
-            401 => Ok(Self::Unauthorized),
-            402 => Ok(Self::PaymentRequired),
-            403 => Ok(Self::Forbidden),
-            404 => Ok(Self::NotFound),
-            405 => Ok(Self::MethodNotAllowed),
-            406 => Ok(Self::NotAcceptable),
-            407 => Ok(Self::ProxyAuthenticationRequired),
-            408 => Ok(Self::RequestTimeout),
-            410 => Ok(Self::Gone),
-            412 => Ok(Self::PreconditionFailed),
-            413 => Ok(Self::RequestMessageBodyTooLarge),
-            414 => Ok(Self::RequestUriTooLong),
-            415 => Ok(Self::UnsupportedMediaType),
-            451 => Ok(Self::ParameterNotUnderstood),
-            452 => Ok(Self::Reserved),
-            453 => Ok(Self::NotEnoughBandwidth),
-            454 => Ok(Self::SessionNotFound),
-            455 => Ok(Self::MethodNotValidInThisState),
-            456 => Ok(Self::HeaderFieldNotValidForResource),
-            457 => Ok(Self::InvalidRange),
-            458 => Ok(Self::ParameterIsReadOnly),
-            459 => Ok(Self::AggregateOperationNotAllowed),
-            460 => Ok(Self::OnlyAggregateOperationAllowed),
-            461 => Ok(Self::UnsupportedTransport),
-            462 => Ok(Self::DestinationUnreachable),
-            463 => Ok(Self::DestinationProhibited),
-            464 => Ok(Self::DataTransportNotReadyYet),
-            465 => Ok(Self::NotificationReasonUnknown),
-            466 => Ok(Self::KeyManagementError),
-            470 => Ok(Self::ConnectionAuthorizationRequired),
-            471 => Ok(Self::ConnectionCredentialsNotAccepted),
-            472 => Ok(Self::FailureToEstablishSecureConnection),
-            500 => Ok(Self::InternalServerError),
-            501 => Ok(Self::NotImplemented),
-            502 => Ok(Self::BadGateWay),
-            503 => Ok(Self::ServiceUnavailable),
-            504 => Ok(Self::GatewayTimeout),
-            505 => Ok(Self::RtspVersionNotSupported),
-            551 => Ok(Self::OptionNotSupported),
-            553 => Ok(Self::ProxyUnavailable),
-            _ => Err(RtspMessageError::UnknownStatusCode(value)),
-        }
-    }
-}
-
 impl From<RtspStatus> for &'static str {
-    fn from(val: RtspStatus) -> Self {
-        match val {
-            RtspStatus::Continue => status_description::CONTINUE,
-            RtspStatus::OK => status_description::OK,
-            RtspStatus::MovedPermanently => status_description::MOVED_PERMANENTLY,
-            RtspStatus::Found => status_description::FOUND,
-            RtspStatus::SeeOther => status_description::SEE_OTHER,
-            RtspStatus::NotModified => status_description::NOT_MODIFIED,
-            RtspStatus::UseProxy => status_description::USE_PROXY,
-            RtspStatus::BadRequest => status_description::BAD_REQUEST,
-            RtspStatus::Unauthorized => status_description::UNAUTHORIZED,
-            RtspStatus::PaymentRequired => status_description::PAYMENT_REQUIRED,
-            RtspStatus::Forbidden => status_description::FORBIDDEN,
-            RtspStatus::NotFound => status_description::NOT_FOUND,
-            RtspStatus::MethodNotAllowed => status_description::METHOD_NOT_ALLOWED,
-            RtspStatus::NotAcceptable => status_description::NOT_ACCEPTABLE,
-            RtspStatus::ProxyAuthenticationRequired => {
-                status_description::PROXY_AUTHENTICATION_REQUIRED
-            }
-            RtspStatus::RequestTimeout => status_description::REQUEST_TIMEOUT,
-            RtspStatus::Gone => status_description::GONE,
-            RtspStatus::PreconditionFailed => status_description::PRECONDITION_FAILED,
-            RtspStatus::RequestMessageBodyTooLarge => {
-                status_description::REQUEST_MESSAGE_BODY_TOO_LARGE
-            }
-            RtspStatus::RequestUriTooLong => status_description::REQUEST_URI_TOO_LONG,
-            RtspStatus::UnsupportedMediaType => status_description::UNSUPPORTED_MEDIA_TYPE,
-            RtspStatus::ParameterNotUnderstood => status_description::PARAMETER_NOT_UNDERSTOOD,
-            RtspStatus::Reserved => status_description::RESERVED,
-            RtspStatus::NotEnoughBandwidth => status_description::NOT_ENOUGH_BANDWIDTH,
-            RtspStatus::SessionNotFound => status_description::SESSION_NOT_FOUND,
-            RtspStatus::MethodNotValidInThisState => {
-                status_description::METHOD_NOT_VALID_IN_THIS_STATE
-            }
-            RtspStatus::HeaderFieldNotValidForResource => {
-                status_description::HEADER_FIELD_NOT_VALID_FOR_RESOURCE
-            }
-            RtspStatus::InvalidRange => status_description::INVALID_RANGE,
-            RtspStatus::ParameterIsReadOnly => status_description::PARAMETER_IS_READ_ONLY,
-            RtspStatus::AggregateOperationNotAllowed => {
-                status_description::AGGREGATE_OPERATION_NOT_ALLOWED
-            }
-            RtspStatus::OnlyAggregateOperationAllowed => {
-                status_description::ONLY_AGGREGATE_OPERATION_ALLOWED
-            }
-            RtspStatus::UnsupportedTransport => status_description::UNSUPPORTED_TRANSPORT,
-            RtspStatus::DestinationUnreachable => status_description::DESTINATION_UNREACHABLE,
-            RtspStatus::DestinationProhibited => status_description::DESTINATION_PROHIBITED,
-            RtspStatus::DataTransportNotReadyYet => {
-                status_description::DATA_TRANSPORT_NOT_READY_YET
-            }
-            RtspStatus::NotificationReasonUnknown => {
-                status_description::NOTIFICATION_REASON_UNKNOWN
-            }
-            RtspStatus::KeyManagementError => status_description::KEY_MANAGEMENT_ERROR,
-            RtspStatus::ConnectionAuthorizationRequired => {
-                status_description::CONNECTION_AUTHORIZATION_REQUIRED
-            }
-            RtspStatus::ConnectionCredentialsNotAccepted => {
-                status_description::CONNECTION_CREDENTIALS_NOT_ACCEPTED
-            }
-            RtspStatus::FailureToEstablishSecureConnection => {
-                status_description::FAILURE_TO_ESTABLISH_SECURE_CONNECTION
-            }
-            RtspStatus::InternalServerError => status_description::INTERNAL_SERVER_ERROR,
-            RtspStatus::NotImplemented => status_description::NOT_IMPLEMENTED,
-            RtspStatus::BadGateWay => status_description::BAD_GATEWAY,
-            RtspStatus::ServiceUnavailable => status_description::SERVICE_UNAVAILABLE,
-            RtspStatus::GatewayTimeout => status_description::GATEWAY_TIMEOUT,
-            RtspStatus::RtspVersionNotSupported => status_description::RTSP_VERSION_NOT_SUPPORTED,
-            RtspStatus::OptionNotSupported => status_description::OPTION_NOT_SUPPORTED,
-            RtspStatus::ProxyUnavailable => status_description::PROXY_UNAVAILABLE,
-        }
+    fn from(value: RtspStatus) -> Self {
+        value.shared_phrase().unwrap_or_else(|| value.decimal())
     }
 }
 
-impl Display for RtspStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let description: &str = (*self).into();
-        f.write_str(format!("{} {}", Into::<u16>::into(*self), description).as_str())
+impl fmt::Display for RtspStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.decimal())?;
+        if let Some(phrase) = self.shared_phrase() {
+            write!(f, " {phrase}")?;
+        }
+        Ok(())
     }
 }
