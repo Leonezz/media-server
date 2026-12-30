@@ -13,7 +13,8 @@ mod usac;
 use std::ops::Range;
 
 use crate::mpeg4_configuration::sbr_header::{BandParameters, BsHeaderExtra2, SbrBands, SbrHeader};
-use crate::sbr::InverseFilterMode;
+use crate::sbr::{InverseFilterMode, MAX_FIXED};
+use crate::usac_frame::InterTesMode;
 
 use super::{DecodeError, qmf, syntax::Input};
 use grid::Grid;
@@ -53,6 +54,8 @@ pub struct Envelope {
     /// Time in QMF slots (32 samples at the core rate), not PCM samples.
     pub slots: Range<usize>,
     pub high_resolution: bool,
+    /// Explicit gamma zero and absent shaping have distinct syntax.
+    pub inter_tes: Option<InterTesMode>,
     /// Dequantized target energy in each transmitted frequency interval.
     pub energy: Vec<f32>,
     /// Noise-to-signal ratios per noise band (QOrig), before limiting.
@@ -114,6 +117,7 @@ pub(super) struct Packet {
     grid: Grid,
     invf: Vec<InverseFilterMode>,
     harmonics: Vec<bool>,
+    inter_tes: [Option<InterTesMode>; MAX_FIXED],
     // Quantized values remain available as temporal predictors even after
     // a coupled level/balance pair has been converted to left and right.
     levels: Vec<Vec<i16>>,
@@ -143,6 +147,7 @@ impl Packet {
             grid,
             invf: Vec::new(),
             harmonics: Vec::new(),
+            inter_tes: [None; MAX_FIXED],
             levels: Vec::new(),
             floors: Vec::new(),
             energy: Vec::new(),
@@ -183,6 +188,7 @@ impl Packet {
                 .map(|(i, values)| Envelope {
                     slots: self.grid.borders[i]..self.grid.borders[i + 1],
                     high_resolution: self.grid.high[i],
+                    inter_tes: self.inter_tes[i],
                     energy: values.iter().map(|&x| x as f32).collect(),
                     noise: self.noise[usize::from(i >= self.grid.middle)]
                         .iter()

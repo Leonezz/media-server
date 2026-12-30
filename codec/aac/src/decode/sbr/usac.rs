@@ -108,6 +108,9 @@ fn append_element(
             || vec![false; data.frequencies.grid(true).len() - 1],
             |s| s.harmonics.bs_add_harmonic.clone(),
         );
+        for (i, row) in rows.iter().enumerate() {
+            packet.inter_tes[i] = row.bs_inter_temp_shape_mode;
+        }
         let prior = previous.get(index).and_then(|ch| ch.last.as_ref());
         let coding = |kind| Coding::new(packet.grid.coarse, coupled && side != 0, kind);
         packet.levels = reconstruct(

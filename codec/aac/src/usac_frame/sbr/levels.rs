@@ -20,6 +20,18 @@ pub enum InterTesMode {
     Gamma4 = 3,
 }
 
+impl InterTesMode {
+    /// ISO/IEC 23003-3:2020, Table 121. Code 3 selects a gain factor of 4.
+    pub const fn gamma(self) -> u8 {
+        match self {
+            Self::Gamma0 => 0,
+            Self::Gamma1 => 1,
+            Self::Gamma2 => 2,
+            Self::Gamma4 => 4,
+        }
+    }
+}
+
 impl From<InterTesMode> for u8 {
     fn from(mode: InterTesMode) -> Self {
         mode as u8

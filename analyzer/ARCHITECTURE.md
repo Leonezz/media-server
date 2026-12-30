@@ -1423,8 +1423,11 @@ channels share timing and inverse filtering while retaining separate
 predictors. Embedded pre-roll primes the entire signal path. Publish the
 new history only after all elements have rendered successfully.
 Reject other ratios, LFE with SBR and MPEG Surround at binding. Check
-harmonic transposition, PVC mode, pre-processing and nonzero inter-TES
-on the actual frame, including any required pre-roll children. Enabling
+harmonic transposition, PVC mode and pre-processing on the actual frame,
+including any required pre-roll children. Apply inter-TES independently
+to each channel and envelope after gain and noise adjustment and before
+adding tones. The probe retains explicit zero separately from an absent
+mode. Enabling
 HBE in the configuration delays the analysis input by one core frame
 even when the frame selects conventional patching. Each affected channel
 retains its overlapped block until the next successful decode. Startup

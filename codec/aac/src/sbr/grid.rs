@@ -8,7 +8,7 @@ const MAX_RELATIVE: usize = 3;
 const MAX_VARIABLE: usize = 5;
 #[cfg(feature = "decode")]
 pub(crate) const MAX_AAC_FIXED: usize = 4;
-pub(super) const MAX_FIXED: usize = 8;
+pub(crate) const MAX_FIXED: usize = 8;
 pub(crate) const USAC_SLOTS: u8 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]

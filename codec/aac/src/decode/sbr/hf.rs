@@ -7,7 +7,7 @@ use std::ops::Range;
 use num::complex::Complex64 as C;
 
 use super::{Packet, qmf::Row, tables::NOISE};
-use crate::sbr::InverseFilterMode;
+use crate::{sbr::InverseFilterMode, usac_frame::InterTesMode};
 
 fn predictor(low: &[Row], band: usize) -> (C, C) {
     let (mut r01, mut r02, mut r12) = (C::default(), C::default(), C::default());
@@ -140,13 +140,13 @@ impl Adjustment {
             let tones = self.tones(packet, i);
             let levels = levels(&rows[time.clone()], packet, i, tones, attack);
             let smooth = packet.settings.extra2.is_some_and(|s| !s.bs_smoothing_mode);
-            self.assemble(
-                &mut rows[time],
-                &levels,
-                packet.bands.range(),
-                attack,
-                smooth,
-            );
+            let interval = &mut rows[time];
+            let bands = packet.bands.range();
+            self.apply_gain_and_noise(interval, &levels, bands.clone(), attack, smooth);
+            if let Some(mode) = packet.inter_tes[i] {
+                inter_tes(interval, bands.clone(), mode);
+            }
+            self.add_tones(interval, &levels, bands);
             last_tones = tones;
         }
         self.previous_tones = last_tones;
@@ -208,7 +208,7 @@ impl Adjustment {
         tones
     }
 
-    fn assemble(
+    fn apply_gain_and_noise(
         &mut self,
         rows: &mut [Row],
         levels: &Curve,
@@ -243,22 +243,65 @@ impl Adjustment {
                 }
                 row[k] *= gain;
                 self.noise_index = (self.noise_index + 1) % NOISE.len();
-                if sine != 0. {
-                    let odd = if k % 2 == 0 { 1. } else { -1. };
-                    match self.phase {
-                        0 => row[k].re += sine,
-                        1 => row[k].im += odd * sine,
-                        2 => row[k].re -= sine,
-                        _ => row[k].im -= odd * sine,
-                    }
-                } else if !attack {
+                if sine == 0. && !attack {
                     let (re, im) = NOISE[self.noise_index];
                     row[k] += C::new(f64::from(re), f64::from(im)) * (noise / 2147483648.);
                 }
             }
-            self.phase = (self.phase + 1) & 3;
             self.curves.rotate_right(1);
             self.curves[0] = *levels;
+        }
+    }
+
+    fn add_tones(&mut self, rows: &mut [Row], levels: &Curve, bands: Range<usize>) {
+        for k in bands {
+            let sine = levels[k].sine;
+            if sine == 0. {
+                continue;
+            }
+            let odd = if k % 2 == 0 { 1. } else { -1. };
+            for (i, row) in rows.iter_mut().enumerate() {
+                match (self.phase + i) & 3 {
+                    0 => row[k].re += sine,
+                    1 => row[k].im += odd * sine,
+                    2 => row[k].re -= sine,
+                    _ => row[k].im -= odd * sine,
+                }
+            }
+        }
+        self.phase = (self.phase + rows.len()) & 3;
+    }
+}
+
+// ISO/IEC 23003-3:2020, 7.6.3. Shape the adjusted signal and noise
+// together. The tones are added separately, after energy normalization.
+fn inter_tes(rows: &mut [Row], bands: Range<usize>, mode: InterTesMode) {
+    const EPSILON: f64 = 1e-6;
+    const MIN_GAIN: f64 = 0.2;
+    if mode == InterTesMode::Gamma0 || rows.is_empty() {
+        return;
+    }
+    let energy = |samples: &[C]| samples.iter().map(C::norm_sqr).sum::<f64>();
+    let low = |row: &Row| energy(&row[..bands.start]);
+    let mean = rows.iter().map(low).sum::<f64>() / rows.len() as f64;
+    let gamma = f64::from(mode.gamma());
+    let mut before = 0.;
+    let mut after = 0.;
+    for row in rows.iter_mut() {
+        let envelope = (low(row) / (mean + EPSILON)).sqrt();
+        let gain = (1. + gamma * (envelope - 1.)).max(MIN_GAIN);
+        let high = &mut row[bands.clone()];
+        let power = energy(high);
+        before += power;
+        after += gain * gain * power;
+        for sample in high {
+            *sample *= gain;
+        }
+    }
+    let scale = (before / (after + EPSILON)).sqrt();
+    for row in rows {
+        for sample in &mut row[bands.clone()] {
+            *sample *= scale;
         }
     }
 }
@@ -334,4 +377,34 @@ fn levels(rows: &[Row], p: &Packet, i: usize, tones: u64, attack: bool) -> Curve
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shaping_clamps_the_quiet_slot_and_preserves_envelope_energy() {
+        let mut rows = [[C::new(0., 0.); 64]; 2];
+        rows[1][0] = C::new(0., 2.);
+        for row in &mut rows {
+            row[1] = C::new(3., 4.);
+            row[2] = C::new(-4., 3.);
+            row[3] = C::new(120., 100.);
+        }
+        let original = rows;
+        inter_tes(&mut rows, 1..3, InterTesMode::Gamma4);
+        let loud = 1. + 4. * (2. / (2.0_f64 + 1e-6).sqrt() - 1.);
+        let scale = (100. / (50. * (0.04 + loud * loud) + 1e-6)).sqrt();
+        for ((row, before), gain) in rows.iter().zip(original).zip([0.2, loud]) {
+            assert_eq!(row[0], before[0]);
+            assert_eq!(&row[3..], &before[3..]);
+            for k in 1..3 {
+                assert!((row[k] - before[k] * (gain * scale)).norm() < 1e-12);
+            }
+        }
+        let mut silent = [[C::new(0., 0.); 64]; 2];
+        inter_tes(&mut silent, 1..3, InterTesMode::Gamma4);
+        assert!(silent.iter().flatten().all(|x| *x == C::default()));
+    }
 }

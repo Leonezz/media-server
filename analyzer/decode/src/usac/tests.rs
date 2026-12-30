@@ -301,6 +301,38 @@ fn continuous_fd_history_replaces_a_bad_cold_tcx_transition() {
 }
 
 #[test]
+fn inter_tes_reports_the_selected_factor_including_explicit_zero() {
+    let asc = &[0xf9, 0x46, 0x23, 0x61, 0, 0x4b, 0x20];
+    let selected = &[
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0, 0x03, 0x23, 0xa0, 0x1d, 0x76, 0x52, 0, 0x40,
+    ];
+    let zero = &[0x14, 0x80, 0x17, 0xd1, 0x70, 0x1c, 0, 0, 0, 0, 0x02, 0];
+    let absent = &[
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0, 0x03, 0x23, 0xa0, 0x05, 0xd9, 0x48, 0x01,
+    ];
+    let s = file(&[(asc, &[selected, zero, absent])]);
+    let caps = s.track_capabilities(TrackId(0)).unwrap();
+    assert!(caps.preview_compatible && caps.syntax_inspectable);
+    let mut cursor = crate::playback().audio();
+    for (id, gamma) in [(1, Some("4")), (2, Some("0")), (3, None)] {
+        let chunk = cursor.decode_audio(&s, FrameId(id)).unwrap();
+        let probe = chunk.probe.unwrap();
+        let region = probe
+            .regions
+            .iter()
+            .find(|r| r.label.starts_with("SBR 0 "))
+            .unwrap();
+        let factor = region
+            .fields
+            .iter()
+            .find_map(|(k, v)| (*k == "inter-TES γ").then_some(v.as_str()));
+        assert_eq!(factor, gamma);
+        assert_eq!(region.samples, 0..2048);
+        assert_eq!(region.sources[0].frame_id, FrameId(id));
+    }
+}
+
+#[test]
 fn sbr_replay_maps_full_rate_samples_without_half_rate_window_ownership() {
     let asc = &[0xf9, 0x46, 0x23, 0x61, 0, 0x0b, 0x20];
     // Zero-band FD, conventional 2:1 SBR with three added tones.

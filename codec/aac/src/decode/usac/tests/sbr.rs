@@ -334,8 +334,76 @@ fn embedded_frames_prime_the_qmf_bank_and_rollback_with_the_outer_frame() {
     assert_eq!(d.decode_pcm(bytes).unwrap(), expected);
 }
 
+const SHAPING: &[u8] = &[0x1b, 0x08, 0x02, 0x59, 0];
+
 #[test]
-fn only_active_pvc_or_inter_tes_block_the_conventional_path() {
+fn inter_tes_scales_the_adjusted_high_bands_but_keeps_the_added_tones() {
+    use crate::usac_frame::InterTesMode::*;
+    let plain = decode(&mut decoder(CONFIG), START);
+    // Same spectrum, three tones and unchanged envelope levels. Only the
+    // shaping flag and its optional two-bit mode vary between these AUs.
+    let absent = &[
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0, 0x03, 0x23, 0xa0, 0x05, 0xd9, 0x48, 0x01,
+    ];
+    let mut packet = [
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0, 0x03, 0x23, 0xa0, 0x11, 0x76, 0x52, 0, 0x40,
+    ];
+    assert_eq!(decode(&mut decoder(SHAPING), absent), plain);
+    for (flag_and_mode, mode, expected) in [
+        (0x11, Gamma0, 64),
+        (0x15, Gamma1, 22),
+        (0x19, Gamma2, 15),
+        (0x1d, Gamma4, 8),
+    ] {
+        packet[11] = flag_and_mode;
+        let out = decoder(SHAPING)
+            .decode(Bytes::copy_from_slice(&packet))
+            .unwrap();
+        assert_eq!(out.sbr[0].envelopes[0].inter_tes, Some(mode));
+        assert_eq!(out.pcm, decode(&mut decoder(SHAPING), &packet));
+        assert_eq!(out.pcm == plain, mode == Gamma0);
+        check(out.pcm[959], expected);
+    }
+}
+
+#[test]
+fn shaping_modes_belong_to_each_channel_across_a_coupling_change() {
+    use crate::usac_frame::InterTesMode::*;
+    let mut pair = decoder(&[0x1b, 0x10, 0x22, 0x59, 0]);
+    // Silent cores exercise normalization at zero low-band energy.
+    for (packet, coupled, modes, expected) in [
+        (
+            [
+                0x80, 0, 0, 0, 0, 0x01, 0x80, 0x01, 0, 0, 0x15, 0x40, 0xc0, 0x1c, 0xc3, 0, 0x01,
+                0x80, 0,
+            ]
+            .as_slice(),
+            true,
+            [Gamma1, Gamma4],
+            -100,
+        ),
+        (
+            &[
+                0, 0, 0, 0, 0, 0, 0x01, 0xe0, 0, 0, 0, 0x18, 0, 0x02, 0, 0x60, 0, 0x30, 0, 0,
+            ],
+            false,
+            [Gamma2, Gamma0],
+            -20,
+        ),
+    ] {
+        let output = pair.decode(Bytes::from_static(packet)).unwrap();
+        assert_eq!(output.sbr.len(), 2);
+        for (ch, mode) in output.sbr.iter().zip(modes) {
+            assert_eq!(ch.coupled, coupled);
+            assert_eq!(ch.envelopes[0].inter_tes, Some(mode));
+        }
+        check(output.pcm[1477], expected);
+        assert!(output.pcm.iter().all(|x| x.is_finite()));
+    }
+}
+
+#[test]
+fn inactive_pvc_and_shaping_do_not_enable_preprocessing() {
     let mut d = decoder(&[0x1b, 0x08, 0x03, 0x59, 0]);
     let mut reference = decoder(CONFIG);
     assert_eq!(
@@ -349,29 +417,16 @@ fn only_active_pvc_or_inter_tes_block_the_conventional_path() {
         decode(&mut reference, START)
     );
     assert_eq!(decode(&mut d, REUSE), decode(&mut reference, REUSE));
-    for (config, packet, tool) in [
-        (
-            CONFIG,
-            &[
-                0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x0c, 0, 0x0b, 0x63, 0xa0, 0x0b, 0xb2, 0x90,
-                0x02,
-            ][..],
-            UnsupportedTool::SbrPreprocessing,
-        ),
-        (
-            &[0x1b, 8, 2, 0x59, 0],
-            &[
-                0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0, 0x0b, 0x63, 0xa0, 0x1d, 0x76, 0x52, 0,
-                0x40,
-            ][..],
-            UnsupportedTool::InterTes,
-        ),
-    ] {
-        assert!(matches!(
-            decoder(config).decode_pcm(Bytes::copy_from_slice(packet)),
-            Err(DecodeError::Limit(SynthesisLimit::Unsupported { bit: 47, tool: actual })) if actual == tool
-        ));
-    }
+    let preprocessing = Bytes::from_static(&[
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x0c, 0, 0x0b, 0x63, 0xa0, 0x0b, 0xb2, 0x90, 0x02,
+    ]);
+    assert!(matches!(
+        decoder(CONFIG).decode_pcm(preprocessing),
+        Err(DecodeError::Limit(SynthesisLimit::Unsupported {
+            bit: 47,
+            tool: UnsupportedTool::SbrPreprocessing
+        }))
+    ));
 }
 
 const HBE: &[u8] = &[0x1b, 0x08, 0x04, 0x59, 0];
