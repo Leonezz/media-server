@@ -84,8 +84,6 @@ fn append_element(
     let data = prefix.spectrum().ok_or_else(missing)?;
     let bands = data
         .frequencies
-        .as_ref()
-        .clone()
         .synthesis_bands(header.extra2)
         .ok_or(DecodeError::SbrPatches { bit })?;
     let payload = &data.payload;

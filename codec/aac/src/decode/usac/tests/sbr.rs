@@ -868,28 +868,48 @@ fn four_to_one_renders_both_halves_and_commits_only_complete_frames() {
 #[test]
 fn four_to_one_accepts_six_patches_and_reports_seven_at_the_extension() {
     // 48 kHz. A silent FD core leaves the transmitted noise and tones.
-    let mut d = decoder(&[0x1c, 0x08, 0, 0x59, 0]);
-    let first = decode(
-        &mut d,
-        &[
-            0x80, 0, 0x04, 0x10, 0, 0x28, 0x8e, 0x80, 0x2e, 0xca, 0x40, 0x08,
-        ],
-    );
+    const CONFIG: &[u8] = &[0x1c, 0x08, 0, 0x59, 0];
+    const SIX: &[u8] = &[
+        0x80, 0, 0x04, 0x10, 0, 0x28, 0x8e, 0x80, 0x2e, 0xca, 0x40, 0x08,
+    ];
+    const REUSE: &[u8] = &[0, 0, 0, 0x18, 0, 0, 0, 0, 0, 0];
+    let mut d = decoder(CONFIG);
+    let first = decode(&mut d, SIX);
     check(first[512], -704);
     check(first[4095], -738);
-    let next = decode(&mut d, &[0, 0, 0, 0x18, 0, 0, 0, 0, 0, 0]);
+
+    let check_limit = |err: DecodeError| {
+        assert!(matches!(
+            err,
+            DecodeError::Limit(SynthesisLimit::Unsupported {
+                bit: 21,
+                tool: UnsupportedTool::SbrPatchCount { limit: 6 }
+            })
+        ));
+        assert_eq!(err.diagnostic().unwrap().code(), "aac.usac.sbr_patch_limit");
+    };
+    // An in-band 7/13 header must not replace the previous 5/9 plan on error.
+    check_limit(
+        d.decode_pcm(Bytes::from_static(&[
+            0x80, 0, 0x04, 0x07, 0xd0, 0, 0, 0xb4, 0, 0, 0x16, 0,
+        ]))
+        .unwrap_err(),
+    );
+    let next = decode(&mut d, REUSE);
+    let mut uninterrupted = decoder(CONFIG);
+    decode(&mut uninterrupted, SIX);
+    assert_eq!(next, decode(&mut uninterrupted, REUSE));
     check(next[577], 890);
     check(next[4095], 620);
 
-    let mut d = decoder(&[0x1c, 0x08, 0, 0x7d, 0]);
-    let err = d
-        .decode_pcm(Bytes::from_static(&[
+    let mut cold = decoder(&[0x1c, 0x08, 0, 0x7d, 0]);
+    check_limit(
+        cold.decode_pcm(Bytes::from_static(&[
             0x80, 0, 0x04, 0x10, 0, 0x02, 0xd0, 0, 0, 0x58, 0,
         ]))
-        .unwrap_err();
-    assert!(matches!(err, DecodeError::SbrPatches { bit: 21 }));
-    assert!(err.diagnostic().is_some());
-    assert!(d.history.is_none());
+        .unwrap_err(),
+    );
+    assert!(cold.history.is_none());
 }
 
 #[test]

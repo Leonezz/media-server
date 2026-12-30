@@ -4,6 +4,7 @@
 //! absence of a synthesis path. Conventional transposition also needs patches.
 
 use super::{BsHeaderExtra1, BsHeaderExtra2, SbrHeader};
+use std::{ops::Range, sync::Arc};
 
 const QMF_BANDS: u8 = 64;
 const STOP_INTERVALS: usize = 13;
@@ -12,10 +13,9 @@ const MAX_NOISE_BANDS: usize = 5;
 /// Each table contains both outer boundaries, in increasing QMF band order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SbrFrequencies {
-    // Keep the mode and output clock that generated these boundaries.
-    // Both govern patch construction even when the borders coincide.
-    mode: BandMode,
-    output_rate: u32,
+    // Resolve conventional patch geometry once with the original clock and mode.
+    // A failed transposition plan must not discard the syntax tables.
+    patches: Result<Arc<[Range<usize>]>, PatchError>,
     master: Vec<u8>,
     crossover: usize,
     low: Vec<u8>,
@@ -44,10 +44,10 @@ impl SbrFrequencies {
 /// Fully prepared conventional SBR synthesis bands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SbrBands {
-    frequencies: SbrFrequencies,
+    frequencies: Arc<SbrFrequencies>,
     limiter: Vec<u8>,
     /// Contiguous source runs, in ascending target frequency.
-    patches: Vec<std::ops::Range<usize>>,
+    patches: Arc<[Range<usize>]>,
 }
 
 impl SbrHeader {
@@ -57,7 +57,7 @@ impl SbrHeader {
         self.validate().ok()?;
         let rate = core_rate.checked_mul(2)?;
         let frequencies = BandMode::Aac.derive(rate, self.band_parameters()).ok()?;
-        frequencies.synthesis_bands(self.extra2)
+        Arc::new(frequencies).synthesis_bands(self.extra2)
     }
 
     pub(crate) fn band_parameters(&self) -> BandParameters {
@@ -71,24 +71,29 @@ impl SbrHeader {
 }
 
 impl SbrFrequencies {
-    /// Build conventional patches and limiter bands on the same grid
-    /// that delimited the envelope and noise data.
-    pub(crate) fn synthesis_bands(self, extra2: Option<BsHeaderExtra2>) -> Option<SbrBands> {
-        let patches = patches(
-            self.master(),
-            self.grid(true)[0],
-            self.output_rate,
-            self.mode,
-        )?;
+    /// Only a known resource limit makes a syntactically decoded AU
+    /// unsupported. Invalid geometry is reported by the rendering path.
+    pub(crate) fn patch_limit(&self) -> Option<usize> {
+        match self.patches {
+            Err(PatchError::Limit { limit }) => Some(limit),
+            Ok(_) | Err(PatchError::Layout) => None,
+        }
+    }
+
+    pub(crate) fn synthesis_bands(
+        self: &Arc<Self>,
+        extra2: Option<BsHeaderExtra2>,
+    ) -> Option<SbrBands> {
+        let patches = self.patches.as_ref().ok()?;
         let limiter = limiter(
             self.grid(false),
-            &patches,
+            patches,
             extra2.map_or(2, |s| s.bs_limiter_bands),
         );
         Some(SbrBands {
-            frequencies: self,
+            frequencies: Arc::clone(self),
             limiter,
-            patches,
+            patches: Arc::clone(patches),
         })
     }
 }
@@ -302,8 +307,7 @@ impl BandMode {
             noise.push(low[i]);
         }
         Ok(SbrFrequencies {
-            mode: self,
-            output_rate,
+            patches: patches(&master, kx, output_rate, self),
             master,
             crossover,
             low,
@@ -372,14 +376,21 @@ fn logarithmic(k0: u8, k2: u8, per_octave: u8, alter: bool) -> Option<Vec<u8>> {
     Some(widths)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PatchError {
+    Layout,
+    Limit { limit: usize },
+}
+
 fn patches(
     master: &[u8],
     kx: u8,
     rate: u32,
     mode: BandMode,
-) -> Option<Vec<std::ops::Range<usize>>> {
+) -> Result<Arc<[Range<usize>]>, PatchError> {
     let k0 = master[0];
-    let end = *master.last()?;
+    let end = master[master.len() - 1];
+    let limit = mode.max_patches();
     let goal = ((2_048_000 + rate / 2) / rate).min(u32::from(end)) as u8;
     let mut target = master.partition_point(|&b| b < goal);
     let mut output = Vec::new();
@@ -389,32 +400,36 @@ fn patches(
         let &border = master[..=target]
             .iter()
             .rev()
-            .find(|&&k| k + ((k + k0) & 1) < k0 + ceiling)?;
+            .find(|&&k| k + ((k + k0) & 1) < k0 + ceiling)
+            .ok_or(PatchError::Layout)?;
         let len = border.saturating_sub(dest);
         let odd = (border + k0) & 1;
         if len > 0 {
             let high = (k0 - odd) as usize;
-            output.push(high.checked_sub(len as usize)?..high);
+            output.push(high.checked_sub(len as usize).ok_or(PatchError::Layout)?..high);
             // A final run shorter than three subbands is dropped below.
-            if output.len() > mode.max_patches() + 1 {
-                return None;
+            if output.len() > limit + 1 {
+                return Err(PatchError::Limit { limit });
             }
             dest = border;
         } else if ceiling == kx && target == master.len() - 1 {
-            return None;
+            return Err(PatchError::Layout);
         }
         let retry = len == 0 && ceiling != kx;
         ceiling = if len > 0 { border } else { kx };
         if master[target] - border < 3 {
             target = master.len() - 1;
         } else if len == 0 && !retry {
-            return None;
+            return Err(PatchError::Layout);
         }
     }
-    if output.len() > 1 && output.last()?.len() < 3 {
+    if output.len() > 1 && output.last().is_some_and(|p| p.len() < 3) {
         output.pop();
     }
-    (output.len() <= mode.max_patches()).then_some(output)
+    if output.len() > limit {
+        return Err(PatchError::Limit { limit });
+    }
+    Ok(output.into())
 }
 
 fn limiter(low: &[u8], patches: &[std::ops::Range<usize>], density: u8) -> Vec<u8> {
@@ -483,15 +498,32 @@ mod tests {
     fn six_conventional_patches_fit_only_the_quad_rate_budget() {
         let quad = BandMode::Usac4To1;
         let grid = quad.derive(48_000, params(5, 9)).unwrap();
-        assert!(patches(grid.master(), 9, 48_000, BandMode::Aac).is_none());
-        assert!(patches(grid.master(), 9, 48_000, BandMode::Usac).is_none());
-        let bands = grid.synthesis_bands(None).unwrap();
+        for mode in [BandMode::Aac, BandMode::Usac] {
+            assert_eq!(
+                patches(grid.master(), 9, 48_000, mode),
+                Err(PatchError::Limit { limit: 5 })
+            );
+        }
+        assert_eq!(grid.patch_limit(), None);
+        let bands = Arc::new(grid).synthesis_bands(None).unwrap();
         assert_eq!(bands.range(), 9..42);
         assert_eq!(bands.patches(), &[1..8, 2..8, 4..9, 1..8, 4..8, 4..8]);
         // Syntax remains inspectable even if the renderer would need seven.
         let wider = quad.derive(48_000, params(7, 13)).unwrap();
         assert_eq!(wider.grid(true).last(), Some(&64));
-        assert!(wider.synthesis_bands(None).is_none());
+        assert_eq!(wider.patch_limit(), Some(6));
+        assert!(Arc::new(wider).synthesis_bands(None).is_none());
+    }
+
+    #[test]
+    fn distinguish_an_unreachable_border_from_a_discarded_short_patch() {
+        assert_eq!(
+            patches(&[4, 8], 4, 48_000, BandMode::Usac),
+            Err(PatchError::Layout)
+        );
+        // Six runs of two bins. Drop the last one before enforcing the limit.
+        let runs = patches(&[4, 6, 8, 10, 12, 14, 16], 4, 48_000, BandMode::Usac).unwrap();
+        assert_eq!(runs.len(), 5);
     }
 
     #[test]

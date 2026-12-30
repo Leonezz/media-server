@@ -25,6 +25,8 @@ pub enum UnsupportedTool {
     PvcVariableBorder,
     #[error("harmonic SBR transposition")]
     HarmonicSbr,
+    #[error("more than {limit} conventional SBR patches")]
+    SbrPatchCount { limit: usize },
 }
 
 /// A recognized coding choice. Damaged data and missing references are
@@ -62,6 +64,9 @@ impl Diagnostic for SynthesisLimit {
                     UnsupportedTool::Crossfade => "crossfade",
                     UnsupportedTool::PvcVariableBorder => "pvc_variable_border",
                     UnsupportedTool::HarmonicSbr => "harmonic_sbr",
+                    UnsupportedTool::SbrPatchCount { limit } => {
+                        return Some(reason!("aac.usac.sbr_patch_limit", bit, limit));
+                    }
                 };
                 reason!("aac.usac.unsupported_tool", bit, tool = label)
             }
@@ -128,14 +133,19 @@ impl SbrPrefix {
         ) {
             return Some(UnsupportedTool::HarmonicSbr);
         }
-        if self.spectrum().is_some_and(|p| {
-            p.timing.grids.iter().any(
-                |g| matches!(g, SbrGrid::Pvc(timing) if timing.bs_var_len_hf != PvcLength::Zero),
-            )
-        }) {
+        let spectrum = self.spectrum()?;
+        if spectrum
+            .timing
+            .grids
+            .iter()
+            .any(|g| matches!(g, SbrGrid::Pvc(timing) if timing.bs_var_len_hf != PvcLength::Zero))
+        {
             return Some(UnsupportedTool::PvcVariableBorder);
         }
-        None
+        spectrum
+            .frequencies
+            .patch_limit()
+            .map(|limit| UnsupportedTool::SbrPatchCount { limit })
     }
 }
 
