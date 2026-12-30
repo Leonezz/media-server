@@ -35,6 +35,7 @@ use super::{
 };
 use crate::{
     MpegTsAdapterError as Error, MpegTsAdapterResult as Result, PCR_TIMESCALE, TsClockUnwrapper,
+    clock::Preroll,
 };
 
 // A later PMT can arrive before an AU is delimited, or between the
@@ -72,11 +73,15 @@ enum Time {
 }
 
 impl Time {
-    fn from_header(header: &PesHeader, clock: &mut TsClockUnwrapper) -> Result<Self> {
+    fn from_header(
+        header: &PesHeader,
+        clock: &mut TsClockUnwrapper,
+        preroll: Preroll,
+    ) -> Result<Self> {
         let Some(pts) = header.pts else {
             return Ok(Self::Missing);
         };
-        let (dts, pts) = clock.unwrap_video_ticks(pts, header.dts)?;
+        let (dts, pts) = clock.unwrap_video_ticks(pts, header.dts, preroll)?;
         Ok(Self::Absolute { dts, pts })
     }
 }
@@ -912,7 +917,14 @@ impl VvcStream {
         let e = &mut self.elements[index];
         let header = &e.pending.pes[0].source.header;
         if !layered {
-            e.pending.time = Time::from_header(header, clock)?;
+            // After an ordinary picture has been emitted, a nominal
+            // DTS before the preroll window already contradicts decode
+            // order. Otherwise the initial BP may still explain the lead.
+            let preroll = match &self.last_config {
+                Some(previous) if !previous.has_low_delay_hrd() => Preroll::CheckNow,
+                _ => Preroll::AwaitHrd,
+            };
+            e.pending.time = Time::from_header(header, clock, preroll)?;
         } else if let Some(pts) = header.pts {
             let stamp = header.dts.unwrap_or(pts);
             let dts = self.order.extend(stamp.get());
@@ -1366,7 +1378,9 @@ impl VvcStream {
             SegmentTail::Open
         };
         let time = match raw.time {
-            Time::Queued(_) => Time::from_header(&raw.pes[0].source.header, out.clock)?,
+            Time::Queued(_) => {
+                Time::from_header(&raw.pes[0].source.header, out.clock, Preroll::AwaitHrd)?
+            }
             other => other,
         };
         let Time::Absolute { dts, pts } = time else {
@@ -1378,25 +1392,14 @@ impl VvcStream {
         let raw_pts = header
             .pts
             .expect("present AU time comes from the first PES");
-        let mut bind = || {
-            self.pes_clock
-                .demux(&unit, header.dts.unwrap_or(raw_pts), raw_pts)
-                .map_err(|reason| self.elements[index].unsupported(reason))
-        };
-        let media = if unit.config().has_low_delay_hrd() {
-            // A nominal timestamp in preroll can still yield an on-time
-            // picture. Resolve the AU's lateness before deciding to skip.
-            out.clock.video_time_after(dts, pts, bind()?)?
-        } else {
-            // A skipped ordinary AU never advances the bound HRD clock.
-            let media = out.clock.video_time_ns(dts, pts)?;
-            if media.is_some() {
-                bind()?;
-            }
-            media
-        };
-        let Some((dts_ns, pts_ns)) = media else {
-            self.pes_clock = Default::default();
+        // Consume the nominal PES schedule even for pictures that the
+        // media timeline suppresses. A skipped AU can carry the only BP,
+        // and its bytes still determine subsequent CPB arrival times.
+        let late = self
+            .pes_clock
+            .demux(&unit, header.dts.unwrap_or(raw_pts), raw_pts)
+            .map_err(|reason| self.elements[index].unsupported(reason))?;
+        let Some((dts_ns, pts_ns)) = out.clock.video_time_after(dts, pts, late)? else {
             return Ok(None);
         };
         let origin = out.clock.origin_ticks().expect("unwrapped AU time");

@@ -1070,6 +1070,18 @@ fn au_timing_checks_the_emitted_pes_before_committing_any_pid() {
 const LOW_DELAY: &[u8] = include_bytes!("../../../codec/vvc/tests/vtm-hrd-low-delay.vvc");
 const TICK: u64 = 150; // 90 kHz / 600 Hz
 
+fn demux_from_origin(stream: &[u8], origin: i128) -> Result<Vec<MediaFrame>, MpegTsAdapterError> {
+    let mut reader = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig {
+        strict_eof: true,
+        ..Default::default()
+    });
+    reader.set_origin_ticks(origin);
+    let mut frames = Vec::new();
+    reader.push_bytes(stream, &mut frames)?;
+    reader.finish_eof(&mut frames)?;
+    Ok(frames)
+}
+
 #[test]
 fn low_delay_vvc_uses_nominal_pes_and_actual_media_times() {
     // VCL-only, 128 kbit/s and a 900/90000 s initial delay. AU 1's
@@ -1141,6 +1153,22 @@ fn low_delay_vvc_uses_nominal_pes_and_actual_media_times() {
                 );
             }
             assert!(pictures.next().is_none());
+            // An audio anchor can suppress the buffering-period AU.
+            // Its CPB arrival state still determines AU 1's actual time.
+            let audio_origin = i128::from(ORIGIN + 2 * TICK);
+            let from_audio = demux_from_origin(&out, audio_origin).unwrap();
+            let reached = from_audio
+                .iter()
+                .filter(|frame| matches!(frame, MediaFrame::Video { .. }));
+            assert_eq!(
+                reached
+                    .map(MediaFrame::get_decode_timestamp_ns)
+                    .collect::<Vec<_>>(),
+                times[1..]
+                    .iter()
+                    .map(|&(dts, _)| ticks_to_ns_u64((dts - 2 * TICK).into()).unwrap())
+                    .collect::<Vec<_>>()
+            );
             // A one-tick slip in the PES contradicts the nominal
             // schedule, even when it matches the actual decoder time.
             let (index, mut packet) = packets(&out)
@@ -1163,6 +1191,10 @@ fn low_delay_vvc_uses_nominal_pes_and_actual_media_times() {
             out[index * TS_PACKET_LEN..(index + 1) * TS_PACKET_LEN]
                 .copy_from_slice(&packet.encode_to_bytes().unwrap());
             check_received_timing_error(&out, BASE, why, 1);
+            assert!(matches!(
+                demux_from_origin(&out, audio_origin),
+                Err(MpegTsAdapterError::UnsupportedVvc { pid: BASE, reason }) if reason.contains(why)
+            ));
         }
     }
 }
@@ -1249,6 +1281,46 @@ fn initial_low_delay_preserves_audio_phase_across_zero_and_wrap() {
         }
         assert!(pics.next().is_none());
     }
+}
+
+#[test]
+fn low_delay_applies_the_preroll_limit_after_the_removal_adjustment() {
+    // Keep the 106 VCL bytes of the first IDR and its picture hash.
+    // At 320 bit/s it arrives at 2.65 s. A BP delay of 13500/90000 s
+    // gives exactly 1500 late ticks at 600 Hz under H.266 (1608).
+    let mut data = LOW_DELAY[..385].to_vec();
+    data.extend_from_slice(&LOW_DELAY[LOW_DELAY.len() - 5..]); // EOB
+    assert_eq!(&data[160..163], &[4, 14, 16]);
+    data[161..163].copy_from_slice(&[0xd2, 0xf0]);
+    assert_eq!(&data[126..129], &[0, 0xfa, 0]);
+    data.splice(126..129, [0xa0]); // bit_rate_value_minus1 = 4
+    let mut mux = MpegTsMuxer::new(MpegTsMuxConfig {
+        base_timestamp_ticks: 0,
+        ..config()
+    })
+    .unwrap();
+    let mut out = BytesMut::new();
+    mux.push_frame(&video(&access_units(data)[0], 0, 0), &mut out)
+        .unwrap();
+    let alone = demux(&out);
+    assert_eq!(alone[1].frame.get_decode_timestamp_ns(), 2_500_000_000);
+
+    // Pair with an audio rendition that already established its epoch.
+    let paired = |origin| demux_from_origin(&out, origin);
+    let frames = paired(0).unwrap();
+    assert!(matches!(
+        frames.as_slice(),
+        [MediaFrame::VideoConfig { .. }, MediaFrame::Video { .. }]
+    ));
+    for frame in frames {
+        assert_eq!(frame.get_decode_timestamp_ns(), 0);
+        assert_eq!(frame.get_presentation_timestamp_ns(), 0);
+    }
+    assert!(paired(180_000).unwrap().is_empty());
+    assert!(matches!(
+        paired(180_001),
+        Err(MpegTsAdapterError::TimestampOutOfRange)
+    ));
 }
 
 #[test]

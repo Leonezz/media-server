@@ -110,6 +110,13 @@ impl VvcTiming {
     }
 }
 
+/// A nominal VVC timestamp can precede the media origin by more than
+/// the permitted preroll until its AU supplies the HRD adjustment.
+pub(crate) enum Preroll {
+    CheckNow,
+    AwaitHrd,
+}
+
 /// Exact late-arrival adjustment in fractional 90 kHz ticks.
 #[derive(Clone, Copy)]
 pub(crate) struct VvcLateness {
@@ -358,7 +365,7 @@ impl TsClockUnwrapper {
         pts: Timestamp33,
         dts: Option<Timestamp33>,
     ) -> MpegTsAdapterResult<Option<(i128, i128, u64, u64)>> {
-        let (dts, pts) = self.unwrap_video_ticks(pts, dts)?;
+        let (dts, pts) = self.unwrap_video_ticks(pts, dts, Preroll::CheckNow)?;
         Ok(self
             .video_time_ns(dts, pts)?
             .map(|(dn, pn)| (dts, pts, dn, pn)))
@@ -370,6 +377,7 @@ impl TsClockUnwrapper {
         &mut self,
         pts: Timestamp33,
         dts: Option<Timestamp33>,
+        preroll: Preroll,
     ) -> MpegTsAdapterResult<(i128, i128)> {
         let pts_raw = pts.get();
         let dts_raw = dts.map_or(pts_raw, Timestamp33::get);
@@ -401,9 +409,13 @@ impl TsClockUnwrapper {
         let origin = self.origin_ticks.expect("initialized above");
         let first = dts_abs.min(pts_abs);
         if first - origin < -MAX_NEGATIVE_PREROLL_TICKS {
-            return Err(MpegTsAdapterError::TimestampOutOfRange);
-        }
-        if !self.anchored && first - origin < -SUB_SAMPLE_TOLERANCE_TICKS {
+            // Do not rebase a provisional audio origin on a nominal
+            // timestamp outside the window. The actual time is checked
+            // by video_time_after once the complete AU is available.
+            if matches!(preroll, Preroll::CheckNow) {
+                return Err(MpegTsAdapterError::TimestampOutOfRange);
+            }
+        } else if !self.anchored && first - origin < -SUB_SAMPLE_TOLERANCE_TICKS {
             self.origin_ticks = Some(first);
         }
         self.anchored = true;
