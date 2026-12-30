@@ -705,7 +705,7 @@ impl VvcReferenceTracker {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct VvcLayeredReferenceTracker {
     order: VvcLayeredOutputOrder<VvcPictureId>,
-    support: codec_vvc::decode::LayeredDecodeSupport,
+    support: codec_vvc::decode::LayeredDecodeSupport<VvcPictureId>,
     replay: VvcReplay,
     suffix_starts: VvcSuffixStarts,
     position: Option<VvcAssemblyPosition>,

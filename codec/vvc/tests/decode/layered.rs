@@ -5350,19 +5350,12 @@ fn a_direct_colpic_and_the_upper_layer_cannot_exchange_same_poc_strps() {
     );
 
     let mut support = LayeredDecodeSupport::default();
-    // ID 7 is the previous middle layer, dropped during this AU.
-    for (lower, local) in [(6, 6), (8, 8), (6, 8), (7, 6), (8, 7)] {
+    let mut reject = |bad: &[_], index| {
         for (au, step) in aus.iter().zip(&steps).take(3) {
             support.advance(au, step).unwrap();
         }
-        let mut bad = steps[3].clone();
-        for list in &mut bad[0].batch.references[0].lists {
-            list[0].source = VvcReferenceSource::Picture { id: lower, poc: 2 };
-        }
-        bad[2].batch.references[0].lists[0][0].source =
-            VvcReferenceSource::Picture { id: local, poc: 2 };
         assert!(matches!(
-            failure(support.advance(&aus[3], &bad), Some(2)),
+            failure(support.advance(&aus[3], bad), Some(index)),
             DecodeError::MissingReference
         ));
         assert!(matches!(
@@ -5372,6 +5365,81 @@ fn a_direct_colpic_and_the_upper_layer_cannot_exchange_same_poc_strps() {
         for (au, step) in aus.iter().zip(&steps) {
             support.advance(au, step).unwrap();
         }
+    };
+    // ID 7 is the previous middle layer, dropped during this AU.
+    for (lower, local) in [(6, 6), (8, 8), (6, 8), (7, 6), (8, 7)] {
+        let mut bad = steps[3].clone();
+        for list in &mut bad[0].batch.references[0].lists {
+            list[0].source = VvcReferenceSource::Picture { id: lower, poc: 2 };
+        }
+        bad[2].batch.references[0].lists[0][0].source =
+            VvcReferenceSource::Picture { id: local, poc: 2 };
+        reject(&bad, 2);
+        if lower == 7 || local == 7 {
+            // Keep 7 in the correct order. It has the right POC
+            // and marking but belongs to neither layer.
+            bad[1].retained_references.insert(2, (7, false));
+            bad[2].retained_references.insert(1, (7, false));
+            reject(&bad, 2);
+        } else if (lower, local) == (6, 8) {
+            // Exchange all retained IDs together with the bindings.
+            for step in &mut bad {
+                for (id, _) in &mut step.retained_references {
+                    *id = match *id {
+                        6 => 8,
+                        8 => 6,
+                        other => other,
+                    };
+                }
+            }
+            reject(&bad, 0);
+        }
+    }
+    // Layer 2 cannot mark layer 0 long-term or resurrect it later.
+    let mut bad = steps[3].clone();
+    assert_eq!(bad[1].retained_references[1], (8, false));
+    bad[1].retained_references[1].1 = true;
+    reject(&bad, 1);
+    bad[1].retained_references.remove(1);
+    reject(&bad, 2);
+}
+
+#[test]
+fn a_mixed_colpic_keeps_opaque_ids_until_the_last_pu_drains_the_dpb() {
+    use codec_vvc::{VvcNaluHeader, VvcNaluType};
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Id(u16);
+
+    // End the stream at the mixed consumer, before the following AUD.
+    let mut data = gpm::MixedGpm::UnscaledBaseColPic.chain();
+    let stream = VvcAnnexB::decode_exact(Bytes::copy_from_slice(&data)).unwrap();
+    let last = stream
+        .units()
+        .iter()
+        .rfind(|u| u.nal.header().nal_unit_type == VvcNaluType::AudNut)
+        .unwrap();
+    data.truncate(last.packet.start);
+    data.extend_from_slice(&[0, 0, 1]);
+    data.extend_from_slice(&VvcNaluHeader::new(VvcNaluType::EobNut).to_bytes().unwrap());
+    let aus = without_suffix_sei(&data);
+    assert_eq!(aus.len(), 4);
+    let mut support = LayeredDecodeSupport::default();
+    let mut order = VvcLayeredOutputOrder::default();
+    let mut decoder = LayeredDecoder::default();
+    let ids = [[107, 6, 19], [16, 40, 90], [82, 3, 27], [1, 110, 9]];
+    for (au, row) in aus.iter().zip(ids) {
+        let batches = order.observe_au(au, &row.map(Id)).unwrap();
+        if row == ids[3] {
+            assert!(batches[2].retained_references.is_empty());
+            let mut stale = batches.clone();
+            stale[2].retained_references.push((Id(82), false));
+            assert!(matches!(
+                failure(support.clone().advance(au, &stale), Some(2)),
+                DecodeError::MissingReference
+            ));
+        }
+        support.advance(au, &batches).unwrap();
+        decoder.decode_without_block_maps(au).unwrap();
     }
 }
 

@@ -6,7 +6,7 @@ use super::{
     check_limits, deblocking, diff_pic_order_cnt,
 };
 use crate::{
-    VvcApsType, VvcAssemblyPosition, VvcNaluType, VvcSuffixHistory, VvcSyntax,
+    VvcApsType, VvcAssemblyPosition, VvcLayerId, VvcNaluType, VvcSuffixHistory, VvcSyntax,
     access::{VvcLayeredAccessUnit, VvcPictureUnit},
     output::VvcPictureOutputBatch,
 };
@@ -14,19 +14,40 @@ use crate::{
 /// Preflight an OLS without linking the pixel backend or retaining samples.
 /// Use the complete result of `VvcLayeredOutputOrder::observe_au`. A failure
 /// invalidates all layers until the next CVSS.
-#[derive(Debug, Clone, Default)]
-pub struct LayeredDecodeSupport {
+#[derive(Debug, Clone)]
+pub struct LayeredDecodeSupport<T> {
     last: Option<VvcAssemblyPosition>,
     largest: SampleCount,
     suffix: VvcSuffixHistory,
+    retained: Vec<ReferenceOrigin<T>>,
 }
 
-impl LayeredDecodeSupport {
+#[derive(Debug, Clone)]
+struct ReferenceOrigin<T> {
+    id: T,
+    layer_id: VvcLayerId,
+    poc: i32,
+    long_term: bool,
+}
+
+impl<T> Default for LayeredDecodeSupport<T> {
+    fn default() -> Self {
+        Self {
+            last: None,
+            largest: SampleCount::default(),
+            suffix: VvcSuffixHistory::default(),
+            retained: Vec::new(),
+        }
+    }
+}
+
+impl<T: Copy + Eq> LayeredDecodeSupport<T> {
     /// Start a new projected reader at a CVSS. Keep only suffixes whose
     /// original physical NAL survived the change of selection. The next
     /// use must still match the exact bytes and header delivered earlier.
     pub fn reselect(&mut self, kept: impl Fn(VvcApsType, u8) -> bool) {
         self.last = None;
+        self.retained.clear();
         self.largest = SampleCount::default();
         self.suffix.retain(|set| {
             matches!(set.syntax(), VvcSyntax::Aps(a)
@@ -34,7 +55,7 @@ impl LayeredDecodeSupport {
         });
     }
 
-    pub fn advance<S, T: Copy + Eq>(
+    pub fn advance<S>(
         &mut self,
         au: &VvcLayeredAccessUnit<S>,
         batches: &[VvcPictureOutputBatch<T>],
@@ -48,7 +69,50 @@ impl LayeredDecodeSupport {
             })
     }
 
-    fn plan<S, T: Copy + Eq>(
+    // §§8.3.2–3 and C.5.2. Preserve the origins of the surviving
+    // IDs in decoding order. Only this PU can add a new identity.
+    // The DPB owns marking and removal, including layers absent from
+    // the current AU. Transient ILRP marking never changes their flags.
+    fn track_origins(
+        &mut self,
+        step: &VvcPictureOutputBatch<T>,
+        non_reference: bool,
+        capacity: usize,
+    ) -> Result<(), DecodeError> {
+        if step.retained_references.len() > capacity
+            || self.retained.iter().any(|r| r.id == step.id)
+        {
+            return Err(DecodeError::MissingReference);
+        }
+        let mut kept = step.retained_references.iter().copied().peekable();
+        self.retained.retain_mut(|r| {
+            let local = r.layer_id == step.layer_id;
+            if local && step.batch.reset {
+                return false;
+            }
+            let Some((_, long_term)) =
+                kept.next_if(|&(id, long)| id == r.id && (long == r.long_term || (local && long)))
+            else {
+                return false;
+            };
+            r.long_term = long_term;
+            true
+        });
+        if !non_reference && kept.next_if_eq(&(step.id, false)).is_some() {
+            self.retained.push(ReferenceOrigin {
+                id: step.id,
+                layer_id: step.layer_id,
+                poc: step.batch.poc,
+                long_term: false,
+            });
+        }
+        if kept.next().is_some() {
+            return Err(DecodeError::MissingReference);
+        }
+        Ok(())
+    }
+
+    fn plan<S>(
         &mut self,
         au: &VvcLayeredAccessUnit<S>,
         batches: &[VvcPictureOutputBatch<T>],
@@ -74,6 +138,7 @@ impl LayeredDecodeSupport {
         // live references. Include the returned PUs even if no longer in the
         // DPB and charge translations and filter scratch for the current PU.
         let mut largest = if au.starts_cvs() {
+            previous.retained.clear();
             SampleCount::default()
         } else {
             previous.largest
@@ -85,9 +150,12 @@ impl LayeredDecodeSupport {
             largest.luma = largest.luma.max(surface.luma);
             largest.total = largest.total.max(surface.total);
         }
-        let count = u64::from(au.dpb_parameters().dpb_max_dec_pic_buffering_minus1)
-            + 1
-            + batches.len() as u64;
+        let capacity = usize::from(au.dpb_parameters().dpb_max_dec_pic_buffering_minus1) + 1;
+        let count = (capacity + batches.len()) as u64;
+        let eob = au
+            .units()
+            .last()
+            .is_some_and(|(n, _)| n.header().nal_unit_type == VvcNaluType::EobNut);
         let mut plans = Vec::with_capacity(batches.len());
         let mut required = au.required_suffix_aps().peekable();
         for (i, (pu, transition)) in au.pictures().zip(batches).enumerate() {
@@ -108,8 +176,28 @@ impl LayeredDecodeSupport {
                 }
             }
             let mut decode = DecodePlan::select(&picture, batch)?;
-            let inter_layer =
-                plan_inter_layer(au, &batches[..i], &plans, transition, pu, &mut decode)?;
+            // At EOB the final transition already drained the DPB.
+            // The last PU still reads the preceding live identities.
+            if eob && i + 1 == batches.len() {
+                if !transition.retained_references.is_empty() {
+                    return Err(DecodeError::MissingReference);
+                }
+            } else {
+                previous.track_origins(
+                    transition,
+                    pu.picture_header().prefix.ph_non_ref_pic_flag,
+                    capacity,
+                )?;
+            }
+            let inter_layer = plan_inter_layer(
+                au,
+                &batches[..i],
+                &plans,
+                transition,
+                pu,
+                &mut decode,
+                &previous.retained,
+            )?;
             let filters = if deblocking::independent(&picture) {
                 FilterPlan::Separate
             } else {
@@ -120,11 +208,8 @@ impl LayeredDecodeSupport {
         }
         self.last = Some(au.position());
         self.largest = largest;
-        if !au
-            .units()
-            .last()
-            .is_some_and(|(n, _)| n.header().nal_unit_type == VvcNaluType::EobNut)
-        {
+        if !eob {
+            self.retained = previous.retained;
             previous.suffix.commit(au.units());
             self.suffix = previous.suffix;
         }
@@ -424,11 +509,11 @@ pub(super) fn native_strps<T, R: Copy + Eq>(
     Some([pocs(active[0])?, pocs(active[1])?])
 }
 
-// §§7.4.2.4 and 8.3.2–3. For this native path both layers
-// reference the same earlier POC. Require the two distinct STRPs
-// in PU decoding order, still short-term at both transitions.
-// IDs are opaque. Never infer the order from their values.
+// §§8.3.2–3. Both layers use the same earlier POC. Resolve
+// each ID to its original layer, including when another layer
+// at the same POC has survived. The ID itself has no ordering.
 fn check_mixed_strps<T: Copy + Eq>(
+    retained: &[ReferenceOrigin<T>],
     producer: &VvcPictureOutputBatch<T>,
     consumer: &VvcPictureOutputBatch<T>,
     base: &super::VvcReferenceBinding<T>,
@@ -442,17 +527,18 @@ fn check_mixed_strps<T: Copy + Eq>(
     if upper.target != base.target || local.any(|r| r.target != base.target) {
         return Err(DecodeError::Unsupported("inter-layer collocated picture"));
     }
-    let lower_id = base.source.id().ok_or(DecodeError::MissingReference)?;
-    let upper_id = upper.source.id().ok_or(DecodeError::MissingReference)?;
-    for step in [producer, consumer] {
-        let mut retained = step.retained_references.iter();
-        if lower_id == upper_id
-            || !retained.any(|&e| e == (lower_id, false))
-            || !retained.any(|&e| e == (upper_id, false))
-            || !retained.any(|e| e.0 == producer.id)
-        {
+    for (step, binding) in [(producer, base), (consumer, upper)] {
+        if !retained.iter().any(|r| {
+            r.layer_id == step.layer_id
+                && Some(r.id) == binding.source.id()
+                && binding.target == VvcReferenceTarget::ShortTerm(r.poc)
+                && !r.long_term
+        }) {
             return Err(DecodeError::MissingReference);
         }
+    }
+    if !retained.iter().any(|r| r.id == producer.id) {
+        return Err(DecodeError::MissingReference);
     }
     Ok(())
 }
@@ -467,6 +553,7 @@ fn plan_inter_layer<S, T: Copy + Eq>(
     transition: &VvcPictureOutputBatch<T>,
     pu: VvcPictureUnit<'_, S>,
     decode: &mut DecodePlan,
+    retained: &[ReferenceOrigin<T>],
 ) -> Result<Vec<InterLayer>, DecodeError> {
     let mut selected = Vec::<InterLayer>::new();
     let mut local = false;
@@ -600,7 +687,7 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                         && let Some(pocs) =
                             native_strps(&picture.coded_picture(), &earlier[source.index].batch)
                     {
-                        check_mixed_strps(&earlier[source.index], transition, base)?;
+                        check_mixed_strps(retained, &earlier[source.index], transition, base)?;
                         source.temporal = ColMotion::ShortTerm(pocs);
                         continue;
                     }
@@ -1003,7 +1090,7 @@ use super::{
     recovery::{Recovery, Stored},
 };
 #[cfg(feature = "decode")]
-use crate::{VvcLayerId, output::VvcLayeredOutputOrder};
+use crate::output::VvcLayeredOutputOrder;
 #[cfg(feature = "decode")]
 use oxideav_h266::inter::ReferencePicture;
 #[cfg(feature = "decode")]
@@ -1030,7 +1117,7 @@ pub struct LayeredDecodeError {
 #[derive(Default)]
 pub struct LayeredDecoder {
     order: VvcLayeredOutputOrder<u64>,
-    support: LayeredDecodeSupport,
+    support: LayeredDecodeSupport<u64>,
     layers: HashMap<VvcLayerId, Recovery>,
     serial: u64,
     block_budget: Option<usize>,
