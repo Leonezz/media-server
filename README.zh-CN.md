@@ -206,7 +206,7 @@ HLS 和 DASH 默认共享 CMAF 分片窗口。明文流含 MP3 时，可单独�
 | 视频 | 接入与分发 | Analyzer 输入与限制 |
 | --- | --- | --- |
 | H.266 / VVC | 单层 VVC 可通过 RTSP 推拉，支持 RTP 交织收发。也可用 SRT 或 RIST（Simple 和 Main）传输 MPEG-TS。用 `push --source ts` 或 `pipe --in-format ts` 读取录像，录制选 `.ts`。对 Annex B 文件，用 `--source vvc` 或 `--in-format vvc`，并指定实际帧率，例如 `--input-rate 30000/1001`。客户端会在发布前核对该帧率与 VVC 码流中的时序声明。MPEG-TS 支持用多个 PID 传输不同时间层。客户端也能从外部 HLS 媒体清单拉取 TS 分片和低延迟部分分片。服务端用 `index-ts.m3u8` 向兼容播放器提供 TS 分片。 | 可预览 Annex B、MPEG-TS 和 RTSP 抓取中受支持的画面。测试样本覆盖单色、4:2:0、4:2:2 和 4:4:4 各自的 8、10、12 位组合。MP4 和 Matroska 仅提供轨道与样本信息。 |
-| AV2（[实验性 MP4 封装](docs/reference.md#av2-isobmff)） | 可从 MP4、明确指定解码时序的 `AV02` IVF 或带长度前缀的 OBU 文件通过 CMAF 发布一条纹理流，用 HTTP-fMP4、HLS 或 DASH 拉流。OBU 文件用 `--source av2` 或 `--in-format av2`，并用 `--input-rate` 指定每秒的时间单元数。同一时间单元内的嵌入层共用一个时间戳。HLS 和 DASH 所选清单条目的编码声明必须与视频轨匹配。 | 可打开带长度前缀的 OBU 流、`AV02` IVF 以及使用 `av02` 或 `au02` 的 MP4/fMP4。可预览受支持的 8 位或 10 位单色、4:2:0、4:2:2 和 4:4:4 码流，包括多个扩展层和嵌入层。按显示事件查看时会应用胶片颗粒。Analyzer 可预览带内嵌透明度层或独立透明度轨的 MP4。导出 MP4 片段时可保留受支持的多层样本。若透明度来自关联轨，会同时保留两条轨道。 |
+| AV2（[实验性 MP4 封装](docs/reference.md#av2-isobmff)） | 可从 MP4、明确指定解码时序的 `AV02` IVF 或带长度前缀的 OBU 文件通过 CMAF 发布一条纹理流，用 HTTP-fMP4、HLS 或 DASH 拉流。OBU 文件用 `--source av2` 或 `--in-format av2`，并用 `--input-rate` 指定每秒的时间单元数。同一时间单元内的嵌入层共用一个时间戳。声明的显示时间须与输入时钟一致。HLS 和 DASH 所选清单条目的编码声明必须与视频轨匹配。 | 可打开带长度前缀的 OBU 流、`AV02` IVF 以及使用 `av02` 或 `au02` 的 MP4/fMP4。可预览受支持的 8 位或 10 位单色、4:2:0、4:2:2 和 4:4:4 码流，包括多个扩展层和嵌入层。按显示事件查看时会应用胶片颗粒。Analyzer 可预览带内嵌透明度层或独立透明度轨的 MP4。导出 MP4 片段时可保留受支持的多层样本。若透明度来自关联轨，会同时保留两条轨道。 |
 
 项目尚未取得 ISO/IEC 14496-15:2024 正文，暂不支持将 VVC 封装到 MP4 或从 MP4 解码 VVC。YAMS 尚未采用 AV2 的 RTP 载荷标准。
 

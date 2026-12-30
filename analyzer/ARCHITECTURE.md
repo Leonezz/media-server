@@ -507,9 +507,15 @@ configuration. A citation alone says nothing about which checks ran.
   stay in the source file. The index retains those origins and resolved
   timecode without copying the payloads into each frame.
 - **AV2 record boundaries.** IVF with FourCC `AV02` may carry several temporal
-  units per record. Its clock belongs to the record. [MP4 input](inputs/src/ingest/mp4/av2.rs)
+  units per record. Its clock belongs to the record. `IVF_AV2_TEMPORAL_POINT`
+  identifies conflicting presentation times by their original byte offsets.
+  Compare intervals in IVF ticks only when both records identify a single
+  temporal unit and the display clock and reference access point are known.
+  Missing timing evidence leaves the interval unknown. [MP4 input](inputs/src/ingest/mp4/av2.rs)
   follows the [experimental AV2-ISOBMFF binding](../docs/reference.md#av2-isobmff)
-  at draft `5e2d7a3`. Each sample supplies one temporal unit. Its active
+  at draft `5e2d7a3`. Each sample supplies one temporal unit. Operating point
+  selection limits the temporal point check to selected pictures. Composition
+  offsets still describe the physical samples. Each sample's active
   description supplies either external sequence headers (`av02` / `av2C`) or
   capability limits for in-band headers (`au02` / `au2C`). Keep configuration
   offsets separate from sample offsets. An implicit display uses the producing
