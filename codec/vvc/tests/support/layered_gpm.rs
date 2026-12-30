@@ -960,6 +960,87 @@ impl SpatialProf {
         data
     }
 
+    // VTM 24.0. Direct list, translated ILRP slot, local STRP
+    // ColPic slot (None disables TMVP), middle and upper YUV hashes.
+    pub const LOCAL_TRANSLATION_VTM: [(Self, usize, Option<usize>, [&str; 2]); 4] = [
+        (
+            Self::L0,
+            0,
+            Some(1),
+            [
+                Self::TRANSLATED_MIDDLE_X,
+                "8293f9fc51508f1fa6ee337c9f21fc6086eeb3c03d2ba8da8b04ca83f04bff72",
+            ],
+        ),
+        (
+            Self::L1,
+            14,
+            Some(0),
+            [
+                Self::SHIFTED_MIDDLE_X,
+                "74be0539e7718a09cb65f787624d5c715e67744cab59f8b53f514f008ec92b87",
+            ],
+        ),
+        (
+            Self::L0,
+            14,
+            None,
+            [
+                Self::TRANSLATED_MIDDLE_X,
+                "dbe19cca365ea49cef84d6a763b21d94a6cefa7970be56cf971a4a6973931904",
+            ],
+        ),
+        (
+            Self::L1,
+            0,
+            None,
+            [
+                Self::SHIFTED_MIDDLE_X,
+                "8a978caed571f7cd7de8e1c3bf76c17f08bc0a1052c7d274e53a0dddcbadef05",
+            ],
+        ),
+    ];
+
+    pub fn local_translation(self, slot: usize, col: Option<usize>) -> Vec<u8> {
+        let mut data = self.shared_translated_base(self.pair(2, -2)[0], slot);
+        let header = &mut data[1480..1530];
+        header[3] |= 0x80; // ph_prof_disabled_flag
+        // POC 3. Replace the middle ILRP ColPic at index 5 with
+        // an STRP in the opposite list, or remove the selection.
+        // Preserve the weights and CABAC payload after byte alignment.
+        let shift = match col {
+            Some(0) => {
+                header[22] = self.pair(0xcb, 0xdb)[0];
+                4
+            }
+            Some(1) => {
+                assert!(self == Self::L0);
+                // Repeat L1[0] with abs_delta_poc_st = 0, then
+                // select L1[1] instead of L1[0].
+                header[13] = 0x6d;
+                header[20..23].copy_from_slice(&[0x47, 0x8f, 0x13]);
+                4
+            }
+            None => {
+                header[2] &= !0x04; // ph_temporal_mvp_enabled_flag
+                header[22] = 0xcd;
+                6
+            }
+            _ => unreachable!(),
+        };
+        for i in 23..header.len() - 1 {
+            header[i] = header[i] << shift | header[i + 1] >> (8 - shift);
+        }
+        data.remove(1529);
+        data
+    }
+
+    pub fn local_translation_smvd() -> Vec<u8> {
+        let mut data = Self::L1.local_translation(0, Some(0));
+        data[534] |= 0x40; // sps_smvd_enabled_flag on layer 3
+        data
+    }
+
     // Index 4 with one entry per list selects zero padding at POC 3.
     pub const DEPENDENT_ZERO_VTM: [(Self, &str); 2] = [
         (

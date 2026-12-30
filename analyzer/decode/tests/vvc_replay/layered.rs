@@ -1366,6 +1366,69 @@ fn mixed_translation_keeps_the_base_and_colpic_distinct_at_the_same_poc() {
 }
 
 #[test]
+fn mixed_translation_replays_the_actual_slots_with_local_or_disabled_tmvp() {
+    use gpm::SpatialProf;
+    for (case, slot, col, [_, hash]) in SpatialProf::LOCAL_TRANSLATION_VTM {
+        let data = case.local_translation(slot, col);
+        let s = open("translated.vvc", ended(&without_hashes(&data)));
+        let frames = assemblies(&s).unwrap().frames();
+        check_layered_displays(&s, hash, &[1, 2, 4, 5, 7, 8, 10, 11, 13, 14], |i, units| {
+            if i != 11 {
+                return;
+            }
+            let [direct, local] = case.pair(0, 1);
+            let source = |j| frames[if j == slot { 9 } else { 10 }].record;
+            let SpatialMotion::Translational(mv) = units.at(16, 0).unwrap().motion else {
+                panic!("expected weighted prediction")
+            };
+            assert_eq!(mv[direct], spatial_vector(source(14), 3, 14, 0, 0));
+            let d = case.pair(4, -4)[0];
+            assert_eq!(mv[local], spatial_vector(frames[10].record, 3, 14, d, d));
+            let vectors = units.subblock_at(16, 16).unwrap().vectors;
+            if col.is_some() {
+                let [x, y] = case.pair([2, 18], [14, -18])[0];
+                assert_eq!(vectors[local], spatial_vector(frames[8].record, 2, 0, x, y));
+                assert!(vectors[direct].is_none());
+            } else {
+                let [x, y] = case.pair([4, 0], [-31, -35])[0];
+                assert_eq!(vectors[direct], spatial_vector(source(0), 3, 0, x, y));
+            }
+        });
+    }
+}
+
+#[test]
+fn mixed_translation_recovers_at_a_clean_restart_after_consumer_smvd() {
+    use gpm::SpatialProf;
+    let bad = without_hashes(&SpatialProf::local_translation_smvd());
+    let good = without_hashes(&SpatialProf::L1.local_translation(0, Some(0)));
+    let control = open("clean.vvc", ended(&good));
+    let s = open("mixed.vvc", ended(&[bad, good].concat()));
+    let frames = assemblies(&s).unwrap().frames();
+    let mut cursor = playback().video();
+    let _ = ready(&mut cursor, &s, 8);
+    for i in [11, 10, 14, 13] {
+        let DecodeState::Undecodable { missing_prereq, .. } = select(&mut cursor, &s, i) else {
+            panic!("published a partial AU at PU {i}")
+        };
+        assert_eq!(missing_prereq.frame_id(), frames[11].record);
+        assert_eq!(missing_prereq.stage(), "picture.preflight");
+        assert!(matches!(
+            yams_diagnostics::find_source::<codec_vvc::decode::DecodeError>(&missing_prereq),
+            Some(codec_vvc::decode::DecodeError::Unsupported(
+                "multiple inter-layer prediction tools"
+            ))
+        ));
+    }
+    for i in [14, 11] {
+        assert_eq!(
+            ready(&mut cursor, &s, 15 + i),
+            ready(&mut playback().video(), &control, i)
+        );
+    }
+}
+
+#[test]
 fn dependent_colpic_zero_padding_keeps_the_upper_and_middle_reference_identities() {
     for (case, hash) in gpm::SpatialProf::DEPENDENT_ZERO_VTM {
         let s = open(

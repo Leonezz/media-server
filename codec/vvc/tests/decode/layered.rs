@@ -5407,6 +5407,90 @@ fn a_translated_base_can_be_active_on_both_colpic_and_consumer() {
 }
 
 #[test]
+fn a_translated_ilrp_keeps_both_direct_layers_with_local_or_disabled_tmvp() {
+    use gpm::SpatialProf;
+    for (case, slot, col, hashes) in SpatialProf::LOCAL_TRANSLATION_VTM {
+        let aus = without_suffix_sei(&case.local_translation(slot, col));
+        let steps = preflight_three_layers(&aus);
+        let [direct, local] = case.pair(0, 1);
+        let upper = aus[3].pictures().nth(2).unwrap();
+        assert_eq!(
+            upper.slices()[0].collocated_reference(upper.picture_header()),
+            col.map(|j| (local, j))
+        );
+        let refs = &steps[3][2].batch.references[0];
+        let base = &steps[3][1].batch.references[0].lists[0][0];
+        assert_eq!(base.source, VvcReferenceSource::Picture { id: 9, poc: 3 });
+        assert_eq!(
+            base.scale.unwrap().translation,
+            Some([case.pair(2, -2)[0], 0])
+        );
+        assert_eq!(refs.lists[direct][slot], *base);
+        let middle = &refs.lists[direct][14 - slot];
+        assert_eq!(
+            middle.source,
+            VvcReferenceSource::Picture { id: 10, poc: 3 }
+        );
+        assert!(!middle.scale.unwrap().constraints_active);
+        let prev = &refs.lists[local][0];
+        assert_eq!(prev.source, VvcReferenceSource::Picture { id: 8, poc: 2 });
+        assert_eq!(
+            refs.collocated,
+            col.map(|j| {
+                assert_eq!(refs.lists[local][j], *prev);
+                prev.source
+            })
+        );
+        assert_eq!(
+            steps[4][2].batch.references[0].collocated,
+            Some(VvcReferenceSource::Picture { id: 11, poc: 3 })
+        );
+        check_resampled_outputs(&aus, hashes, |i, _, top| {
+            if i == 3 {
+                // SbCol uses only the local STRP. With TMVP disabled
+                // the same subblock selects a bi-affine candidate.
+                let vectors = match (case, col) {
+                    (SpatialProf::L0, Some(_)) => [None, direct_vector(2)(2, 18)],
+                    (SpatialProf::L1, Some(_)) => [direct_vector(2)(14, -18), None],
+                    (SpatialProf::L0, None) => [direct_vector(3)(4, 0), direct_vector(2)(-32, -36)],
+                    (SpatialProf::L1, None) => [direct_vector(2)(4, 0), direct_vector(3)(-31, -35)],
+                };
+                assert_eq!(top.subblock_at(16, 16), Some(vectors));
+                let InterMotion::Translational(mv) = top.at(16, 0).unwrap().motion else {
+                    panic!("expected weighted prediction")
+                };
+                assert_eq!(mv.map(|m| m.unwrap().ref_idx), [14, 14]);
+                assert_eq!(
+                    (mv[direct].unwrap().dx_16, mv[direct].unwrap().dy_16),
+                    (0, 0)
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn a_translated_pair_still_rejects_smvd_on_the_mixed_consumer() {
+    use gpm::SpatialProf;
+    let mut decoder = LayeredDecoder::default();
+    let bad = without_suffix_sei(&SpatialProf::local_translation_smvd());
+    for au in &bad[..3] {
+        decoder.decode_without_block_maps(au).unwrap();
+    }
+    assert!(matches!(
+        failure(decoder.decode(&bad[3]), Some(2)),
+        DecodeError::Unsupported("multiple inter-layer prediction tools")
+    ));
+    assert!(matches!(
+        failure(decoder.decode(&bad[4]), None),
+        DecodeError::MissingReference
+    ));
+    for au in &without_suffix_sei(&SpatialProf::L1.local_translation(0, Some(0))) {
+        decoder.decode(au).unwrap();
+    }
+}
+
+#[test]
 fn a_translated_base_cannot_replace_the_native_colpic() {
     use gpm::SpatialProf;
     let mut decoder = LayeredDecoder::default();

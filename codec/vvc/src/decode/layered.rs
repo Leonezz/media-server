@@ -385,17 +385,16 @@ pub(super) fn mixed_prediction_lists<S, T>(
     let Some(leading_scale) = direct.scale else {
         return false;
     };
-    // §8.5.6.3.1. A translated base and ColPic share a POC.
-    // The per-sample walker resolves each layer independently.
-    // The plan checks the native ILRP ColPic and requires its
-    // base binding to match the consumer's.
+    // §§8.3.6 and 8.5.6.3.1. The walker can distinguish
+    // a translated ILRP and a native ILRP at the same POC.
+    // Check the active sources independently of ColPic, which
+    // may be an STRP or absent. The plan verifies both bindings.
     let translated_base = matches!(
         sampling,
         super::Sampling::PerSample(super::RowSyntax::Walker)
-    ) && slot.is_some_and(|(list, index)| {
-        active[list]
-            .get(index)
-            .is_some_and(|col| matches!(col.target, VvcReferenceTarget::InterLayer { .. }))
+    ) && active.into_iter().flatten().any(|r| {
+        matches!(r.target, VvcReferenceTarget::InterLayer { .. })
+            && r.scale.is_some_and(|s| !s.constraints_active)
     });
     if leading_scale.constraints_active && leading_scale.translation.is_some() && !translated_base {
         return false;
