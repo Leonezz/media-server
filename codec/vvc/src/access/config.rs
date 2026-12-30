@@ -316,6 +316,7 @@ impl ApsSummary {
 #[derive(PartialEq, Eq)]
 struct Snapshot {
     layer: LayerRules,
+    constraints: super::constraints::Constraints,
     vps: Option<VvcNalUnit>,
     sps: VvcNalUnit,
     pps: VvcNalUnit,
@@ -513,6 +514,7 @@ impl VvcConfig {
             p.cropped_size(s.sps_chroma_format_idc, picture.conformance_offsets(s));
         Ok(Self(Arc::new(Snapshot {
             layer,
+            constraints: super::constraints::Constraints::new(&sequence, Some(&picture)),
             vps,
             sps,
             pps,
@@ -560,6 +562,15 @@ impl VvcConfig {
     pub(super) fn reference_layers(&self) -> u64 {
         self.0.layer.dependencies
     }
+    pub(super) fn constraints(&self, tid: u8, immediate: bool) -> super::constraints::Constraints {
+        self.0.constraints.for_picture(
+            &self.0.layer,
+            tid,
+            immediate,
+            self.0.picture.prefix.pps_mixed_nalu_types_in_pic_flag,
+        )
+    }
+
     pub(super) fn check_field_picture(&self, tid: u8, immediate: bool) -> VvcCodecResult<()> {
         self.0.layer.check_field_picture(tid, immediate)
     }

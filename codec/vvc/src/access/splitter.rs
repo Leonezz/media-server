@@ -9,6 +9,7 @@ use super::{
         check_au_size, check_aud, check_non_vcl_header, check_pu_order, pic_size_in_ctbs,
     },
     config::{ParameterSets, Slot, SpsUpdates, same_vps_content},
+    constraints::Constraints,
     inspection::{TimingIndex, VvcTimingContext},
     layers::{LayerRules, SourceProfiles, bit, immediate_refresh},
     operating_point::{OperatingInfo, opi_unit},
@@ -38,6 +39,7 @@ struct LayerOrder {
 
 #[derive(Clone, Copy)]
 struct Picture {
+    constraints: Constraints,
     references: InclusionReferences,
     ctbs: u64,
     layer: VvcLayerId,
@@ -63,12 +65,14 @@ pub(super) struct SpsTiming {
 }
 
 struct SpsSyntax {
+    constraints: Constraints,
     order: OrderSyntax,
     limits: BpLimits,
     timing: SpsTiming,
 }
 
 pub(super) struct PhysicalPu {
+    constraints: Constraints,
     pub references: InclusionReferences,
     pub timing: SpsTiming,
     pub mask: MaskPicture,
@@ -572,6 +576,9 @@ impl SourceSequence {
                         at(tag);
                         return Err(VvcCodecError::picture("PH placement changed within a CLVS"));
                     }
+                    pu.constraints
+                        .check_slice(kind, n.picture_header().is_some(), first_vcl)
+                        .inspect_err(|_| at(tag))?;
                     if first_vcl {
                         self.profiles
                             .check_picture(
@@ -1082,6 +1089,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                     }
                     let layer = bit(picture.layer);
                     let pu = PhysicalPu {
+                        constraints: picture.constraints,
                         references: picture.references,
                         timing,
                         mask,
@@ -1271,6 +1279,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                 ))?;
                 self.same_timing |= sequence.common_picture_timing();
                 slot.insert(SpsSyntax {
+                    constraints: Constraints::new(&sequence, None),
                     order: OrderSyntax::new(&sequence),
                     limits: BpLimits::sequence(&sequence),
                     timing: SpsTiming {
@@ -1353,6 +1362,12 @@ impl<T> VvcAccessUnitSplitter<T> {
         }
         Ok((
             Picture {
+                constraints: bound.constraints.for_picture(
+                    rules,
+                    header.temporal_id(),
+                    immediate,
+                    pps.pps_mixed_nalu_types_in_pic_flag,
+                ),
                 references: InclusionReferences::new(prefix, pps),
                 ctbs: pic_size_in_ctbs(prefix, pps),
                 layer,

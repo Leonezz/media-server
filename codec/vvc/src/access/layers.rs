@@ -172,7 +172,8 @@ pub(super) struct LayerRules {
     pub direct: Box<[VvcDirectReference]>,
     pub dependencies: u64,
     sources: u64,
-    single_layer_ols: bool,
+    single_layer_sublayers: Option<u8>,
+    pub(super) all_independent: bool,
     frame_only_sublayers: Option<u8>,
 }
 
@@ -183,7 +184,8 @@ impl LayerRules {
             direct: Box::new([]),
             dependencies: 0,
             sources: bit(id),
-            single_layer_ols: true,
+            single_layer_sublayers: Some(crate::params::MAX_TEMPORAL_ID + 1),
+            all_independent: true,
             frame_only_sublayers: None,
         }
     }
@@ -192,10 +194,14 @@ impl LayerRules {
         self.direct.is_empty()
     }
 
+    pub(super) fn sps_in_scope(&self, tid: u8, immediate: bool) -> bool {
+        self.independent() && included(self.single_layer_sublayers, tid, immediate)
+    }
+
     // §7.4.4.1. The SPS PTL describes the independent layer's own
     // single-layer OLS, not every PU borrowing its parameter set.
     pub fn check_field_sps(&self, sps: &VvcSpsPrefix) -> VvcCodecResult<()> {
-        if self.single_layer_ols
+        if self.single_layer_sublayers.is_some()
             && self.independent()
             && sps
                 .profile_tier_level
@@ -284,11 +290,13 @@ impl VvcVideoParameters {
         // §§7.4.3.3, 7.4.4.1. Frame-only PTLs constrain the union of
         // their OLSs, including reference layers. Temporal limits are
         // nested, so their union only needs the largest applicable count.
-        let mut single_layer_ols = false;
+        let mut single_layer_sublayers = None;
         let mut frame_only_sublayers = None;
         for ols in &self.output_layer_sets {
             if let Some(n) = ols.sublayers[index] {
-                single_layer_ols |= !ols.is_multilayer();
+                if !ols.is_multilayer() {
+                    single_layer_sublayers = single_layer_sublayers.max(Some(n));
+                }
                 let ptl = &self.profiles[usize::from(ols.vps_ols_ptl_idx)].profile_tier_level;
                 if ptl.ptl_frame_only_constraint_flag {
                     frame_only_sublayers = frame_only_sublayers.max(Some(n));
@@ -300,7 +308,8 @@ impl VvcVideoParameters {
             direct: direct.into_boxed_slice(),
             dependencies: dependencies[index],
             sources,
-            single_layer_ols,
+            single_layer_sublayers,
+            all_independent: self.prefix.vps_all_independent_layers_flag.unwrap_or(true),
             frame_only_sublayers,
         })
     }

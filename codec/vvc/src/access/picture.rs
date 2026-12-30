@@ -882,14 +882,16 @@ impl VvcSliceHeader {
         {
             return Err(VvcCodecError::picture("PH and coded slice disagree"));
         }
+        let immediate = super::layers::immediate_refresh(
+            ctx.kind,
+            p.prefix.pps_mixed_nalu_types_in_pic_flag,
+            ph.ph_recovery_poc_cnt,
+        );
         if s.sps_field_seq_flag {
-            let immediate = super::layers::immediate_refresh(
-                ctx.kind,
-                p.prefix.pps_mixed_nalu_types_in_pic_flag,
-                ph.ph_recovery_poc_cnt,
-            );
             ctx.config.check_field_picture(ctx.temporal_id, immediate)?;
         }
+        let constraints = ctx.config.constraints(ctx.temporal_id, immediate);
+        constraints.check_slice(ctx.kind, picture_header.is_some(), true)?;
         if let Some(id) = ph.ph_lmcs_aps_id {
             ctx.config
                 .require_aps(VvcApsType::Lmcs, id, ctx.temporal_id, None)?;
@@ -899,7 +901,8 @@ impl VvcSliceHeader {
                 .require_aps(VvcApsType::Scaling, id, ctx.temporal_id, None)?;
         }
         let mut range = 0..p.address_count();
-        let mut permits_inter = !ctx.kind.is_irap() || !ctx.config.is_independent_layer();
+        let mut permits_inter =
+            !constraints.intra_only && (!ctx.kind.is_irap() || !ctx.config.is_independent_layer());
         let sh_subpic_id = if let Some(layout) = &s.subpictures {
             let width = u32::from(layout.sps_subpic_id_len_minus1) + 1;
             Some(b.try_map_bits(f.sh_subpic_id, width, |id| {
@@ -921,7 +924,9 @@ impl VvcSliceHeader {
         let sh_slice_address = (n > 1)
             .then(|| {
                 b.try_map_bits(f.sh_slice_address, (n - 1).ilog2() + 1, |value| {
-                    if value >= u64::from(n) {
+                    if value >= u64::from(n)
+                        || (constraints.one_slice && p.raster_scan() && value != 0)
+                    {
                         return Err(VvcCodecError::invalid(f.sh_slice_address, value));
                     }
                     Ok(value as u32)
@@ -942,6 +947,13 @@ impl VvcSliceHeader {
         let sh_num_tiles_in_slice_minus1 = (p.raster_scan() && remaining > 1)
             .then(|| ue_max(b, f.sh_num_tiles_in_slice_minus1, remaining - 1))
             .transpose()?;
+        if constraints.one_slice
+            && p.raster_scan()
+            && sh_num_tiles_in_slice_minus1.unwrap_or(0) != p.tile_count() - 1
+        {
+            let reason = VvcCodecError::picture("gci_one_slice_per_pic_constraint_flag");
+            return Err(b.field_error(f.sh_num_tiles_in_slice_minus1, reason));
+        }
         let sh_slice_type = ph
             .prefix
             .ph_inter_slice_allowed_flag
@@ -985,6 +997,14 @@ impl VvcSliceHeader {
                 cc_cr: [f.sh_alf_cc_cr_enabled_flag, f.sh_alf_cc_cr_aps_id],
             },
         )?;
+        if constraints.no_aps
+            && (!ph.ph_alf_aps_id_luma.is_empty()
+                || ph.ph_alf_aps_id_chroma.is_some()
+                || !sh_alf_aps_id_luma.is_empty()
+                || sh_alf_aps_id_chroma.is_some())
+        {
+            return Err(VvcCodecError::picture("gci_no_aps_constraint_flag"));
+        }
         for &id in sh_alf_aps_id_luma.iter().chain(&ph.ph_alf_aps_id_luma) {
             ctx.config
                 .require_aps(VvcApsType::Alf, id, ctx.temporal_id, Some(Filter::Luma))?;

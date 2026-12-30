@@ -22,6 +22,7 @@ pub use inspection::{
     VvcInspectedNal, VvcInspectedSyntax, VvcMissingContext, VvcNalContext, VvcTimingContext,
 };
 mod config;
+mod constraints;
 pub use config::VvcConfig;
 mod operating_point;
 pub(crate) use operating_point::MAX_OLS_INDEX;
