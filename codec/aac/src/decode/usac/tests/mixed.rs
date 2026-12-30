@@ -3,6 +3,7 @@
 use super::*;
 use wire_codec::{BitWrite, MsbBitWriter};
 
+const ZERO_PAIR: u64 = 0b1111_110_110;
 const SCHEDULES: [(u8, &[u8]); 5] = [
     (5, b"SASA"),
     (16, b"MAA"),
@@ -52,7 +53,6 @@ fn packet(n: usize, index: usize, correction: bool, pitch: u64) -> Bytes {
         }
         prior = Some(current);
     }
-    const ZERO_PAIR: u64 = 0b1111_110_110;
     w.write_bits(18, ZERO_PAIR).unwrap();
     if first {
         w.write_bits(11, 1024 | ZERO_PAIR).unwrap();
@@ -65,6 +65,51 @@ fn packet(n: usize, index: usize, correction: bool, pitch: u64) -> Bytes {
         w.write_bits(3, 0).unwrap();
     }
     w.into_bytes()
+}
+
+// AAAS ends in a short transform. A nonzero Q2 vector in every
+// FAC group makes the response at the outgoing flank measurable.
+fn terminal_short(n: usize) -> Bytes {
+    let mut w = MsbBitWriter::new();
+    w.write_bits(2, 0b11).unwrap();
+    w.write_bits(3, 0).unwrap();
+    w.write_bits(5, 8).unwrap(); // AAAS
+    w.write_bits(3, 0).unwrap(); // no BPF, previous FD, no leading FAC
+    for _ in 0..3 {
+        acelp::division(&mut w, n, None, 2);
+    }
+    for _ in 0..n / 64 {
+        w.write_bits(10, 0b10_00000101).unwrap();
+    }
+    w.write_bits(3, 3).unwrap();
+    w.write_bits(7, 105).unwrap();
+    w.write_bits(33, 0x01ed_a4d1).unwrap();
+    w.write_bits(18, ZERO_PAIR).unwrap();
+    w.write_bits(11, 1024 | ZERO_PAIR).unwrap();
+    w.write_bits(11, 1024 | ZERO_PAIR).unwrap();
+    w.write_bits(5, 0b11000).unwrap();
+    w.into_bytes()
+}
+
+#[test]
+fn short_tcx_does_not_reflect_the_fac_response_into_its_successor() {
+    // The FD and TCX successors have different spectra but both must
+    // leave the delayed FAC on the speech side of the boundary.
+    // FDK AAC 2.0.3 and libxaac 2fbadd5 differ by at most one unit here.
+    let stop = &[0x94, 0x98, 0x10, 0x49, 0xe3, 0x6c][..];
+    let long = &[0x46, 0x53, 0xd3, 0x00, 0xf6, 0xd2, 0x68, 0x80, 0x7e, 0xc0][..];
+    for (n, clock, next, index, expected) in [
+        (768, 0x30, stop, 468, 247),
+        (1024, 0x31, stop, 628, 288),
+        (768, 0x30, long, 468, -190),
+        (1024, 0x31, long, 614, 1594),
+    ] {
+        let mut d = decoder(&[clock, 8, 0]);
+        d.decode_pcm(terminal_short(n)).unwrap();
+        assert!(d.decode_pcm(Bytes::copy_from_slice(&next[..2])).is_err());
+        let frame = d.decode(Bytes::copy_from_slice(next)).unwrap();
+        check(frame.pcm[index], expected);
+    }
 }
 
 #[test]

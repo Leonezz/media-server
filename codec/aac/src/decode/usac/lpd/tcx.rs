@@ -82,18 +82,17 @@ fn shape(lines: &mut [f32], bands: usize, from: LineSpectrum, to: LineSpectrum) 
 
 /// §7.16. LPD FAC has no explicit gain. The adjoining transform
 /// supplies the gain and the low-frequency weighting in either direction.
-pub(super) struct FacGains {
+pub(super) struct Overlap {
     scale: f64,
     emphasis: Vec<f32>,
+    // After speech, a short TCX has no flat portion to receive the
+    // zero-input response of the FAC filter. It belongs to the output
+    // timeline, never to the symmetric IMDCT flank.
+    response: Vec<f32>,
 }
 
-impl FacGains {
-    pub(super) fn correct(
-        &self,
-        signal: &mut [f32],
-        indices: &[AvqIndex],
-        filter: &LpCoefficients,
-    ) {
+impl Overlap {
+    fn lines(&self, indices: &[AvqIndex]) -> Vec<f32> {
         let mut lines = synthesis::fac_lines(indices);
         // Only the first quarter is weighted. Map each FAC line to
         // the low-frequency group at the same normalized TCX frequency.
@@ -101,7 +100,44 @@ impl FacGains {
         for (i, value) in lines[..low].iter_mut().enumerate() {
             *value *= self.emphasis[i * self.emphasis.len() / low];
         }
-        synthesis::correct(signal, &lines, self.scale, filter);
+        lines
+    }
+
+    pub(super) fn begin(
+        &mut self,
+        signal: &mut [f32],
+        indices: &[AvqIndex],
+        filter: &LpCoefficients,
+    ) {
+        let lines = self.lines(indices);
+        let length = lines.len();
+        let ready = (signal.len() - length).min(2 * length);
+        self.response.resize(2 * length - ready, 0.);
+        let output = signal[..ready].iter_mut().chain(&mut self.response);
+        synthesis::correct(output, &lines, self.scale, filter);
+    }
+
+    /// Add the response once, after windowing and before prediction.
+    pub(super) fn add_response(&self, past: &mut [f32]) {
+        let start = past.len() - self.response.len();
+        for (sample, tail) in past[start..].iter_mut().zip(&self.response) {
+            *sample += tail;
+        }
+    }
+
+    /// Close the delayed TCX overlap when returning to an FD window.
+    pub(super) fn finish(&self, pending: &[f32], block: &mut [f32], short: bool) {
+        let length = crate::usac_frame::FacData::length(block.len(), short);
+        let start = pending.len() - length;
+        for v in &mut block[start..] {
+            *v *= filterbank::PCM_SCALE as f32;
+        }
+        block[..start].copy_from_slice(&pending[..start]);
+        let tail = &pending[start..];
+        for (i, &v) in tail.iter().chain(tail.iter().rev()).enumerate() {
+            block[start + i] += v * filterbank::sine_slope(2 * length, 2 * length - 1 - i);
+        }
+        self.add_response(&mut block[..pending.len()]);
     }
 
     /// Finalize only the outgoing flank. The next block is speech
@@ -111,14 +147,15 @@ impl FacGains {
         for (i, sample) in flank.iter_mut().enumerate() {
             *sample *= filterbank::sine_slope(width, width - 1 - i);
         }
+        self.add_response(flank);
         if let Some(fac) = fac {
-            self.correct(flank, fac, filter);
+            synthesis::correct(flank, &self.lines(fac), self.scale, filter);
         }
     }
 }
 
 pub(super) struct Transform {
-    pub fac: FacGains,
+    pub overlap: Overlap,
     folded: Vec<f32>,
     pub shaped: Vec<f32>,
     pub gain: f64,
@@ -143,12 +180,13 @@ impl Transform {
         shape(&mut shaped, core_samples / 16, from, to);
         let folded = filterbank::dct_iv(&shaped, scale);
         let length = crate::usac_frame::FacData::length(core_samples, false);
-        let fac = FacGains {
+        let overlap = Overlap {
+            response: Vec::new(),
             scale: 0.5 * gain / ((length * shaped.len()) as f64).sqrt(),
             emphasis,
         };
         Self {
-            fac,
+            overlap,
             folded,
             shaped,
             gain,
@@ -167,7 +205,7 @@ impl Transform {
 
     /// The left flank of the new block is odd about the boundary. The
     /// outgoing flank is even. Each pair needs just one plane rotation.
-    pub(super) fn overlap(&self, signal: &mut Vec<f32>, length: usize) {
+    pub(super) fn overlap_add<'a>(&self, signal: &'a mut Vec<f32>, length: usize) -> &'a mut [f32] {
         let n = self.folded.len();
         let start = signal.len() - length;
         signal.extend(self.folded.iter().rev().map(|x| -x));
@@ -182,6 +220,7 @@ impl Transform {
             let v = self.folded[n - length + i];
             (*old, *new) = (*old * fall + v * rise, *old * rise - v * fall);
         }
+        past
     }
 }
 
@@ -199,18 +238,5 @@ pub(super) fn window(imdct: &[f32], block: &mut [f32], short: bool) {
     }
     for (i, sample) in block[start..start + 2 * length].iter_mut().enumerate() {
         *sample *= filterbank::sine_slope(2 * length, i);
-    }
-}
-
-pub(super) fn finish(pending: &[f32], block: &mut [f32], short: bool) {
-    let length = crate::usac_frame::FacData::length(block.len(), short);
-    let start = pending.len() - length;
-    for v in &mut block[start..] {
-        *v *= filterbank::PCM_SCALE as f32;
-    }
-    block[..start].copy_from_slice(&pending[..start]);
-    let tail = &pending[start..];
-    for (i, &v) in tail.iter().chain(tail.iter().rev()).enumerate() {
-        block[start + i] += v * filterbank::sine_slope(2 * length, 2 * length - 1 - i);
     }
 }

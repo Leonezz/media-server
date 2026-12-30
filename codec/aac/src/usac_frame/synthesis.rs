@@ -308,7 +308,8 @@ impl UsacFrame {
                         // An internal FAC belongs to a change of coder. A
                         // leading one on two adjacent speech blocks has no
                         // transform from which to obtain its gain.
-                        if lpd.fac_data_present
+                        if lpd.core_mode_last == CoreMode::LinearPrediction
+                            && lpd.fac_data_present
                             && lpd.lpd_mode.divisions()[0] == Division::Acelp
                             && matches!(
                                 prior.history(side),

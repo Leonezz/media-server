@@ -136,15 +136,19 @@ pub(super) fn fac_lines(indices: &[AvqIndex]) -> Vec<f32> {
 
 /// Both FAC forms use a zero-state weighted LP synthesis. The FD
 /// correction signals its own gain. LPD uses the adjacent TCX energy.
-pub(super) fn correct(output: &mut [f32], spectrum: &[f32], gain: f64, filter: &LpCoefficients) {
+pub(super) fn correct<'a>(
+    output: impl IntoIterator<Item = &'a mut f32>,
+    spectrum: &[f32],
+    gain: f64,
+    filter: &LpCoefficients,
+) {
     let residual = filterbank::dct_iv(spectrum, 1.);
     let taps = weighted(filter);
-    debug_assert!(output.len() == residual.len() || output.len() == 2 * residual.len());
+    let output = output.into_iter();
+    let (len, _) = output.size_hint();
+    debug_assert!(len == residual.len() || len == 2 * residual.len());
     let mut past = [0.; ORDER];
-    for (dest, value) in output
-        .iter_mut()
-        .zip(residual.into_iter().chain(std::iter::repeat(0.)))
-    {
+    for (dest, value) in output.zip(residual.into_iter().chain(std::iter::repeat(0.))) {
         let predicted: f64 = taps.iter().zip(&past).map(|(a, y)| a * y).sum();
         let sample = gain * f64::from(value) - predicted;
         past.copy_within(..ORDER - 1, 1);

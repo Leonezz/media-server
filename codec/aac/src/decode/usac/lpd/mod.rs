@@ -33,7 +33,7 @@ pub(super) struct State {
 /// final, while a TCX flank still needs its right window or FAC.
 enum Tail {
     Speech(LpCoefficients),
-    Transform(tcx::FacGains),
+    Transform(tcx::Overlap),
 }
 
 #[derive(Clone)]
@@ -115,7 +115,7 @@ impl State {
                     synthesis::add_fac(&mut next[..2 * length], fac, filter);
                 }
             }
-            Tail::Transform(_) => tcx::finish(history.bass.pending(), block, short),
+            Tail::Transform(overlap) => overlap.finish(history.bass.pending(), block, short),
         }
         // Even when the last division was TCX, the delayed output can
         // still contain speech and its bass-filter memory.
@@ -209,15 +209,24 @@ impl Superframe {
         let length = FacData::length(n, false);
         let at = self.samples.len();
         let fac = block.fac_data.as_deref();
+        if fac.is_some()
+            && !matches!(
+                (prior, &block.coding),
+                (Entry::Lpd(Tail::Speech(_)), LpdCoding::Tcx { .. })
+                    | (Entry::Lpd(Tail::Transform(_)), LpdCoding::Acelp(_))
+            )
+        {
+            return Err(DecodeError::Layout);
+        }
         match &block.coding {
             LpdCoding::Acelp(division) => {
                 let preceding = match prior {
                     Entry::Fd(width) => width.div_ceil(SAMPLES),
                     Entry::Lpd(Tail::Speech(_)) => 0,
-                    Entry::Lpd(Tail::Transform(gains)) => {
+                    Entry::Lpd(Tail::Transform(overlap)) => {
                         let flank = &mut self.samples[at - length..];
                         let filter = from.lp_filter();
-                        gains.end(flank, fac, &filter);
+                        overlap.end(flank, fac, &filter);
                         self.prediction.absorb(flank, &filter);
                         length.div_ceil(SAMPLES)
                     }
@@ -225,7 +234,7 @@ impl Superframe {
                 self.speech(division, from, end, preceding)
             }
             LpdCoding::Tcx { header, spectrum } => {
-                let transform =
+                let mut transform =
                     tcx::Transform::new(header, spectrum, from, end, n, &mut self.noise);
                 let follows_speech = matches!(prior, Entry::Lpd(Tail::Speech(_)));
                 if follows_speech {
@@ -236,16 +245,18 @@ impl Superframe {
                         .synthesis
                         .fade_out(&filter, past, &mut next[..length]);
                     if let Some(fac) = fac {
-                        transform.fac.correct(&mut next[..2 * length], fac, &filter);
+                        transform.overlap.begin(next, fac, &filter);
                     }
                 } else {
                     let width = match prior {
                         Entry::Fd(width) => width,
                         Entry::Lpd(_) => length,
                     };
-                    transform.overlap(&mut self.samples, width);
-                    self.prediction
-                        .absorb(&self.samples[at - width..at], &from.lp_filter());
+                    let flank = transform.overlap_add(&mut self.samples, width);
+                    if let Entry::Lpd(Tail::Transform(overlap)) = prior {
+                        overlap.add_response(flank);
+                    }
+                    self.prediction.absorb(flank, &from.lp_filter());
                 }
                 let ready = self.samples.len() - length;
                 self.prediction
@@ -259,7 +270,7 @@ impl Superframe {
                         gain: transform.gain,
                     });
                 }
-                Ok(Tail::Transform(transform.fac))
+                Ok(Tail::Transform(transform.overlap))
             }
         }
     }
