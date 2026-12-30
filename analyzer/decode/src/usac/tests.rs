@@ -835,6 +835,44 @@ fn pvc_evidence_follows_reused_ids_and_the_output_clock() {
 }
 
 #[test]
+fn a_conventional_sbr_tail_precedes_the_first_pvc_probe_region() {
+    // FIXVAR ends at slot 19, PVC changes the noise floor at slot 8.
+    let ordinary = [
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6c, 0x01, 0x70, 0, 0x18, 0, 0x01, 0xc6, 0, 0x04,
+    ]
+    .as_slice();
+    let pvc = [
+        0x14, 0x80, 0x17, 0xd1, 0x72, 0x82, 0x80, 0, 0x02, 0x6a, 0x02, 0x18, 0x80, 0x39, 0x40,
+    ]
+    .as_slice();
+    for (asc, step) in [
+        ([0xf9, 0x46, 0x23, 0x61, 0, 0x2b, 0x20].as_slice(), 2),
+        (&[0xf9, 0x46, 0x23, 0x41, 0, 0x2b, 0x20], 2),
+        (&[0xf9, 0x42, 0x21, 0x81, 0, 0x31, 0x20], 4),
+    ] {
+        let s = file(&[(asc, &[ordinary, pvc])]);
+        let mut decoder = UsacDecoder::default();
+        let id = FrameId(2);
+        let cold = decoder.decode_audio(&s, id).unwrap();
+        decoder.decode_audio(&s, FrameId(1)).unwrap();
+        let sequential = decoder.decode_audio(&s, id).unwrap();
+        assert_eq!(sequential.samples, cold.samples);
+        let probe = cold.probe.unwrap();
+        let rows: Vec<_> = probe
+            .regions
+            .iter()
+            .filter(|r| r.series.iter().any(|s| s.label == "Envelope energy"))
+            .collect();
+        assert_eq!(rows.len(), 13);
+        for (slot, row) in (3..16).zip(rows) {
+            assert_eq!(row.samples, slot * step * 64..(slot + 1) * step * 64);
+            assert_eq!(row.sources[0].frame_id, id);
+            assert_eq!(row.series[3].values[0], if slot < 8 { 0.0625 } else { 16. });
+        }
+    }
+}
+
+#[test]
 fn active_pvc_mode_uses_the_in_band_frequency_table() {
     let asc = &[0xf9, 0x46, 0x23, 0x61, 0, 0x3b, 0x60];
     let au = &[0x80, 0, 0x04, 0x13, 0x6e, 0x70, 0x02, 0x43, 0x76, 0xb8];
@@ -860,6 +898,14 @@ fn active_sbr_tools_report_a_sample_limit_and_keep_the_selected_syntax() {
             .as_slice(),
             "sbr_grid[0].bs_var_len_hf",
             47,
+            UnsupportedTool::PvcVariableBorder,
+        ),
+        // Explicit info and timing are visible without the inherited header.
+        (
+            &[0xf9, 0x46, 0x23, 0x61, 0, 0x2b, 0x20],
+            &[0, 0, 0x02, 0x82, 0x0a, 0, 0x04, 0x33, 0x8c, 0, 0x20],
+            "sbr_grid[0].bs_var_len_hf",
+            22,
             UnsupportedTool::PvcVariableBorder,
         ),
         (

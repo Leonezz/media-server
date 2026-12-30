@@ -15,12 +15,13 @@ use std::ops::Range;
 
 use crate::mpeg4_configuration::sbr_header::{BandParameters, BsHeaderExtra2, SbrBands, SbrHeader};
 use crate::sbr::InverseFilterMode;
-use crate::usac_frame::{InterTesMode, PvcMode};
+use crate::usac_frame::InterTesMode;
 
 use super::{DecodeError, qmf, syntax::Input};
 pub use grid::LowDelayGrid;
 use grid::{EnvelopeCoding, Grid};
 pub use ps::{PsEnvelope, PsEvidence};
+pub use pvc::PvcModel;
 pub(super) use syntax::{read, read_low_delay};
 pub(super) use usac::render_usac;
 
@@ -60,7 +61,7 @@ pub enum EnvelopeSource {
         inter_tes: Option<InterTesMode>,
     },
     Pvc {
-        mode: PvcMode,
+        model: PvcModel,
         id: u8,
         smoothing_slots: usize,
     },
@@ -150,6 +151,8 @@ pub(super) struct Packet {
     // Quantized values remain available as temporal predictors even after
     // a coupled level/balance pair has been converted to left and right.
     levels: Vec<Vec<i16>>,
+    // Replaces the transmitted rows after dequantization on a PVC-capable channel.
+    envelope_memory: Option<scale::EnvelopeMemory>,
     floors: Vec<Vec<i16>>,
     energy: Vec<Vec<f64>>,
     noise: Vec<Vec<f64>>,
@@ -177,6 +180,7 @@ impl Packet {
             invf: Vec::new(),
             harmonics: Vec::new(),
             levels: Vec::new(),
+            envelope_memory: None,
             floors: Vec::new(),
             energy: Vec::new(),
             noise: Vec::new(),

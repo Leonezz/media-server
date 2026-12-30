@@ -1,11 +1,49 @@
 //! Inverse differential coding is shared between AAC and USAC. The
 //! respective grammars still own their bits and their field diagnostics.
-use super::Packet;
+use std::sync::Arc;
+
+use super::{Packet, qmf};
 use crate::sbr::{BandCoding, ScaleKind};
 
 pub(super) enum PredictionError {
     Missing,
     OutsideGrid(u8),
+}
+
+/// The ordinary differential predictor of a PVC-capable channel. PVC
+/// predicts energies, but never writes quantized envelope levels. Keep
+/// these by high-resolution band number, even across a crossover change.
+/// Noise has its own transmitted levels in every packet.
+#[derive(Clone, Debug)]
+pub(super) struct EnvelopeMemory(Arc<[i16; qmf::BANDS]>);
+
+impl EnvelopeMemory {
+    pub(super) fn after(packet: &Packet, previous: Option<&Packet>) -> Self {
+        let prior = previous.and_then(|p| p.envelope_memory.as_ref());
+        let Some(last) = packet.levels.last() else {
+            // PVC does not transmit a row. An untouched bank starts at zero.
+            return prior
+                .cloned()
+                .unwrap_or_else(|| Self(Arc::new([0; qmf::BANDS])));
+        };
+        let frequencies = packet.bands.frequencies();
+        let borders = frequencies.grid(packet.grid.high(packet.levels.len() - 1));
+        let mut levels = prior.map_or([0; qmf::BANDS], |p| *p.0);
+        // A low-resolution row updates all the high bands it covers.
+        // A shorter grid leaves higher predictor slots undisturbed.
+        for (level, band) in levels.iter_mut().zip(frequencies.grid(true).windows(2)) {
+            *level = last[borders.partition_point(|&x| x <= band[0]) - 1];
+        }
+        Self(Arc::new(levels))
+    }
+
+    fn predict(&self, packet: &Packet, edge: u8) -> Result<i16, PredictionError> {
+        let high = packet.bands.frequencies().grid(true);
+        high[..high.len() - 1]
+            .binary_search(&edge)
+            .map(|band| self.0[band])
+            .map_err(|_| PredictionError::OutsideGrid(edge))
+    }
 }
 
 pub(super) struct Coding {
@@ -59,6 +97,8 @@ impl Coding {
             let packet = previous.ok_or(PredictionError::Missing)?;
             let prior = if self.kind() == ScaleKind::Noise {
                 &packet.floors
+            } else if let Some(reference) = &packet.envelope_memory {
+                return reference.predict(current, edge);
             } else {
                 &packet.levels
             };

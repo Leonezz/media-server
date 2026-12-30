@@ -1,7 +1,7 @@
 //! USAC PVC. The two ordinary rates share the same two-row prediction
 //! step. Quad rate predicts four QMF rows at a time.
 use super::*;
-use crate::{decode::EnvelopeSource, usac_frame::PvcMode};
+use crate::decode::{EnvelopeSource, PvcModel};
 
 const TWO: &[u8] = &[0x1b, 0x08, 0x01, 0x59, 0];
 const FRACTIONAL: &[u8] = &[0x1a, 0x08, 0x01, 0x59, 0];
@@ -65,7 +65,7 @@ fn pvc_ids_and_log_power_survive_only_committed_frames() {
             assert_eq!(
                 envelope.source,
                 EnvelopeSource::Pvc {
-                    mode: PvcMode::Mode2,
+                    model: PvcModel::SixGroups,
                     id: 19,
                     smoothing_slots: 12,
                 }
@@ -107,7 +107,7 @@ fn a_model_change_preserves_the_same_crossover_history() {
     assert_eq!(
         start.source,
         EnvelopeSource::Pvc {
-            mode: PvcMode::Mode1,
+            model: PvcModel::EightGroups,
             id: 18,
             smoothing_slots: 4
         }
@@ -116,4 +116,127 @@ fn a_model_change_preserves_the_same_crossover_history() {
     assert!((start.energy[0] - 99.03219).abs() < 0.001);
     assert_eq!(start.energy[..4], [start.energy[0]; 4]);
     assert_ne!(start.energy[4], start.energy[0]);
+}
+
+#[test]
+fn time_deltas_after_pvc_use_the_last_transmitted_levels() {
+    // FDK AAC 2.0.3 also produces identical PCM for each pair. Both
+    // return paths reuse the final PVC noise floor, not an older one.
+    const TIME: &[u8] = &[0, 0, 0x02, 0, 0x0e, 0, 0, 0, 0, 0, 0];
+    const LOW: &[u8] = &[0x80, 0, 0, 0x04, 0, 0x03, 0xa4, 0x92, 0x48, 0x70];
+    const HIGH: &[u8] = &[
+        0x80, 0, 0, 0x04, 0x20, 0x02, 0xa4, 0x92, 0x49, 0x24, 0x92, 0x48, 0x70,
+    ];
+    const RAISED: &[u8] = &[
+        0, 0, 0x02, 0x8a, 0x80, 0, 0x09, 0xa8, 0x11, 0x88, 0x03, 0x28,
+    ];
+    for (prefix, delta, absolute) in [
+        // No ordinary row yet. All predictor slots start at zero.
+        (
+            &[START_AT_FIVE][..],
+            TIME,
+            [0, 0, 0x02, 0, 0x0a, 0, 0, 0, 0, 0, 0, 0].as_slice(),
+        ),
+        // Ascending low bands 14..21, replicated twice each on return.
+        (
+            &[LOW, START_AT_FIVE, START_AT_FIVE],
+            TIME,
+            &[0, 0, 0x02, 0, 0x0a, 0, 0x38, 0x84, 0x21, 0x08, 0x42, 0],
+        ),
+        // 16 ascending high bands. Raising the crossover during PVC
+        // leaves 15 bands. The new low grid selects indices 0,1,3,...,13.
+        (
+            &[HIGH, RAISED],
+            &[0, 0, 0x02, 0x08, 0x06, 0, 0, 0, 0],
+            &[0, 0, 0x02, 0x08, 0x02, 0, 0xa9, 0xbb, 0xbb, 0xba, 0],
+        ),
+        // A temporary 15-band row must not overwrite the 16th predictor.
+        (
+            &[
+                [0x80, 0, 0, 0x04, 0x20, 0, 0x80, 0, 0, 0, 0x38, 0].as_slice(),
+                &[0x80, 0, 0, 0x44, 0x20, 0x01, 0, 0, 0, 0x03, 0x80],
+                START_AT_FIVE,
+            ],
+            TIME,
+            &[0, 0, 0x02, 0, 0x0a, 0, 0x04, 0, 0, 0, 0x20, 0],
+        ),
+    ] {
+        for config in [TWO, FRACTIONAL, FOUR] {
+            let mut d = decoder(config);
+            let mut reference = decoder(config);
+            for &au in prefix {
+                decode(&mut d, au);
+                decode(&mut reference, au);
+            }
+            let current = d.decode(Bytes::copy_from_slice(delta)).unwrap();
+            let expected = reference.decode(Bytes::copy_from_slice(absolute)).unwrap();
+            assert_eq!(current.sbr[0].envelopes, expected.sbr[0].envelopes);
+            assert_eq!(current.pcm, expected.pcm);
+
+            d.reset();
+            assert!(matches!(
+                d.decode_pcm(Bytes::copy_from_slice(delta)),
+                Err(DecodeError::MissingHistory { .. })
+            ));
+        }
+    }
+}
+
+#[test]
+fn pvc_low_power_restarts_after_a_crossover_change_or_conventional_sbr() {
+    // Identical core signals. Only the envelope model or crossover of
+    // the first frame differs. Compare the predicted targets, not QMF tails.
+    const ORDINARY: &[u8] = &[
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6c, 0x01, 0, 0, 0xe0, 0, 0x0e, 0,
+    ];
+    const BASE: &[u8] = &[
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x05, 0x80, 0, 0x09, 0xa8, 0x08, 0x62, 0, 0xe5,
+    ];
+    const RAISED: &[u8] = &[
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x15, 0x80, 0, 0x26, 0xa0, 0x46, 0x20, 0x0c, 0xa0,
+    ];
+    const NEXT_RAISED: &[u8] = &[
+        0x14, 0x80, 0x17, 0xd1, 0x72, 0x8a, 0x80, 0, 0x09, 0xa8, 0x11, 0x88, 0x03, 0x28,
+    ];
+    const BANDS: &[u8] = &[0x80, 0, 0, 0x04, 0, 0x03, 0x80, 0, 0x38, 0];
+    let targets = |prefix: &[&[u8]], last: &'static [u8]| {
+        let mut d = decoder(TWO);
+        for au in prefix {
+            decode(&mut d, au);
+        }
+        d.decode(Bytes::from_static(last))
+            .unwrap()
+            .sbr
+            .remove(0)
+            .envelopes
+    };
+    let changed = targets(&[BASE], NEXT_RAISED);
+    assert_eq!(changed, targets(&[ORDINARY], NEXT_RAISED));
+    assert_ne!(changed, targets(&[RAISED], NEXT_RAISED));
+    let back = targets(&[BASE, BANDS], START_AT_FIVE);
+    assert_eq!(back, targets(&[ORDINARY, BANDS], START_AT_FIVE));
+    assert_ne!(back, targets(&[BASE, START_AT_FIVE], START_AT_FIVE));
+}
+
+#[test]
+fn pvc_entering_after_an_adjusted_tail_observes_absolute_tone_slots() {
+    const LEAD: &[u8] = &[0x80, 0, 0, 0x05, 0xc0, 0, 0x70, 0, 0x07, 0];
+    const AT_FIVE: &[u8] = &[
+        0, 0, 0x02, 0x82, 0x80, 0, 0x02, 0x6a, 0x02, 0x18, 0x80, 0x19, 0x40,
+    ];
+    const DEFER: &[u8] = &[
+        0, 0, 0x02, 0x82, 0x80, 0, 0x02, 0x6a, 0x02, 0x18, 0x80, 0x1f, 0xc0,
+    ];
+    for (config, rate) in [(TWO, 2), (FRACTIONAL, 2), (FOUR, 4)] {
+        let render = |au| {
+            let mut d = decoder(config);
+            decode(&mut d, LEAD);
+            decode(&mut d, au)
+        };
+        let started = render(AT_FIVE);
+        let deferred = render(DEFER);
+        let onset = 5 * rate * 64;
+        assert_eq!(started[..onset], deferred[..onset]);
+        assert_ne!(started[onset..onset + 64], deferred[onset..onset + 64]);
+    }
 }

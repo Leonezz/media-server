@@ -3,7 +3,7 @@
 //! ISO/IEC 23003-3:2020 §§7.5–7.6, conventional transposition.
 use super::{
     Channel, ChannelMode, Grid, Output, Packet, SbrHeaderSource, Settings, Synthesis, pvc, qmf,
-    scale::{Coding, PredictionError},
+    scale::{Coding, EnvelopeMemory, PredictionError},
 };
 use crate::{
     decode::usac::DecodeError,
@@ -151,6 +151,15 @@ fn append_element(
         packets.push(packet);
     }
     Packet::dequantize_element(&mut packets[first..]);
+    if info.bs_pvc_mode.is_some() {
+        for packet in &mut packets[first..] {
+            let prior = previous
+                .get(usize::from(packet.channel))
+                .and_then(|c| c.last.as_ref());
+            packet.envelope_memory = Some(EnvelopeMemory::after(packet, prior));
+            packet.levels.clear();
+        }
+    }
     Ok(())
 }
 

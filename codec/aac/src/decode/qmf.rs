@@ -9,8 +9,9 @@ use num::complex::Complex64 as C;
 use super::filterbank::Fourier;
 use prototype::prototype;
 
-pub(super) type Row = [C; 64];
-pub(super) const SILENCE: Row = [C::new(0., 0.); 64];
+pub(super) const BANDS: usize = 64;
+pub(super) type Row = [C; BANDS];
+pub(super) const SILENCE: Row = [C::new(0., 0.); BANDS];
 
 mod cldfb;
 mod mps;
