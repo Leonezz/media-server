@@ -177,7 +177,7 @@ fn acelp_uses_each_codebook_width_and_the_core_clock() {
                 } else {
                     PitchIndex::Relative(63)
                 };
-                assert_eq!(sf.acb_index, expected);
+                assert_eq!(sf.acb_index(), expected);
                 assert!(sf.ltp_filtering_flag);
                 assert_eq!(sf.icb_index.raw(), u64::MAX >> (64 - width));
                 assert_eq!(sf.gains, 127);
@@ -372,6 +372,202 @@ fn acelp_four_pulses_in_one_half_select_either_quarter() {
         expected[pos] = amplitude;
     }
     assert_eq!(division.subframes[0].icb_index.excitation(), expected);
+}
+
+fn pitch_divisions(w: &mut MsbBitWriter, indices: &[u16]) {
+    for _ in 0..4 {
+        w.write_bits(2, 0).unwrap();
+        for (i, &index) in indices.iter().enumerate() {
+            let width = if i == 0 || (i == 2 && indices.len() == 4) {
+                9
+            } else {
+                6
+            };
+            w.write_bits(width, u64::from(index)).unwrap();
+            w.write_bits(28, 0).unwrap(); // filtering, fixed codebook and gains
+        }
+    }
+}
+
+fn pitch_channel(w: &mut MsbBitWriter, indices: &[u16]) {
+    w.write_bits(11, 5).unwrap(); // previous FD, leading FAC
+    pitch_divisions(w, indices);
+    finish_acelp(w, false, indices.len());
+}
+
+fn pitch_frame(indices: &[u16]) -> Vec<u8> {
+    let mut w = MsbBitWriter::new();
+    w.write_bits(2, 3).unwrap();
+    pitch_channel(&mut w, indices);
+    w.into_vec()
+}
+
+#[test]
+fn acelp_channels_and_pre_roll_follow_their_own_pitch_windows() {
+    let left = &[375, 0, 376, 63];
+    let right = &[0, 1, 511, 0];
+    let lags = |lp: &LpdPrefix| {
+        let LpdCoding::Acelp(div) = &lp.blocks[0].coding else {
+            panic!()
+        };
+        div.subframes
+            .iter()
+            .map(|s| s.pitch_lag().unwrap().quarters())
+            .collect::<Vec<_>>()
+    };
+    let mut pair = MsbBitWriter::new();
+    pair.write_bits(3, 0b111).unwrap(); // independent CPE, two LPD channels
+    pitch_channel(&mut pair, left);
+    pitch_channel(&mut pair, right);
+    let (frame, _) = checked(&[0xd1, 0x10, 0x20], &pair.into_vec());
+    let CoreElement::Pair {
+        first: ChannelPrefix::LinearPrediction(first),
+        second: Some(SecondChannel::Separate(ChannelPrefix::LinearPrediction(second))),
+    } = leading_core(&frame)
+    else {
+        panic!()
+    };
+    assert_eq!(lags(first), [511, 476, 512, 543]);
+    assert_eq!(lags(second), [136, 137, 924, 864]);
+
+    // Replace the 48 kHz layout with the same slots at 12.8 kHz.
+    let mut child = MsbBitWriter::new();
+    child.write_bits(3, 0b101).unwrap(); // independent, absent extension, LPD
+    pitch_channel(&mut child, left);
+    let child = child.into_vec();
+    let mut outer = MsbBitWriter::new();
+    outer.write_bits(3, 0b110).unwrap(); // independent, explicit length
+    outer.write_bits(8, (8 + child.len()) as u64).unwrap();
+    outer.write_bits(4, 5).unwrap();
+    outer.write_bytes(&[0xd1, 0x08, 0xe6, 0, 0]).unwrap();
+    outer.write_bits(4, 1).unwrap(); // no crossfade, one child
+    outer.write_bits(16, child.len() as u64).unwrap();
+    outer.write_bytes(&child).unwrap();
+    outer.write_bits(12, 0x806).unwrap(); // LPD after ACELP, no FAC
+    pitch_divisions(&mut outer, right);
+    outer.write_bits(18, ZERO_PAIR).unwrap(); // LPC4
+    outer.write_bits(11, (1 << 10) | ZERO_PAIR).unwrap(); // LPC2
+    outer.write_bits(5, 0b11000).unwrap(); // LPC1 and LPC3
+    let (frame, _) = checked(&[0x19, 0x08, 0xe6, 0, 0], &outer.into_vec());
+    assert_eq!(
+        lags(lpd(&pre_roll(&frame).access_units[0])),
+        [511, 476, 512, 543]
+    );
+    assert_eq!(lags(lpd(&frame)), [136, 137, 924, 864]);
+}
+
+#[test]
+fn pitch_references_are_local_to_the_adaptive_codebook() {
+    let (_, tree) = checked(&[0xd1, 0x08, 0], &pitch_frame(&[375, 0, 376, 63]));
+    for (field, expected) in [
+        ("acb_index", true),
+        ("pitch_lag_quarters", true),
+        ("ltp_filtering_flag", true),
+        ("icb_index", false),
+        ("gains", false),
+    ] {
+        let node = tree
+            .find_by_path(&format!("acelp_coding[0].subframe[0].{field}"))
+            .unwrap();
+        assert_eq!(
+            node.semantics()
+                .refs()
+                .any(|r| r.clause == Some("7.14.5.1")),
+            expected,
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn acelp_pitch_segments_and_reference_windows_use_quarter_samples() {
+    // Explicit 6 kHz core, then the two indexed 12.8 kHz clocks and 24 kHz.
+    let low = &[0xf8, 0, 0xbb, 0x81, 0x08, 0][..];
+    let standard = &[0xd1, 0x08, 0];
+    let short = &[0xd0, 0x08, 0];
+    let high = &[0x31, 0x08, 0];
+    // The rate changes the two segment boundaries. Index 511 at 6 kHz
+    // is still in the quarter-sample segment. The relative window clips.
+    for (cfg, indices, expected) in [
+        (low, &[511, 63, 0, 63][..], &[575, 495, 64, 127][..]),
+        (standard, &[375, 0, 376, 63], &[511, 476, 512, 543]),
+        (standard, &[439, 63, 440, 0], &[638, 667, 640, 608]),
+        (standard, &[0, 1, 511, 0], &[136, 137, 924, 864]),
+        (high, &[200, 0, 511, 63], &[520, 488, 1644, 1647]),
+        // 54.75 -> 61 -> 48.5. Re-centering on 61 would give 55.5.
+        (short, &[83, 60, 10], &[219, 244, 194]),
+    ] {
+        let bytes = pitch_frame(indices);
+        let (frame, tree) = checked(cfg, &bytes);
+        let mut pos = 13;
+        for (k, block) in lpd(&frame).blocks.iter().enumerate() {
+            let LpdCoding::Acelp(division) = &block.coding else {
+                panic!()
+            };
+            pos += 2;
+            assert_eq!(division.subframes.len(), expected.len());
+            for (i, (sf, &quarters)) in division.subframes.iter().zip(expected).enumerate() {
+                let lag = sf.pitch_lag().unwrap();
+                assert_eq!(lag.quarters(), quarters);
+                assert_eq!(lag.whole_samples(), quarters / 4);
+                assert_eq!(u16::from(lag.fraction()), quarters % 4);
+                let path = format!("acelp_coding[{k}].subframe[{i}]");
+                let width = if matches!(sf.acb_index(), PitchIndex::Absolute(_)) {
+                    9
+                } else {
+                    6
+                };
+                span(&tree, &format!("{path}.acb_index"), pos, pos + width);
+                pos += width;
+                let derived = tree
+                    .find_by_path(&format!("{path}.pitch_lag_quarters"))
+                    .unwrap();
+                assert_eq!(derived.span.start.to_wire_bits(), pos as u64);
+                assert_eq!(derived.span.start, derived.span.end);
+                assert_eq!(
+                    derived.value,
+                    wire_codec::SyntaxValue::UInt(quarters.into())
+                );
+                pos += 28;
+            }
+        }
+    }
+}
+
+#[test]
+fn acelp_pitch_truncation_and_unavailable_clock_preserve_wire_evidence() {
+    let bytes = pitch_frame(&[375, 1, 376, 63]);
+    let cfg = &[0xd1, 0x08, 0];
+    for (len, complete) in [(2, 0), (7, 1)] {
+        let (_, partial) = rejected(cfg, &bytes[..len]);
+        let error = partial.get(partial.diagnostics[0].node_id).unwrap();
+        assert_eq!(error.name(), "acb_index");
+        assert_eq!(error.status, NodeStatus::Truncated);
+        assert_eq!(error.span.end.to_wire_bits(), len as u64 * 8);
+        assert_eq!(
+            partial
+                .nodes
+                .iter()
+                .filter(|n| n.name() == "pitch_lag_quarters")
+                .count(),
+            complete
+        );
+    }
+    let (frame, tree) = checked(MONO, &bytes); // 48 kHz core
+    let LpdCoding::Acelp(division) = &lpd(&frame).blocks[0].coding else {
+        panic!()
+    };
+    assert_eq!(division.subframes[0].acb_index(), PitchIndex::Absolute(375));
+    assert_eq!(division.subframes[1].acb_index(), PitchIndex::Relative(1));
+    assert!(division.subframes.iter().all(|sf| sf.pitch_lag().is_none()));
+    assert_eq!(
+        tree.nodes
+            .iter()
+            .filter(|n| n.name() == "pitch_lag_unavailable")
+            .count(),
+        16
+    );
+    assert!(!tree.nodes.iter().any(|n| n.name() == "pitch_lag_quarters"));
 }
 
 fn finish_acelp(w: &mut MsbBitWriter, short: bool, count: usize) {

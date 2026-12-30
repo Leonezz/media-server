@@ -145,12 +145,7 @@ impl CorePrefix {
             }
             CoreMode::LinearPrediction => b
                 .scope(Self::F.lpd_channel_stream, |b| {
-                    LpdPrefix::read(
-                        b,
-                        context.config.frame_length(),
-                        independent,
-                        context.history(side),
-                    )
+                    LpdPrefix::read(b, context.config, independent, context.history(side))
                 })
                 .map(Box::new)
                 .map(ChannelPrefix::LinearPrediction),

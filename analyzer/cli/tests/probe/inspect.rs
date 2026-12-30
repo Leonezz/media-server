@@ -1182,15 +1182,15 @@ fn deep_usac_inspection_can_replace_a_failed_cold_pre_roll() {
 }
 
 #[test]
-fn usac_acelp_fixed_codebook_requires_the_complete_last_track() {
+fn usac_acelp_pitch_survives_a_partial_fixed_codebook() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("acelp.m4a");
-    let asc = &[0xf9, 0x46, 0x23, 0x21, 0, 0];
-    // Four ACELP divisions. Only the first fixed codebook is nonzero.
+    let asc = &[0xf9, 0x4c, 0x26, 0x21, 0, 0];
+    // 24 kHz core. The first subframe has pitch index 200 and a nonzero fixed codebook.
     // Its four sections precede all four ranks. Q0 LPC and long FAC follow.
     let mut au = [0; 171];
     au[..12].copy_from_slice(&[
-        0xe8, 0x28, 0, 0x0d, 0xd0, 0x3c, 0xc2, 0x27, 0x29, 0x3a, 0x87, 0x80,
+        0xe8, 0x28, 0xc8, 0x0d, 0xd0, 0x3c, 0xc2, 0x27, 0x29, 0x3a, 0x87, 0x80,
     ]);
     au[162..169].copy_from_slice(&[7, 0xed, 0xfd, 0xbf, 0xb6, 0x11, 0x40]);
     let source = analyzer_inputs::demo::build_mp4a_chunks(&[(asc, &[&au, &au[..11]])], None);
@@ -1216,10 +1216,20 @@ fn usac_acelp_fixed_codebook_requires_the_complete_last_track() {
     let mut fields = rows.iter().filter(|r| {
         matches!(
             r["name"].as_str(),
-            Some("section" | "rank" | "index_value" | "position" | "amplitude")
+            Some(
+                "acb_index"
+                    | "pitch_lag_quarters"
+                    | "section"
+                    | "rank"
+                    | "index_value"
+                    | "position"
+                    | "amplitude"
+            )
         )
     });
     for (name, value, start, end) in [
+        ("acb_index", 200, 15, 24),
+        ("pitch_lag_quarters", 520, 24, 24),
         ("section", 0, 25, 27),
         ("section", 1, 27, 29),
         ("section", 2, 29, 31),
@@ -1238,8 +1248,19 @@ fn usac_acelp_fixed_codebook_requires_the_complete_last_track() {
         assert_eq!(row["span"]["bits"], json!([start, end]));
         assert_eq!(row["span"]["media_bits"], json!([at + start, at + end]));
     }
+    let second = rows
+        .iter()
+        .filter(|row| row["name"] == "pitch_lag_quarters")
+        .nth(1)
+        .unwrap();
+    assert_eq!(second["value"], 488);
+    assert_eq!(second["span"]["bits"], json!([102, 102]));
     let partial = inspect("2", 5);
     let rows = partial["data"]["rows"].as_array().unwrap();
+    assert!(
+        rows.iter()
+            .any(|r| r["name"] == "pitch_lag_quarters" && r["value"] == 520)
+    );
     assert!(rows.iter().any(|r| r["name"] == "rank"
         && r["status"] == "Truncated"
         && r["span"]["bits"] == json!([75, 88])));

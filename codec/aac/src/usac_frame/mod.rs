@@ -52,7 +52,7 @@ pub use history::{FdHistory, FrameContext, SyntaxHistory};
 pub use lpd::{
     AcelpCoreMode, AcelpFrame, AcelpIndex, AcelpPulse, AcelpSubframe, Division, FdTransition,
     LpcFilter, LpcMode, LpcSet, LpdBlock, LpdCoding, LpdMode, LpdPrefix, LpdTail, PitchIndex,
-    TcxHeader,
+    PitchLag, TcxHeader,
 };
 pub use mps::{
     Mps212Data, MpsCoding, MpsDifferences, MpsFraming, MpsGroup, MpsHuffman, MpsParameterData,
