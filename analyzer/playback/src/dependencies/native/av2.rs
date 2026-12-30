@@ -554,7 +554,7 @@ impl Av2SamplePrediction {
             return None;
         }
         let second = 1 - first;
-        let other = match pair[second].operation {
+        let (other, other_mask) = match pair[second].operation {
             Operation::Av2CompoundAffine {
                 ref_list,
                 prediction: p,
@@ -573,24 +573,11 @@ impl Av2SamplePrediction {
                 {
                     return None;
                 }
-                if let (Some(a), Some(b)) = (wedge_mask, other_mask) {
-                    return Self::blended(
-                        [warp.interpolated, p.interpolated],
-                        a.weights(b)?,
-                        Av2WedgeMask::DENOMINATOR,
-                        bit_depth,
-                        value,
-                    )
-                    .then_some(Blend::WedgeMask);
-                }
-                if other_mask.is_some() {
-                    return None;
-                }
-                p.interpolated
+                (p.interpolated, other_mask)
             }
             Operation::Av2CompoundTranslation {
                 ref_list,
-                weighting: None,
+                weighting,
                 scale,
                 prediction: p,
                 ..
@@ -616,15 +603,28 @@ impl Av2SamplePrediction {
                 {
                     return None;
                 }
-                p.interpolated
+                let mask = match weighting {
+                    None => None,
+                    Some(Av2CompoundWeight::WedgeMask(mask)) => Some(mask),
+                    _ => return None,
+                };
+                (p.interpolated, mask)
             }
             _ => return None,
         };
-        if wedge_mask.is_some() {
-            return None;
-        }
-        Self::blended([warp.interpolated, other], [1, 1], 2, bit_depth, value)
-            .then_some(Blend::EqualAverage)
+        let (blend, weights, denominator) = match (wedge_mask, other_mask) {
+            (None, None) => (Blend::EqualAverage, [1, 1], 2),
+            (Some(a), Some(b)) => (Blend::WedgeMask, a.weights(b)?, Av2WedgeMask::DENOMINATOR),
+            _ => return None,
+        };
+        Self::blended(
+            [warp.interpolated, other],
+            weights,
+            denominator,
+            bit_depth,
+            value,
+        )
+        .then_some(blend)
     }
 
     /// AV2 §7.13.3.14. The outer rounding intervals include clipping.
@@ -1114,6 +1114,15 @@ mod affine_tests {
             blend(Some(mask(64)), Some(mask(0)), 154),
             Some(Blend::WedgeMask)
         ));
+        assert!(blend(Some(mask(0)), Some(mask(64)), 154).is_none());
+        assert!(blend(Some(mask(64)), Some(mask(0)), 155).is_none());
+        let invalid = |w| {
+            Some(Av2WedgeMask {
+                index: 68,
+                ..mask(w)
+            })
+        };
+        assert!(blend(invalid(4), invalid(60), 154).is_none());
         assert!(blend(None, b, 154).is_none());
         assert!(blend(a, None, 154).is_none());
         for wrong in [

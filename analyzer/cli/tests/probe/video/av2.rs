@@ -444,6 +444,7 @@ fn compound_warp_rounds_once_and_keeps_the_translated_leg_in_list_order() {
                 assert_eq!(op["fractional_bits"], 4);
                 assert_eq!(op["interpolated"], values[i]);
                 assert!(!op["edges"].as_array().unwrap().is_empty());
+                assert!(op.get("wedge_mask").is_none());
                 if Some(i) == translation {
                     assert_eq!(op["operation"], "av2_compound_translation");
                     assert_eq!(op["delta"], json!([0, 0]));
@@ -1309,6 +1310,18 @@ fn scaled_average_retains_the_full_zero_phase_read_window() {
     );
 }
 
+fn check_mask_reads(reads: &[Value], weight: u8) {
+    assert!(reads.iter().any(|e| e["role"] != "loaded_only"));
+    for e in reads {
+        let expected = if weight == 0 || e["role"] == "loaded_only" {
+            "loaded_only"
+        } else {
+            "depth_limit_reached"
+        };
+        assert_eq!(e["link"], expected);
+    }
+}
+
 #[test]
 fn wedge_masks_report_the_selected_sign_and_component_weights() {
     // AVM 1.0.0, five frames A,A,W,B,B. At component coordinate (x,y)
@@ -1330,6 +1343,7 @@ fn wedge_masks_report_the_selected_sign_and_component_weights() {
     // AVM 1.0.0, rotating I420 64x64 at QP 154. Two local fits in the
     // lower right 32x32. Raw 8-bit output, film grain disabled, SHA256
     // 8000308b9cfe3e4a5a9fc4860d2d43973d0969ca772e360f2550ea08d3b3f6da.
+    let global = "../../codec/av2/tests/data/avm-global-wedge-warp.obu";
     let local = "../../codec/av2/tests/data/avm-local-wedge-warp.obu";
     let scaled = "../../codec/av2/tests/data/avm-wedge-420-10.obu";
     let half = "../../codec/av2/tests/data/avm-wedge-422-10.obu";
@@ -1346,6 +1360,11 @@ fn wedge_masks_report_the_selected_sign_and_component_weights() {
         // The visible bottom-right block still uses the full 32x16 table.
         (full, "50,59", "cr", 0, false, 12, [1104, 1888], 109),
         (full, "59,59", "cr", 0, false, 64, [2928, 1968], 183),
+        (global, "64,96", "y", 38, true, 0, [2052, 1931], 121),
+        (global, "75,96", "y", 38, true, 24, [1913, 1858], 117),
+        (global, "79,96", "y", 38, true, 64, [1959, 1996], 122),
+        (global, "72,98", "cb", 38, true, 2, [1700, 1951], 121),
+        (global, "72,98", "cr", 38, true, 2, [1580, 1835], 114),
         (local, "32,32", "y", 38, true, 0, [2765, 2440], 153),
         // Rounding both predictions to whole samples first gives 155.
         (local, "41,32", "y", 38, true, 4, [2467, 2472], 154),
@@ -1372,10 +1391,19 @@ fn wedge_masks_report_the_selected_sign_and_component_weights() {
         let ops = root["operations"].as_array().unwrap();
         assert_eq!(ops.len(), 2);
         for (i, op) in ops.iter().enumerate() {
-            if file == local {
+            if file == local || file == global {
                 assert_eq!(op["operation"], "av2_compound_affine");
-                assert_eq!(op["source"], "local");
+                assert_eq!(op["source"], if file == local { "local" } else { "global" });
                 assert_eq!(op["fractional_bits"], 4);
+                assert_eq!(op["source_unit"], op["record"]);
+                assert_eq!(op["coefficient_denominator"], 128);
+                assert_eq!(op["kernel"], "affine_8x8");
+                let size = if file == local { 64 } else { 128 };
+                assert_eq!(op["current_size"], json!([size, size]));
+                assert_eq!(op["reference_size"], json!([size, size]));
+                let matrix = op["matrix"].as_array().unwrap();
+                assert_eq!(matrix.len(), 6);
+                assert!(matrix.iter().all(Value::is_i64));
             } else {
                 assert_eq!(op["operation"], "av2_compound_translation");
             }
@@ -1393,23 +1421,135 @@ fn wedge_masks_report_the_selected_sign_and_component_weights() {
             let reads = op["edges"].as_array().unwrap();
             assert_eq!(
                 reads.len(),
-                if file == scaled || file == local {
+                if file == scaled || file == local || file == global {
                     64
                 } else {
                     1
                 }
             );
-            assert_eq!(
-                reads.iter().all(|e| e["link"] == "loaded_only"),
-                weight == 0
-            );
+            check_mask_reads(reads, weight);
         }
     }
+    // A real FIR tap is still observed on the zero-weight branch. Even
+    // with recursion enabled only the other branch follows dependencies.
+    let nested = report(&[
+        "video",
+        "trace",
+        local,
+        "--picture",
+        "2",
+        "--xy",
+        "32,32",
+        "--component",
+        "y",
+        "--depth",
+        "1",
+    ]);
+    let ops = &nested["data"]["graph"]["nodes"][0]["operations"];
+    let zero = ops[0]["edges"].as_array().unwrap();
+    assert_eq!(ops[0]["wedge_mask"]["weight"], 0);
+    assert!(zero.iter().any(|e| e["role"].get("fir").is_some()));
+    assert!(zero.iter().all(|e| e["link"] == "loaded_only"));
+    assert!(
+        ops[1]["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["link"] != "loaded_only" && e["link"] != "depth_limit_reached")
+    );
+    probe(
+        &["video", "trace", global, "--picture", "2", "--xy", "0,0"],
+        4,
+    );
     // Neighboring 8x16 wedge leaf with a residual.
     probe(
         &["video", "trace", scaled, "--picture", "2", "--xy", "8,0"],
         4,
     );
+}
+
+#[test]
+fn mixed_wedges_preserve_reference_order_on_both_sides_of_the_mask() {
+    // AVM 1.0.0. In record 6 replace one 35-bit global motion model with
+    // is_global=0, preserving the other model and all 286 tile bytes.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mixed.obu");
+    let path = path.to_str().unwrap();
+    for (translation, header, x, first, raw, expected) in [
+        (
+            0,
+            [0xb3, 0xf6, 0xdd, 0x9e, 0xe0],
+            "73,96",
+            4,
+            [[2096, 1931], [1840, 1931], [1824, 1951], [1904, 1835]],
+            [121, 120, 122, 115],
+        ),
+        (
+            1,
+            [0xe1, 0xeb, 0xfa, 0xdd, 0x50],
+            "78,96",
+            60,
+            [[2052, 1696], [1887, 2016], [1700, 2160], [1580, 1952]],
+            [106, 118, 134, 121],
+        ),
+    ] {
+        let mut bytes =
+            std::fs::read("../../codec/av2/tests/data/avm-global-wedge-warp.obu").unwrap();
+        let start = 4629;
+        assert_eq!(&bytes[start..start + 2], &[0xae, 2]);
+        bytes[start] = 0xaa;
+        bytes.splice(start + 9..start + 18, header);
+        std::fs::write(path, bytes).unwrap();
+        for (k, (xy, plane, w)) in [
+            ("64,96", "y", 0),
+            (x, "y", first),
+            ("72,98", "cb", 2),
+            ("72,98", "cr", 2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = report(&[
+                "video",
+                "trace",
+                path,
+                "--picture",
+                "2",
+                "--xy",
+                xy,
+                "--component",
+                plane,
+                "--require-complete",
+            ]);
+            let root = &r["data"]["graph"]["nodes"][0];
+            assert_eq!(root["blend"], "wedge_mask");
+            assert_eq!(root["value"], expected[k]);
+            assert_eq!(root["value"], r["data"]["samples"]["value"]);
+            let ops = root["operations"].as_array().unwrap();
+            assert_eq!(ops.len(), 2);
+            for (i, op) in ops.iter().enumerate() {
+                assert_eq!(op["ref_list"], i);
+                assert_eq!(op["slot"], i);
+                if i == translation {
+                    assert_eq!(op["operation"], "av2_compound_translation");
+                } else {
+                    assert_eq!(op["operation"], "av2_compound_affine");
+                    assert_eq!(op["source"], "global");
+                }
+                assert_eq!(op["interpolated"], raw[k][i]);
+                let weight = [w, 64 - w][i];
+                assert_eq!(
+                    op["wedge_mask"],
+                    json!({"index":38,"weight":weight,"denominator":64,"inverted":true})
+                );
+                check_mask_reads(op["edges"].as_array().unwrap(), weight);
+            }
+        }
+        probe(
+            &["video", "trace", path, "--picture", "2", "--xy", "0,0"],
+            4,
+        );
+    }
 }
 
 #[test]
