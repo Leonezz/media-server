@@ -892,8 +892,49 @@ fn range_filter_errors_are_rejected_on_the_affected_request_only() {
 }
 
 #[test]
+fn generic_kvp_keys_do_not_assume_a_registry() {
+    use wire_codec::{ByteCursor, ByteReader, RefRole, StructSchema, ValueDomain};
+
+    use crate::transport::kvp::decode_single_stream_kvps;
+
+    // No key registry is implied by the KVP wire grammar alone.
+    struct Pairs(Vec<RawKeyValuePair>);
+    impl WireInspect for Pairs {
+        type Error = MoqFormatError;
+        const SCHEMA: &'static StructSchema = &RawKeyValuePair::SCHEMA;
+
+        fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+            decode_single_stream_kvps(c, "raw").map(Self)
+        }
+    }
+    let raw = &[2, 1, 15, 3, b'v', b'p', b'8'][..];
+    let generic = Pairs::inspect_slice(raw);
+    assert_eq!(
+        generic.parsed.unwrap().0,
+        Pairs::decode_wire(&mut ByteReader::from_slice(raw))
+            .unwrap()
+            .0
+    );
+    for (i, key) in [(0, 2), (1, 17)] {
+        let node = generic
+            .tree
+            .find_by_path(&format!("entry[{i}].resolved_key"))
+            .unwrap();
+        assert_eq!(node.value, SyntaxValue::UInt(key));
+        assert_eq!(node.desc.semantics.domain, Some(ValueDomain::Contextual));
+        assert!(node.desc.semantics.values.is_none() && node.meaning.is_none());
+        assert!(
+            !node
+                .semantics()
+                .refs()
+                .any(|r| r.role == RefRole::ValueTable)
+        );
+    }
+}
+
+#[test]
 fn resolved_kvp_keys_use_only_the_enclosing_registry() {
-    use wire_codec::{InspectValues, ValueDomain};
+    use wire_codec::{InspectValues, RefRole, ValueDomain};
 
     // Key 2 is unassigned in SETUP, an object delivery timeout in a
     // property block and an unsupported property in REQUEST_ERROR.
@@ -901,27 +942,37 @@ fn resolved_kvp_keys_use_only_the_enclosing_registry() {
     let properties = RequestStreamMessage::inspect_slice(&[7, 3, 0, 2, 1]);
     let details = RequestStreamMessage::inspect_slice(&[5, 7, 0x33, 1, 0, 2, 1, 0, 2]);
     assert!(setup.parsed.is_ok() && properties.parsed.is_ok() && details.parsed.is_ok());
-    for (tree, path, label) in [
-        (&setup.tree, "message_payload.options.entry[0]", None),
+    for (tree, path, label, clause) in [
+        (
+            &setup.tree,
+            "message_payload.options.entry[0]",
+            None,
+            "16.4",
+        ),
         (
             &properties.tree,
             "message_payload.track_properties.entry[0]",
             Some("OBJECT_DELIVERY_TIMEOUT"),
+            "16.8",
         ),
         (
             &details.tree,
             "message_payload.details.entry[1]",
             Some("UNSUPPORTED_PROPERTY"),
+            "16.11",
         ),
     ] {
         let resolved = tree.find_by_path(&format!("{path}.resolved_key")).unwrap();
         assert_eq!(resolved.value, SyntaxValue::UInt(2));
-        assert_eq!(
-            resolved.desc.semantics.domain,
-            Some(ValueDomain::Contextual)
-        );
+        assert_eq!(resolved.desc.semantics.domain, Some(ValueDomain::Code));
         assert_eq!(resolved.meaning.as_deref(), label);
-        assert!(resolved.value_info().is_none());
+        assert_eq!(resolved.value_info().map(|v| v.label), label);
+        let semantics = resolved.semantics();
+        let mut refs = semantics.refs().filter(|r| r.role == RefRole::ValueTable);
+        let source = refs.next().unwrap();
+        assert_eq!(source.spec, &media_standards::MOQT_23);
+        assert_eq!(source.clause, Some(clause));
+        assert!(refs.next().is_none());
         let delta = tree.find_by_path(&format!("{path}.key")).unwrap();
         assert_eq!(delta.desc.semantics.domain, Some(ValueDomain::Numeric));
         assert!(delta.value_info().is_none());
@@ -952,6 +1003,14 @@ fn property_filter_codes_include_provisional_and_private_assignments() {
         .unwrap();
     assert_eq!(ty.value_info().unwrap().label, "ENCRYPTED_LIST");
     let table = ty.desc.semantics.values.unwrap();
+    assert!(
+        table
+            .lookup(0x11)
+            .unwrap()
+            .refs
+            .iter()
+            .any(|r| r.spec == &media_standards::LOC_05 && r.clause == Some("6.1"))
+    );
     assert_eq!(table.lookup(0x32).unwrap().label, "PADDING");
     assert_eq!(table.lookup(0x78).unwrap().status, Private);
     assert_eq!(table.lookup(0x7f).unwrap().status, Private);
@@ -998,6 +1057,22 @@ fn properties_follow_parameters_in_a_separate_delta_scope() {
         report.tree.node_at_bit(node.span.start),
         BitHit::Node(node.id)
     );
+    // The immutable block starts a new delta history. Here a delta of
+    // 0x0f means CODEC_STRING (0x11), not AUDIO_CONFIG (0x0f).
+    let raw = [7, 10, 0, 0x0b, 7, 2, 1, 0x0f, 3, b'v', b'p', b'8'];
+    let message = check_request(&raw);
+    let report = RequestStreamMessage::inspect_slice(&raw);
+    assert_eq!(report.parsed.unwrap(), message);
+    let inner = "message_payload.track_properties.entry[0].value.entry[1]";
+    let delta = report.tree.find_by_path(&format!("{inner}.key")).unwrap();
+    assert_eq!(delta.value, SyntaxValue::UInt(0x0f));
+    assert!(delta.value_info().is_none());
+    let key = report
+        .tree
+        .find_by_path(&format!("{inner}.resolved_key"))
+        .unwrap();
+    assert_eq!(key.value, SyntaxValue::UInt(0x11));
+    assert_eq!(key.value_info().unwrap().label, "CODEC_STRING");
     for raw in [
         &[7, 5, 0, 0x30, 1, 0, 1][..], // duplicate DYNAMIC_GROUPS
         &[7, 5, 0, 0x0b, 2, 0x0b, 0],  // nested immutable properties

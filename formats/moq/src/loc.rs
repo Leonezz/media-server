@@ -628,6 +628,86 @@ mod tests {
     use super::*;
 
     #[test]
+    fn codec_string_uses_the_loc_registration_for_the_resolved_property_key() {
+        use wire_codec::{BitHit, RefOrigin, RefRole, SyntaxValue, ValueKey};
+
+        let raw = &[0x11, 3, b'v', b'p', b'8'][..];
+        let report = LocObjectProperties::inspect_slice(raw);
+        let body = LocObjectProperties::decode_exact(raw).unwrap();
+        assert_eq!(report.parsed.unwrap(), body);
+        assert_eq!(
+            body.properties,
+            [LocProperty::CodecString(WebCodecsCodec::Vp8)]
+        );
+        assert_eq!(body.encode_to_vec().unwrap(), raw);
+        let delta = report.tree.find_by_path("properties.entry[0].key").unwrap();
+        assert_eq!(delta.span.byte_range(), 0..1);
+        assert_eq!(
+            report.tree.node_at_bit(delta.span.start),
+            BitHit::Node(delta.id)
+        );
+        assert!(delta.value_info().is_none());
+        let key = report
+            .tree
+            .find_by_path("properties.entry[0].resolved_key")
+            .unwrap();
+        assert_eq!(key.span.wire_bits(), 0);
+        assert_eq!(key.value, SyntaxValue::UInt(0x11));
+        assert_eq!(key.meaning.as_deref(), Some("CODEC_STRING"));
+        let row = key.value_info().unwrap();
+        assert_eq!(row.key, ValueKey::Exact(0x11));
+        assert_eq!(row.label, "CODEC_STRING");
+        assert!(key.semantics().sources().any(|(origin, r)| {
+            origin == RefOrigin::Value
+                && r.spec == &media_standards::LOC_05
+                && r.role == RefRole::ValueTable
+                && r.clause == Some("6.1")
+        }));
+        assert!(
+            !key.semantics()
+                .refs()
+                .any(|r| matches!(r.clause, Some("16.4" | "16.8" | "16.11")))
+        );
+        let table = key.desc.semantics.values.unwrap();
+        for id in [0x08, 0x09, 0x0c, 0x0d, 0x0f, 0x10, 0x11] {
+            let entry = table.lookup(id).unwrap();
+            assert!(
+                entry
+                    .refs
+                    .iter()
+                    .any(|r| r.spec == &media_standards::LOC_05 && r.clause == Some("6.1"))
+            );
+        }
+        assert!(
+            !table
+                .lookup(2)
+                .unwrap()
+                .refs
+                .iter()
+                .any(|r| r.spec == &media_standards::LOC_05)
+        );
+        let value = report
+            .tree
+            .find_by_path("properties.entry[0].value")
+            .unwrap();
+        assert_eq!(&raw[value.span.byte_range()], b"vp8");
+        let truncated = &[0x80][..];
+        let report = LocObjectProperties::inspect_slice(truncated);
+        for err in [
+            report.parsed.unwrap_err(),
+            LocObjectProperties::decode_exact(truncated).unwrap_err(),
+        ] {
+            assert!(matches!(err, MoqFormatError::TruncatedDeltaKey { .. }));
+        }
+        assert!(
+            report
+                .tree
+                .find_by_path("properties.entry[0].resolved_key")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn object_body_inspects_each_delta_at_its_original_offset() {
         use wire_codec::{BitHit, NodeStatus};
         // Absolute IDs 8, 9, 16. Empty or complete record prefixes are also

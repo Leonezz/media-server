@@ -358,7 +358,7 @@ impl RequestErrorMessage {
             decode_key_value_pairs(
                 c,
                 "request_error.details",
-                Some(ErrorDetail::TABLE),
+                RawKeyValuePair::F.error_detail_key,
                 |c, key, len| ErrorDetail::decode(c, error_code, key, len),
             )
         })?;

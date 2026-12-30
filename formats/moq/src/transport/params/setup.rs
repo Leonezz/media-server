@@ -194,7 +194,8 @@ impl SetupOption {
 
     pub(crate) fn decode_options<C: ByteCursor>(c: &mut C) -> MoqFormatResult<Vec<Self>> {
         let mut previous = None;
-        decode_key_value_pairs(c, "setup.options", Some(Self::TABLE), |c, key, len| {
+        let option_key = RawKeyValuePair::F.setup_key;
+        decode_key_value_pairs(c, "setup.options", option_key, |c, key, len| {
             if previous == Some(key) && key != Self::KEY_AUTHORIZATION_TOKEN && Self::known(key) {
                 return Err(MoqFormatError::InvalidField("duplicate SETUP option"));
             }

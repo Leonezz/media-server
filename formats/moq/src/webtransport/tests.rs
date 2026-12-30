@@ -368,6 +368,100 @@ fn malformed_structured_fields_do_not_salvage_a_recognized_member() {
 }
 
 #[test]
+fn qpack_static_index_selects_only_the_referenced_parts_of_the_field_line() {
+    use wire_codec::{BitSpan, RefRole, ValueKey};
+
+    // Static index 17 supplies ":method: GET" for an indexed line, but
+    // only ":method" before the literal POST in a name reference.
+    let literal = &[1, 9, 0, 0, 0x5f, 2, 4, b'P', b'O', b'S', b'T'][..];
+    let indexed = &[1, 3, 0, 0, 0xd1][..];
+    for (raw, method, summary, syntax, excluded) in [
+        (literal, "POST", None, "4.5.4", "4.5.2"),
+        (indexed, "GET", Some("GET"), "4.5.2", "4.5.4"),
+    ] {
+        let frame = H3Frame::decode_exact(raw).unwrap();
+        let report = H3Frame::inspect_slice(raw);
+        assert_eq!(report.parsed.unwrap(), frame);
+        assert_eq!(
+            frame,
+            H3Frame::Headers(vec![HeaderField::new(":method", method)])
+        );
+        let resolved = report
+            .tree
+            .find_by_path("field_line[0].resolved_index")
+            .unwrap();
+        assert_eq!(resolved.span.wire_bits(), 0);
+        assert_eq!(resolved.value, SyntaxValue::UInt(17));
+        let row = resolved.value_info().unwrap();
+        assert_eq!(row.key, ValueKey::Exact(17));
+        assert_eq!(row.label, ":method");
+        assert_eq!(row.summary, summary);
+        assert!(resolved.semantics().refs().any(|r| {
+            r.spec == &media_standards::RFC9204
+                && r.role == RefRole::ValueTable
+                && r.clause == Some("A")
+        }));
+        for node in report
+            .tree
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.name(), "static_table" | "index" | "resolved_index"))
+        {
+            assert!(
+                node.semantics().refs().any(|r| {
+                    r.spec == &media_standards::RFC9204
+                        && r.role == RefRole::Syntax
+                        && r.clause == Some(syntax)
+                }),
+                "{}",
+                report.tree.node_path(node.id)
+            );
+            assert!(!node.semantics().refs().any(|r| r.clause == Some(excluded)));
+        }
+        let prefix = report
+            .tree
+            .find_by_path("field_line[0].qpack_field_prefix.index")
+            .unwrap();
+        assert!(prefix.value_info().is_none());
+        assert_eq!(
+            report.tree.node_at_bit(prefix.span.start),
+            BitHit::Node(prefix.id)
+        );
+        if method == "POST" {
+            assert_eq!(prefix.value, SyntaxValue::UInt(15));
+            let continuation = report.tree.find_by_path("field_line[0].index").unwrap();
+            assert_eq!(continuation.span, BitSpan::from_byte_range(5, 6));
+            assert_eq!(continuation.value, SyntaxValue::UInt(2));
+            assert!(continuation.value_info().is_none());
+            let value = report.tree.find_by_path("field_line[0].value").unwrap();
+            assert_eq!(&raw[value.span.byte_range()], b"POST");
+        } else {
+            assert_eq!(prefix.value, SyntaxValue::UInt(17));
+            assert!(report.tree.find_by_path("field_line[0].value").is_none());
+        }
+    }
+    for raw in [
+        &[1, 3, 0, 0, 0x5f][..],   // name index continuation missing
+        &[1, 3, 0, 0, 0xff],       // indexed line continuation missing
+        &[1, 4, 0, 0, 0x5f, 0x54], // name index 99
+        &[1, 4, 0, 0, 0xff, 0x24], // field line index 99
+    ] {
+        let report = H3Frame::inspect_slice(raw);
+        let plain = H3Frame::decode_exact(raw).unwrap_err();
+        assert_eq!(
+            std::mem::discriminant(&report.parsed.unwrap_err()),
+            std::mem::discriminant(&plain)
+        );
+        assert!(
+            report
+                .tree
+                .find_by_path("field_line[0].resolved_index")
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn browser_connect_decodes_static_references_and_huffman_fields() {
     // Independent pylsqpack 1.2.1, dynamic capacity zero. The Origin name uses
     // static index 90, both the protocol list name and value use HPACK Huffman.
@@ -400,9 +494,21 @@ fn browser_connect_decodes_static_references_and_huffman_fields() {
     assert_eq!(resolved.value_info().unwrap().label, "origin");
     let table = resolved.desc.semantics.values.unwrap();
     assert_eq!(table.entries().len(), 99);
-    assert_eq!(table.lookup(15).unwrap().summary, Some("CONNECT"));
-    assert_eq!(table.lookup(98).unwrap().summary, Some("sameorigin"));
-    assert!(table.lookup(99).is_none());
+    assert!(table.entries().iter().all(|row| row.summary.is_none()));
+    let indexed = report
+        .tree
+        .find_by_path("field_line[1].resolved_index")
+        .unwrap();
+    let lines = indexed.desc.semantics.values.unwrap();
+    assert_eq!(lines.lookup(15).unwrap().summary, Some("CONNECT"));
+    assert_eq!(lines.lookup(98).unwrap().summary, Some("sameorigin"));
+    assert!(lines.lookup(99).is_none() && table.lookup(99).is_none());
+    for row in lines.entries() {
+        let wire_codec::ValueKey::Exact(index) = row.key else {
+            panic!()
+        };
+        assert_eq!(table.lookup(index).unwrap().label, row.label);
+    }
     for fragment in report.tree.nodes.iter().filter(|n| n.name() == "index") {
         assert!(fragment.value_info().is_none());
     }

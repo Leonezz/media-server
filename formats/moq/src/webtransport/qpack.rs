@@ -2,7 +2,10 @@
 //! with RFC 7541 Appendix B canonical Huffman decoding for HTTP/3 Extended CONNECT.
 
 use bytes::Buf;
-use wire_codec::{BitCursor, ByteCursor, ByteReader, ByteWriter, FieldSpec, WireSchema};
+use wire_codec::{
+    BitCursor, ByteCursor, ByteReader, ByteWriter, ComputedSpec, FieldSpec, InspectValues, RefRole,
+    SyntaxValue, ValueInfo, ValueKey, ValueStatus, ValueTable, WireSchema,
+};
 
 use crate::errors::{MoqFormatError, MoqFormatResult};
 
@@ -214,33 +217,69 @@ impl FieldSectionPrefix {
 
 #[derive(WireSchema)]
 #[wire(name = "static_reference", spec = media_standards::RFC9204, syntax = "4.5.2")]
+#[wire_transient(
+    static_table,
+    domain = Flag,
+    doc = "A set T bit selects the static table for the entire field line."
+)]
 #[wire_computed(
     resolved_index,
     values = StaticReference,
-    doc = "Complete zero-based index after adding any continuation to the integer prefix."
+    doc = "Complete static table index supplying both the field name and its value."
 )]
 struct StaticReference {
-    /// Integer prefix or continuation for a field line or name index. An all-ones prefix requires a continuation.
-    #[wire(domain = Numeric, syntax = "4.5.4", semantics = "3.1")]
+    /// Six-bit field line index prefix or its continuation.
+    #[wire(domain = Numeric, semantics = "3.1")]
     index: u64,
 }
 
-impl StaticReference {
-    fn resolve<C: ByteCursor>(
-        self,
-        c: &mut C,
-        bits: u32,
-    ) -> MoqFormatResult<(&'static str, &'static str)> {
-        let index = read_prefix_int(c, Self::F.index, bits, self.index)?;
-        let entry = usize::try_from(index)
-            .ok()
-            .and_then(|i| Self::ENTRIES.get(i).copied())
-            .ok_or_else(|| framing("invalid QPACK static index"))?;
-        c.computed(Self::F.resolved_index, || {
-            (wire_codec::SyntaxValue::UInt(index), None)
-        });
-        Ok(entry)
+#[derive(WireSchema)]
+#[wire(name = "static_name_reference", spec = media_standards::RFC9204, syntax = "4.5.4")]
+#[wire_transient(
+    static_table,
+    domain = Flag,
+    doc = "A set T bit selects the static table for the field name."
+)]
+#[wire_computed(
+    resolved_index,
+    values = StaticNameReference,
+    doc = "Complete static table index supplying only the name of a literal field line."
+)]
+struct StaticNameReference {
+    /// Four-bit name index prefix or its continuation.
+    #[wire(domain = Numeric, semantics = "3.1")]
+    index: u64,
+}
+
+const FIELD_INDEX_BITS: u32 = 6;
+const NAME_INDEX_BITS: u32 = 4;
+
+fn read_static_index(
+    b: &mut impl BitCursor,
+    table: FieldSpec,
+    index: FieldSpec,
+    bits: u32,
+) -> MoqFormatResult<u64> {
+    if !b.bit(table)? {
+        return Err(framing("dynamic QPACK reference"));
     }
+    Ok(b.bits(index, bits)?)
+}
+
+fn resolve_static_index(
+    c: &mut impl ByteCursor,
+    field: FieldSpec,
+    bits: u32,
+    prefix: u64,
+    resolved: ComputedSpec,
+) -> MoqFormatResult<(&'static str, &'static str)> {
+    let index = read_prefix_int(c, field, bits, prefix)?;
+    let entry = usize::try_from(index)
+        .ok()
+        .and_then(|i| StaticReference::ENTRIES.get(i).copied())
+        .ok_or_else(|| framing("invalid QPACK static index"))?;
+    c.computed(resolved, || (SyntaxValue::UInt(index), None));
+    Ok(entry)
 }
 
 #[derive(WireSchema)]
@@ -267,7 +306,7 @@ struct ValuePrefix {
 
 enum FieldSource {
     Indexed(StaticReference),
-    NameReference(StaticReference),
+    NameReference(StaticNameReference),
     Literal(LiteralName),
 }
 
@@ -291,13 +330,6 @@ enum FieldSource {
     syntax = "4.5.6",
     doc = "A one after two leading zeros selects a literal name and value."
 )]
-#[wire_transient(
-    static_table,
-    domain = Flag,
-    syntax = "4.5.2",
-    semantics = "4.5.4",
-    doc = "A set T bit selects the static table for an indexed field or name reference."
-)]
 struct FieldLine {
     /// A set N bit requires intermediaries to forward this field line as a literal.
     #[wire(domain = Flag, semantics = "4.5.4")]
@@ -310,20 +342,20 @@ impl FieldLine {
     fn read<C: ByteCursor>(cursor: &mut C) -> MoqFormatResult<Self> {
         let f = &Self::F;
         cursor.msb_fields::<1, _, _, MoqFormatError, _>(Self::SCHEMA.root, |b| {
-            let indexed = b.bit(f.indexed)?;
-            let (source, never_index) = if indexed || b.bit(f.name_reference)? {
-                let never_index = !indexed && b.bit(f.never_index)?;
-                if !b.bit(f.static_table)? {
-                    return Err(framing("dynamic QPACK reference"));
-                }
-                let index = b.bits(StaticReference::F.index, if indexed { 6 } else { 4 })?;
-                let reference = StaticReference { index };
-                let source = if indexed {
-                    FieldSource::Indexed(reference)
-                } else {
-                    FieldSource::NameReference(reference)
-                };
-                (source, never_index)
+            let (source, never_index) = if b.bit(f.indexed)? {
+                let fields = &StaticReference::F;
+                let index =
+                    read_static_index(b, fields.static_table, fields.index, FIELD_INDEX_BITS)?;
+                (FieldSource::Indexed(StaticReference { index }), false)
+            } else if b.bit(f.name_reference)? {
+                let never_index = b.bit(f.never_index)?;
+                let fields = &StaticNameReference::F;
+                let index =
+                    read_static_index(b, fields.static_table, fields.index, NAME_INDEX_BITS)?;
+                (
+                    FieldSource::NameReference(StaticNameReference { index }),
+                    never_index,
+                )
             } else {
                 if !b.bit(f.literal_name)? {
                     return Err(framing("QPACK post-base reference"));
@@ -350,10 +382,27 @@ fn decode_field<C: ByteCursor>(cursor: &mut C) -> MoqFormatResult<HeaderField> {
     let _never_index = line.never_index;
     let name = match line.source {
         FieldSource::Indexed(reference) => {
-            let (name, value) = reference.resolve(cursor, 6)?;
+            let f = &StaticReference::F;
+            let (name, value) = resolve_static_index(
+                cursor,
+                f.index,
+                FIELD_INDEX_BITS,
+                reference.index,
+                f.resolved_index,
+            )?;
             return Ok(HeaderField::new(name, value));
         }
-        FieldSource::NameReference(reference) => reference.resolve(cursor, 4)?.0.to_owned(),
+        FieldSource::NameReference(reference) => {
+            let f = &StaticNameReference::F;
+            let (name, _) = resolve_static_index(
+                cursor,
+                f.index,
+                NAME_INDEX_BITS,
+                reference.index,
+                f.resolved_index,
+            )?;
+            name.to_owned()
+        }
         FieldSource::Literal(name) => {
             let len = read_prefix_int(cursor, LiteralName::F.length, 3, name.length)?;
             read_qpack_string(cursor, HeaderField::F.name, name.huffman, len)?
@@ -503,35 +552,46 @@ impl StaticReference {
     ];
 }
 
-// The original index field records fragments. Only the resolved index can
-// select a row, and a name reference uses only the name from that row.
-impl wire_codec::InspectValues for StaticReference {
-    const TABLE: &'static wire_codec::ValueTable = {
-        use wire_codec::{RefRole, ValueInfo, ValueKey, ValueStatus, ValueTable};
-        const ROWS: [ValueInfo; StaticReference::ENTRIES.len()] = {
-            let mut rows = [ValueInfo {
-                key: ValueKey::Exact(0),
-                label: "",
-                summary: None,
-                status: ValueStatus::Assigned,
-                refs: &[],
-            }; StaticReference::ENTRIES.len()];
-            let mut i = 0;
-            while i < rows.len() {
-                let (name, value) = StaticReference::ENTRIES[i];
-                rows[i].key = ValueKey::Exact(i as u64);
-                rows[i].label = name;
-                if !value.is_empty() {
-                    rows[i].summary = Some(value);
-                }
-                i += 1;
-            }
-            rows
-        };
+// Both index forms select the same Appendix A row. A literal field line
+// borrows only its name, even when that row has a non-empty value.
+const fn static_rows(include_value: bool) -> [ValueInfo; StaticReference::ENTRIES.len()] {
+    let mut rows = [ValueInfo {
+        key: ValueKey::Exact(0),
+        label: "",
+        summary: None,
+        status: ValueStatus::Assigned,
+        refs: &[],
+    }; StaticReference::ENTRIES.len()];
+    let mut i = 0;
+    while i < rows.len() {
+        let (name, value) = StaticReference::ENTRIES[i];
+        rows[i].key = ValueKey::Exact(i as u64);
+        rows[i].label = name;
+        if include_value && !value.is_empty() {
+            rows[i].summary = Some(value);
+        }
+        i += 1;
+    }
+    rows
+}
+
+impl InspectValues for StaticReference {
+    const TABLE: &'static ValueTable = {
         static TABLE: ValueTable = ValueTable::new(
             "qpack.static_index",
             &[media_standards::RFC9204.reference(RefRole::ValueTable, Some("A"))],
-            &ROWS,
+            &static_rows(true),
+        );
+        &TABLE
+    };
+}
+
+impl InspectValues for StaticNameReference {
+    const TABLE: &'static ValueTable = {
+        static TABLE: ValueTable = ValueTable::new(
+            "qpack.static_name_index",
+            StaticReference::TABLE.refs,
+            &static_rows(false),
         );
         &TABLE
     };

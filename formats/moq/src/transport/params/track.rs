@@ -2,14 +2,13 @@
 //! with the message so unknown values and the precise immutable bytes survive.
 use std::time::Duration;
 
-use wire_codec::{ByteCursor, ByteReader, InspectValues};
+use wire_codec::{ByteCursor, ByteReader};
 
 use crate::{
     errors::{MoqFormatError, MoqFormatResult},
     primitives::PublisherPriority,
     transport::kvp::{
-        PropertyType, RawKeyValuePair, RawParamValue, decode_key_value_pairs, decode_value,
-        is_grease,
+        RawKeyValuePair, RawParamValue, decode_key_value_pairs, decode_value, is_grease,
     },
 };
 
@@ -52,7 +51,7 @@ impl TrackPropertySummary {
         decode_key_value_pairs(
             c,
             "track_properties",
-            Some(PropertyType::TABLE),
+            RawKeyValuePair::F.property_key,
             |c, key, len| {
                 if let (Self::IMMUTABLE_PROPERTIES, Some(len)) = (key, len) {
                     let (raw, _) = c.sub_bytes_with_raw(
@@ -87,7 +86,7 @@ impl TrackPropertySummary {
         match decode_key_value_pairs(
             c,
             "immutable.track_properties",
-            Some(PropertyType::TABLE),
+            RawKeyValuePair::F.property_key,
             Self::read_value,
         ) {
             Ok(nested) => Ok(Some(nested)),

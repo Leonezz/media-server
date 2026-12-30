@@ -541,6 +541,10 @@ struct SctpShutdownChunk {
     domain = Reserved,
     doc = "Zero-byte padding aligning the chunk to a 4-byte boundary."
 )]
+#[wire_opaque(
+    raw_body,
+    doc = "Uninterpreted bytes of a chunk whose body syntax is not decoded, excluding padding."
+)]
 struct SctpChunkFrame {
     /// Chunk type identifier.
     #[wire(values = SctpChunkType)]
@@ -551,7 +555,7 @@ struct SctpChunkFrame {
     /// Total chunk length in bytes including the 4-byte header and excluding padding.
     #[wire(domain = Numeric)]
     length: u16,
-    /// Chunk body selected by its type and bounded by the declared length.
+    /// Parsed chunk fields bounded by the declared length, excluding padding.
     #[wire(domain = Structure)]
     body: Bytes,
 }
@@ -730,238 +734,215 @@ impl SctpChunk {
             }
         })?;
         let body_len = usize::from(length) - 4;
-        let chunk = cursor.sub_bytes(f.body, body_len, |sub| {
-            let res = match chunk_type {
-                SCTP_CHUNK_DATA => {
-                    if body_len < 12 {
-                        return Err(SctpError::ChunkTooShort {
-                            actual: usize::from(length),
-                            min: 16,
-                        });
-                    }
-                    let df = SctpDataChunk::F;
-                    let tsn = sub.u32_be(df.tsn)?;
-                    let stream_id = sub.u16_be(df.stream_id)?;
-                    let stream_seq = sub.u16_be(df.stream_seq)?;
-                    let ppid = sub.u32_be(df.ppid)?;
-                    let data_len = sub.remaining();
-                    let user_data = sub.bytes(df.user_data, data_len)?;
-                    SctpChunk::Data(SctpDataChunk {
-                        unordered: flags_snapshot.0,
-                        beginning: flags_snapshot.1,
-                        ending: flags_snapshot.2,
-                        tsn,
-                        stream_id,
-                        stream_seq,
-                        ppid,
-                        user_data,
-                    })
+        let chunk = match chunk_type {
+            SCTP_CHUNK_DATA => cursor.sub_bytes(f.body, body_len, |sub| {
+                if body_len < 12 {
+                    return Err(SctpError::ChunkTooShort {
+                        actual: usize::from(length),
+                        min: 16,
+                    });
                 }
-                SCTP_CHUNK_INIT | SCTP_CHUNK_INIT_ACK => {
-                    if body_len < 16 {
-                        return Err(SctpError::ChunkTooShort {
-                            actual: usize::from(length),
-                            min: 20,
-                        });
-                    }
-                    let ic = SctpInitChunk::F;
-                    let initiate_tag = sub.try_map_u32_be(ic.initiate_tag, |v| {
-                        if v == 0 {
-                            Err(SctpError::ZeroInitiateTag)
-                        } else {
-                            Ok(v)
-                        }
-                    })?;
-                    let a_rwnd = sub.u32_be(ic.a_rwnd)?;
-                    let num_outbound_streams =
-                        sub.try_map_u16_be(ic.num_outbound_streams, |v| {
-                            if v == 0 {
-                                Err(SctpError::ZeroStreamCount)
-                            } else {
-                                Ok(v)
-                            }
-                        })?;
-                    let num_inbound_streams = sub.try_map_u16_be(ic.num_inbound_streams, |v| {
-                        if v == 0 {
-                            Err(SctpError::ZeroStreamCount)
-                        } else {
-                            Ok(v)
-                        }
-                    })?;
-                    let initial_tsn = sub.u32_be(ic.initial_tsn)?;
-                    let mut params = Vec::new();
-                    let mut idx = 0u32;
-                    while sub.remaining() > 0 {
-                        if idx as usize >= MAX_SCTP_INIT_PARAMS {
-                            return Err(SctpError::CountLimit {
-                                limit: MAX_SCTP_INIT_PARAMS,
-                            });
-                        }
-                        let p = sub.scope_indexed(ic.params, idx, SctpInitParam::decode_wire)?;
-                        params.push(p);
-                        idx += 1;
-                    }
-                    let init = SctpInitChunk {
-                        initiate_tag,
-                        a_rwnd,
-                        num_outbound_streams,
-                        num_inbound_streams,
-                        initial_tsn,
-                        params,
-                    };
-                    if chunk_type == SCTP_CHUNK_INIT {
-                        SctpChunk::Init(init)
+                let df = SctpDataChunk::F;
+                let tsn = sub.u32_be(df.tsn)?;
+                let stream_id = sub.u16_be(df.stream_id)?;
+                let stream_seq = sub.u16_be(df.stream_seq)?;
+                let ppid = sub.u32_be(df.ppid)?;
+                let data_len = sub.remaining();
+                let user_data = sub.bytes(df.user_data, data_len)?;
+                Ok(SctpChunk::Data(SctpDataChunk {
+                    unordered: flags_snapshot.0,
+                    beginning: flags_snapshot.1,
+                    ending: flags_snapshot.2,
+                    tsn,
+                    stream_id,
+                    stream_seq,
+                    ppid,
+                    user_data,
+                }))
+            })?,
+            SCTP_CHUNK_INIT | SCTP_CHUNK_INIT_ACK => cursor.sub_bytes(f.body, body_len, |sub| {
+                if body_len < 16 {
+                    return Err(SctpError::ChunkTooShort {
+                        actual: usize::from(length),
+                        min: 20,
+                    });
+                }
+                let ic = SctpInitChunk::F;
+                let initiate_tag = sub.try_map_u32_be(ic.initiate_tag, |v| {
+                    if v == 0 {
+                        Err(SctpError::ZeroInitiateTag)
                     } else {
-                        SctpChunk::InitAck(init)
+                        Ok(v)
                     }
-                }
-                SCTP_CHUNK_SACK => {
-                    if body_len < 12 {
-                        return Err(SctpError::ChunkTooShort {
-                            actual: usize::from(length),
-                            min: 16,
-                        });
+                })?;
+                let a_rwnd = sub.u32_be(ic.a_rwnd)?;
+                let num_outbound_streams = sub.try_map_u16_be(ic.num_outbound_streams, |v| {
+                    if v == 0 {
+                        Err(SctpError::ZeroStreamCount)
+                    } else {
+                        Ok(v)
                     }
-                    let sf = SctpSackChunk::F;
-                    let cum_tsn_ack = sub.u32_be(sf.cum_tsn_ack)?;
-                    let a_rwnd = sub.u32_be(sf.a_rwnd)?;
-                    let num_gap = sub.try_map_u16_be(sf.num_gap_blocks, |n| {
-                        if usize::from(n) > MAX_SCTP_GAP_BLOCKS {
-                            Err(SctpError::CountLimit {
-                                limit: MAX_SCTP_GAP_BLOCKS,
-                            })
-                        } else {
-                            Ok(usize::from(n))
-                        }
-                    })?;
-                    let num_dup = sub.try_map_u16_be(sf.num_dup_tsns, |n| {
-                        if usize::from(n) > MAX_SCTP_DUP_TSNS {
-                            Err(SctpError::CountLimit {
-                                limit: MAX_SCTP_DUP_TSNS,
-                            })
-                        } else {
-                            Ok(usize::from(n))
-                        }
-                    })?;
-                    let needed = num_gap
-                        .saturating_mul(4)
-                        .saturating_add(num_dup.saturating_mul(4));
-                    if sub.remaining() < needed {
-                        return Err(SctpError::ChunkTooShort {
-                            actual: usize::from(length),
-                            min: 16 + needed,
-                        });
+                })?;
+                let num_inbound_streams = sub.try_map_u16_be(ic.num_inbound_streams, |v| {
+                    if v == 0 {
+                        Err(SctpError::ZeroStreamCount)
+                    } else {
+                        Ok(v)
                     }
-                    let mut gap_ack_blocks = Vec::with_capacity(num_gap);
-                    for i in 0..num_gap {
-                        let g = sub.scope_indexed(sf.gap_ack_blocks, i as u32, |gc| {
-                            Ok::<_, SctpError>(SctpGapAckBlock {
-                                start_offset: gc.u16_be(SctpGapAckBlock::F.start_offset)?,
-                                end_offset: gc.u16_be(SctpGapAckBlock::F.end_offset)?,
-                            })
-                        })?;
-                        gap_ack_blocks.push(g);
-                    }
-                    let mut dup_tsns = Vec::with_capacity(num_dup);
-                    for i in 0..num_dup {
-                        let tsn =
-                            sub.scope_indexed(sf.dup_tsns, i as u32, |dc| dc.u32_be(sf.dup_tsns))?;
-                        dup_tsns.push(tsn);
-                    }
-                    if sub.remaining() != 0 {
-                        return Err(SctpError::InvalidChunk(
-                            "SACK chunk contains unexpected trailing bytes",
-                        ));
-                    }
-                    SctpChunk::Sack(SctpSackChunk {
-                        cum_tsn_ack,
-                        a_rwnd,
-                        gap_ack_blocks,
-                        dup_tsns,
-                    })
-                }
-                SCTP_CHUNK_HEARTBEAT => {
-                    let n = sub.remaining();
-                    SctpChunk::Heartbeat(sub.bytes(f.body, n)?)
-                }
-                SCTP_CHUNK_HEARTBEAT_ACK => {
-                    let n = sub.remaining();
-                    SctpChunk::HeartbeatAck(sub.bytes(f.body, n)?)
-                }
-                SCTP_CHUNK_ABORT => {
-                    let n = sub.remaining();
-                    SctpChunk::Abort(sub.bytes(f.body, n)?)
-                }
-                SCTP_CHUNK_SHUTDOWN => {
-                    if body_len != 4 {
-                        return Err(SctpError::InvalidChunk("SHUTDOWN length must be 8"));
-                    }
-                    SctpChunk::Shutdown {
-                        cum_tsn_ack: sub.u32_be(SctpShutdownChunk::F.cum_tsn_ack)?,
-                    }
-                }
-                SCTP_CHUNK_SHUTDOWN_ACK => {
-                    if body_len != 0 {
-                        return Err(SctpError::InvalidChunk("SHUTDOWN-ACK length must be 4"));
-                    }
-                    SctpChunk::ShutdownAck
-                }
-                SCTP_CHUNK_ERROR => {
-                    let n = sub.remaining();
-                    SctpChunk::Error(sub.bytes(f.body, n)?)
-                }
-                SCTP_CHUNK_COOKIE_ECHO => {
-                    let n = sub.remaining();
-                    SctpChunk::CookieEcho(RedactedCookie(sub.bytes(f.body, n)?))
-                }
-                SCTP_CHUNK_COOKIE_ACK => {
-                    if body_len != 0 {
-                        return Err(SctpError::InvalidChunk("COOKIE-ACK length must be 4"));
-                    }
-                    SctpChunk::CookieAck
-                }
-                SCTP_CHUNK_RECONFIG => {
-                    let n = sub.remaining();
-                    SctpChunk::Reconfig(sub.bytes(f.body, n)?)
-                }
-                SCTP_CHUNK_FORWARD_TSN => {
-                    if body_len < 4 || !(body_len - 4).is_multiple_of(4) {
-                        return Err(SctpError::InvalidChunk("invalid FORWARD-TSN length"));
-                    }
-                    let count = (body_len - 4) / 4;
-                    if count > MAX_SCTP_FWD_STREAMS {
+                })?;
+                let initial_tsn = sub.u32_be(ic.initial_tsn)?;
+                let mut params = Vec::new();
+                let mut idx = 0u32;
+                while sub.remaining() > 0 {
+                    if idx as usize >= MAX_SCTP_INIT_PARAMS {
                         return Err(SctpError::CountLimit {
-                            limit: MAX_SCTP_FWD_STREAMS,
+                            limit: MAX_SCTP_INIT_PARAMS,
                         });
                     }
-                    let ff = SctpForwardTsnChunk::F;
-                    let new_cum_tsn = sub.u32_be(ff.new_cum_tsn)?;
-                    let mut streams = Vec::with_capacity(count);
-                    for i in 0..count {
-                        let s = sub.scope_indexed(ff.streams, i as u32, |sc| {
-                            Ok::<_, SctpError>(SctpForwardTsnStream {
-                                stream_id: sc.u16_be(SctpForwardTsnStream::F.stream_id)?,
-                                stream_seq: sc.u16_be(SctpForwardTsnStream::F.stream_seq)?,
-                            })
-                        })?;
-                        streams.push(s);
-                    }
-                    SctpChunk::ForwardTsn(SctpForwardTsnChunk {
-                        new_cum_tsn,
-                        streams,
-                    })
+                    let p = sub.scope_indexed(ic.params, idx, SctpInitParam::decode_wire)?;
+                    params.push(p);
+                    idx += 1;
                 }
-                other => {
-                    let n = sub.remaining();
-                    SctpChunk::Unknown {
-                        chunk_type: other,
-                        flags: raw_flags,
-                        value: sub.bytes(f.body, n)?,
-                    }
+                let init = SctpInitChunk {
+                    initiate_tag,
+                    a_rwnd,
+                    num_outbound_streams,
+                    num_inbound_streams,
+                    initial_tsn,
+                    params,
+                };
+                Ok(if chunk_type == SCTP_CHUNK_INIT {
+                    SctpChunk::Init(init)
+                } else {
+                    SctpChunk::InitAck(init)
+                })
+            })?,
+            SCTP_CHUNK_SACK => cursor.sub_bytes(f.body, body_len, |sub| {
+                if body_len < 12 {
+                    return Err(SctpError::ChunkTooShort {
+                        actual: usize::from(length),
+                        min: 16,
+                    });
                 }
-            };
-            Ok::<_, SctpError>(res)
-        })?;
+                let sf = SctpSackChunk::F;
+                let cum_tsn_ack = sub.u32_be(sf.cum_tsn_ack)?;
+                let a_rwnd = sub.u32_be(sf.a_rwnd)?;
+                let num_gap = sub.try_map_u16_be(sf.num_gap_blocks, |n| {
+                    if usize::from(n) > MAX_SCTP_GAP_BLOCKS {
+                        Err(SctpError::CountLimit {
+                            limit: MAX_SCTP_GAP_BLOCKS,
+                        })
+                    } else {
+                        Ok(usize::from(n))
+                    }
+                })?;
+                let num_dup = sub.try_map_u16_be(sf.num_dup_tsns, |n| {
+                    if usize::from(n) > MAX_SCTP_DUP_TSNS {
+                        Err(SctpError::CountLimit {
+                            limit: MAX_SCTP_DUP_TSNS,
+                        })
+                    } else {
+                        Ok(usize::from(n))
+                    }
+                })?;
+                let needed = num_gap
+                    .saturating_mul(4)
+                    .saturating_add(num_dup.saturating_mul(4));
+                if sub.remaining() < needed {
+                    return Err(SctpError::ChunkTooShort {
+                        actual: usize::from(length),
+                        min: 16 + needed,
+                    });
+                }
+                let mut gap_ack_blocks = Vec::with_capacity(num_gap);
+                for i in 0..num_gap {
+                    let g = sub.scope_indexed(sf.gap_ack_blocks, i as u32, |gc| {
+                        Ok::<_, SctpError>(SctpGapAckBlock {
+                            start_offset: gc.u16_be(SctpGapAckBlock::F.start_offset)?,
+                            end_offset: gc.u16_be(SctpGapAckBlock::F.end_offset)?,
+                        })
+                    })?;
+                    gap_ack_blocks.push(g);
+                }
+                let mut dup_tsns = Vec::with_capacity(num_dup);
+                for i in 0..num_dup {
+                    let tsn =
+                        sub.scope_indexed(sf.dup_tsns, i as u32, |dc| dc.u32_be(sf.dup_tsns))?;
+                    dup_tsns.push(tsn);
+                }
+                if sub.remaining() != 0 {
+                    return Err(SctpError::InvalidChunk(
+                        "SACK chunk contains unexpected trailing bytes",
+                    ));
+                }
+                Ok(SctpChunk::Sack(SctpSackChunk {
+                    cum_tsn_ack,
+                    a_rwnd,
+                    gap_ack_blocks,
+                    dup_tsns,
+                }))
+            })?,
+            SCTP_CHUNK_SHUTDOWN => cursor.sub_bytes(f.body, body_len, |sub| {
+                if body_len != 4 {
+                    return Err(SctpError::InvalidChunk("SHUTDOWN length must be 8"));
+                }
+                Ok(SctpChunk::Shutdown {
+                    cum_tsn_ack: sub.u32_be(SctpShutdownChunk::F.cum_tsn_ack)?,
+                })
+            })?,
+            SCTP_CHUNK_SHUTDOWN_ACK => cursor.sub_bytes(f.body, body_len, |_| {
+                if body_len != 0 {
+                    return Err(SctpError::InvalidChunk("SHUTDOWN-ACK length must be 4"));
+                }
+                Ok(SctpChunk::ShutdownAck)
+            })?,
+            SCTP_CHUNK_COOKIE_ACK => cursor.sub_bytes(f.body, body_len, |_| {
+                if body_len != 0 {
+                    return Err(SctpError::InvalidChunk("COOKIE-ACK length must be 4"));
+                }
+                Ok(SctpChunk::CookieAck)
+            })?,
+            SCTP_CHUNK_FORWARD_TSN => cursor.sub_bytes(f.body, body_len, |sub| {
+                if body_len < 4 || !(body_len - 4).is_multiple_of(4) {
+                    return Err(SctpError::InvalidChunk("invalid FORWARD-TSN length"));
+                }
+                let count = (body_len - 4) / 4;
+                if count > MAX_SCTP_FWD_STREAMS {
+                    return Err(SctpError::CountLimit {
+                        limit: MAX_SCTP_FWD_STREAMS,
+                    });
+                }
+                let ff = SctpForwardTsnChunk::F;
+                let new_cum_tsn = sub.u32_be(ff.new_cum_tsn)?;
+                let mut streams = Vec::with_capacity(count);
+                for i in 0..count {
+                    let s = sub.scope_indexed(ff.streams, i as u32, |sc| {
+                        Ok::<_, SctpError>(SctpForwardTsnStream {
+                            stream_id: sc.u16_be(SctpForwardTsnStream::F.stream_id)?,
+                            stream_seq: sc.u16_be(SctpForwardTsnStream::F.stream_seq)?,
+                        })
+                    })?;
+                    streams.push(s);
+                }
+                Ok(SctpChunk::ForwardTsn(SctpForwardTsnChunk {
+                    new_cum_tsn,
+                    streams,
+                }))
+            })?,
+            SCTP_CHUNK_HEARTBEAT => Self::Heartbeat(cursor.bytes(f.raw_body, body_len)?),
+            SCTP_CHUNK_HEARTBEAT_ACK => Self::HeartbeatAck(cursor.bytes(f.raw_body, body_len)?),
+            SCTP_CHUNK_ABORT => Self::Abort(cursor.bytes(f.raw_body, body_len)?),
+            SCTP_CHUNK_ERROR => Self::Error(cursor.bytes(f.raw_body, body_len)?),
+            SCTP_CHUNK_COOKIE_ECHO => {
+                Self::CookieEcho(RedactedCookie(cursor.bytes(f.raw_body, body_len)?))
+            }
+            SCTP_CHUNK_RECONFIG => Self::Reconfig(cursor.bytes(f.raw_body, body_len)?),
+            other => Self::Unknown {
+                chunk_type: other,
+                flags: raw_flags,
+                value: cursor.bytes(f.raw_body, body_len)?,
+            },
+        };
         let pad = (4 - (usize::from(length) % 4)) % 4;
         if pad > 0 && cursor.remaining() > 0 {
             let take = pad.min(cursor.remaining());
@@ -1075,6 +1056,8 @@ mod tests {
 
     #[test]
     fn sctp_inspect_preserves_unknown_flags_sack_dup_handle_shutdown_and_rejects_sack_tail() {
+        use wire_codec::{BitHit, NodeStatus, SyntaxValue, ValueDomain, ValueStatus};
+
         let pkt = SctpPacket {
             src_port: 5000,
             dst_port: 5000,
@@ -1101,6 +1084,8 @@ mod tests {
         let raw = pkt.encode_with_checksum().unwrap();
         let rep = SctpPacket::inspect_bytes(raw.clone());
         let parsed = rep.parsed.unwrap();
+        assert_eq!(parsed, SctpPacket::decode_exact(raw.clone()).unwrap());
+        assert_eq!(parsed.encode_with_checksum().unwrap(), raw);
         assert_eq!(
             parsed.chunks[0],
             SctpChunk::Unknown {
@@ -1119,6 +1104,25 @@ mod tests {
                 .find_by_path("chunks[2].body.cum_tsn_ack")
                 .is_some()
         );
+        let kind = rep.tree.find_by_path("chunks[0].chunk_type").unwrap();
+        assert_eq!(kind.value_info().unwrap().status, ValueStatus::Unassigned);
+        let body = rep.tree.find_by_path("chunks[0].raw_body").unwrap();
+        assert_eq!(body.desc.semantics.domain, Some(ValueDomain::Opaque));
+        assert_eq!(body.span.byte_range(), 16..19);
+        assert_eq!(&raw[body.span.byte_range()], b"xyz");
+        assert_eq!(rep.tree.node_at_bit(body.span.start), BitHit::Node(body.id));
+        let coverage = rep.tree.coverage_map();
+        assert!(coverage.is_opaque(body.id));
+        assert_eq!(coverage.summary.opaque_ranges, 1);
+        assert_eq!(
+            rep.tree
+                .find_by_path("chunks[0].padding")
+                .unwrap()
+                .span
+                .byte_range(),
+            19..20
+        );
+        assert!(!rep.tree.find_by_path("chunks[1].body").unwrap().is_opaque());
 
         // SACK with unexpected trailing bytes inside declared length must be rejected.
         let mut bad_sack = vec![
@@ -1164,9 +1168,22 @@ mod tests {
                 .is_err()
         );
 
-        // Truncation parity on header/chunk prefix.
-        let trunc = raw.slice(..16);
-        assert!(SctpPacket::decode_exact(trunc.clone()).is_err());
-        assert!(SctpPacket::inspect_bytes(trunc).parsed.is_err());
+        // A short body is a diagnostic span, not a committed opaque range.
+        for end in 16..19 {
+            let trunc = raw.slice(..end);
+            let mut reader = ByteReader::from_bytes(trunc.clone());
+            let plain = SctpPacket::decode(&mut reader).unwrap_err();
+            let (short, tail) = SctpPacket::inspect_prefix(trunc);
+            assert_eq!(short.parsed.unwrap_err().to_string(), plain.to_string());
+            assert_eq!(tail, reader.into_inner());
+            assert_eq!(tail, raw.slice(16..end));
+            let attempted = short.tree.find_by_path("chunks[0].raw_body").unwrap();
+            assert_eq!(attempted.status, NodeStatus::Truncated);
+            assert_eq!(attempted.span.byte_range(), 16..end);
+            assert_eq!(attempted.value, SyntaxValue::Incomplete);
+            assert_eq!(short.tree.diagnostics[0].node_id, attempted.id);
+            assert_eq!(short.tree.diagnostics[0].span, attempted.span);
+            assert_eq!(short.tree.coverage().opaque_ranges, 0);
+        }
     }
 }

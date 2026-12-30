@@ -301,6 +301,162 @@ mod tests {
     }
 
     #[test]
+    fn full_sdp_preserves_case_and_offsets_in_delegated_webrtc_attributes() {
+        use super::rfc8841::WebRtcSdpInspector;
+        use wire_codec::{TextInspectWith, ValueKey};
+
+        let raw = concat!(
+            "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n",
+            "a=group:fId V R\r\n",
+            "m=video 9 RTP/AVPF 96\r\nc=IN IP4 0.0.0.0\r\na=mid:V\r\n",
+            "a=extmap:7/SeNdOnLy urn:ietf:params:rtp-hdrext:sdes:mid\r\n",
+            "a=rtcp-fb:96 TrAnSpOrT-Cc\r\n",
+            "m=video 9 RTP/AVPF 97\r\nc=IN IP4 0.0.0.0\r\na=mid:R\r\n",
+        );
+        let report = Sdp::inspect_text_with(raw, &WebRtcSdpInspector);
+        for sdp in [Sdp::parse(raw).unwrap(), report.parsed.unwrap()] {
+            assert_eq!(sdp.get_extension_attr::<Group>().unwrap().semantics, "fId");
+            let video = &sdp.media_description[0];
+            assert_eq!(
+                video
+                    .get_extension_attr::<ExtMap>()
+                    .unwrap()
+                    .direction
+                    .as_deref(),
+                Some("SeNdOnLy")
+            );
+            assert_eq!(
+                video.get_extension_attr::<RtcpFb>().unwrap().fb_type,
+                "TrAnSpOrT-Cc"
+            );
+        }
+        for (path, token, canonical) in [
+            ("sdp_group.semantics", "fId", "FID"),
+            ("sdp_extmap.direction", "SeNdOnLy", "sendonly"),
+            ("sdp_rtcp_fb.fb_type", "TrAnSpOrT-Cc", "transport-cc"),
+        ] {
+            let field = report.tree.find_by_path(path).unwrap();
+            assert_eq!(&raw[field.span.byte_range()], token);
+            assert_eq!(
+                report.tree.node_at_bit(field.span.start),
+                BitHit::Node(field.id)
+            );
+            assert_eq!(field.value_info().unwrap().key, ValueKey::Text(canonical));
+        }
+    }
+
+    #[test]
+    fn feedback_and_extmap_sources_belong_to_the_selected_value() {
+        use super::rfc8285::{
+            EXTMAP_URI_ABS_SEND_TIME, EXTMAP_URI_MID, EXTMAP_URI_TRANSPORT_WIDE_CC,
+        };
+        use wire_codec::{RefOrigin, RefRole, SyntaxNode, ValueKey, ValueStatus};
+
+        let check = |node: &SyntaxNode, token, refs: &[wire_codec::SpecRef]| {
+            let row = node.value_info().unwrap();
+            assert_eq!(row.key, ValueKey::Text(token));
+            assert_eq!(row.status, ValueStatus::Private);
+            assert_eq!(row.refs, refs);
+            assert_eq!(
+                node.semantics()
+                    .sources()
+                    .filter(|(origin, _)| matches!(origin, RefOrigin::Value | RefOrigin::Table))
+                    .collect::<Vec<_>>(),
+                refs.iter()
+                    .map(|r| (RefOrigin::Value, r))
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                !node
+                    .semantics()
+                    .refs()
+                    .any(|r| r.spec.publisher == wire_codec::Publisher::Iana)
+            );
+        };
+        for (raw, canonical, name, draft, clause) in [
+            (
+                "goog-remb",
+                "goog-remb",
+                "kRtcpFbParamRemb",
+                &media_standards::REMB_03,
+                "2.1",
+            ),
+            (
+                "TrAnSpOrT-Cc",
+                "transport-cc",
+                "kRtcpFbParamTransportCc",
+                &media_standards::TWCC_01,
+                "3",
+            ),
+        ] {
+            let input = format!("96 {raw}");
+            let report = RtcpFb::inspect_text(&input);
+            assert_eq!(report.parsed.unwrap(), input.parse().unwrap());
+            let node = report.tree.find_by_path("fb_type").unwrap();
+            assert_eq!(&input[node.span.byte_range()], raw);
+            check(
+                node,
+                canonical,
+                &[
+                    media_standards::WEBRTC_MEDIA_CONSTANTS
+                        .reference(RefRole::ValueTable, Some(name)),
+                    draft.reference(RefRole::Semantics, Some(clause)),
+                ],
+            );
+        }
+        let registered = RtcpFb::inspect_text("* nack pli");
+        let nack = registered.tree.find_by_path("fb_type").unwrap();
+        assert_eq!(
+            nack.value_info().unwrap().refs,
+            &[media_standards::IANA_SDP_PARAMETERS.reference(RefRole::ValueTable, None),]
+        );
+        assert!(
+            nack.semantics()
+                .refs()
+                .all(|r| r.spec == &media_standards::IANA_SDP_PARAMETERS
+                    || r.spec == &media_standards::RFC4585)
+        );
+
+        let abs = ExtMap::inspect_text(&format!("2 {EXTMAP_URI_ABS_SEND_TIME}"));
+        check(
+            abs.tree.find_by_path("uri").unwrap(),
+            EXTMAP_URI_ABS_SEND_TIME,
+            &[media_standards::WEBRTC_ABS_SEND_TIME.reference(RefRole::ValueTable, None)],
+        );
+        let twcc = ExtMap::inspect_text(&format!("3 {EXTMAP_URI_TRANSPORT_WIDE_CC}"));
+        check(
+            twcc.tree.find_by_path("uri").unwrap(),
+            EXTMAP_URI_TRANSPORT_WIDE_CC,
+            &[
+                media_standards::WEBRTC_RTP_PARAMETERS
+                    .reference(RefRole::ValueTable, Some("kTransportSequenceNumberUri")),
+                media_standards::TWCC_01.reference(RefRole::Semantics, Some("2.1")),
+            ],
+        );
+        let mid = ExtMap::inspect_text(&format!("4 {EXTMAP_URI_MID}"));
+        assert_eq!(
+            mid.tree
+                .find_by_path("uri")
+                .unwrap()
+                .value_info()
+                .unwrap()
+                .refs,
+            &[media_standards::RFC8843.reference(RefRole::ValueTable, None),]
+        );
+        // URI components do not acquire the case-folding of their direction qualifier.
+        let custom =
+            ExtMap::inspect_text(&format!("5 {}", EXTMAP_URI_ABS_SEND_TIME.to_uppercase()));
+        assert!(
+            custom
+                .tree
+                .find_by_path("uri")
+                .unwrap()
+                .value_info()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn extension_tables_match_the_raw_text_and_preserve_unknown_tokens() {
         use wire_codec::{SyntaxValue, ValueDomain, ValueKey, ValueStatus};
 

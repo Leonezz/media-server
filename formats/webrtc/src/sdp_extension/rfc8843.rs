@@ -46,7 +46,7 @@ impl fmt::Display for BundleOnly {
 }
 
 wire_codec::value_table! {
-    GroupSemantics, "sdp.group.semantics", media_standards::IANA_SDP_PARAMETERS, None,
+    GroupSemantics, "sdp.group.semantics", media_standards::IANA_SDP_PARAMETERS, None, ascii_case_insensitive,
     [
         (Text("ANAT"), Assigned, "ANAT", "Alternative network address types."),
         (Text("BUNDLE"), Assigned, "BUNDLE", "Multiple media descriptions share transport."),
