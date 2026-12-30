@@ -1845,11 +1845,11 @@ fn mixed_smvd_replay_keeps_original_slots_and_collocated_frame_ids() {
 }
 
 #[test]
-fn mixed_ilrp_replay_recovers_with_the_independent_colpic_after_a_single_shift() {
+fn mixed_ilrp_replay_recovers_with_the_independent_colpic() {
     use codec_vvc::decode::DecodeError;
-    for (case, plain, temporal) in gpm::SpatialProf::NATIVE_MIXED_VTM {
-        let bad = without_hashes(&gpm::shifted_smvd());
-        let good = without_hashes(&case.native_mixed_chain(true));
+    let recover = |bad: Vec<u8>, good: Vec<u8>, reason: &str| {
+        let bad = without_hashes(&bad);
+        let good = without_hashes(&good);
         let control = open("clean.vvc", ended(&good));
         let s = open("mixed.vvc", ended(&[bad, good].concat()));
         let frames = assemblies(&s).unwrap().frames();
@@ -1864,7 +1864,7 @@ fn mixed_ilrp_replay_recovers_with_the_independent_colpic_after_a_single_shift()
             assert_eq!(missing_prereq.stage(), "picture.preflight");
             assert!(matches!(
                 yams_diagnostics::find_source::<DecodeError>(&missing_prereq),
-                Some(DecodeError::Unsupported("mixed or subpicture RPR"))
+                Some(DecodeError::Unsupported(found)) if *found == reason
             ));
         }
         for i in [11, 5] {
@@ -1873,12 +1873,27 @@ fn mixed_ilrp_replay_recovers_with_the_independent_colpic_after_a_single_shift()
                 ready(&mut playback().video(), &control, i)
             );
         }
+        control
+    };
+    for (case, plain, temporal) in gpm::SpatialProf::NATIVE_MIXED_VTM {
+        let control = recover(
+            gpm::shifted_smvd(),
+            case.native_mixed_chain(true),
+            "mixed or subpicture RPR",
+        );
         let off = open(
             "plain.vvc",
             ended(&without_hashes(&case.native_mixed_chain(false))),
         );
         check_mixed_amvp_replay(&off, case, plain, 3, [0, 0]);
         check_mixed_amvp_replay(&control, case, temporal, 3, case.pair(48, 0));
+        let (bi, digest) = case.independent_smvd();
+        let restored = recover(
+            case.split_independent_strps(),
+            bi,
+            "inter-layer collocated picture",
+        );
+        check_mixed_amvp_replay(&restored, case, digest, 3, case.pair(48, 0));
     }
 }
 

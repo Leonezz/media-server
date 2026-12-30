@@ -554,6 +554,39 @@ impl SpatialProf {
         data
     }
 
+    // VTM 24.0, OLS 2. The independent layer at POC 1 uses
+    // its own POC 0 in both lists. The upper layer borrows its
+    // motion at (32, 32) for the short-term affine predictor.
+    pub fn independent_smvd(self) -> (Vec<u8>, &'static str) {
+        let mut data = self.native_mixed_chain(true);
+        data[136] |= 0x04; // sps_smvd_enabled_flag on layer 0
+        data[696] &= !0x08; // ph_mvd_l1_zero_flag
+        // BinEncoder_Std, QP 45. The first 8×64 CU uses PRED_BI,
+        // with independent MVDs (-8, 28) and (4, -4) in quarter samples.
+        data.splice(
+            701..726,
+            [
+                0x0a, 0x4d, 0x7d, 0xbf, 0xbf, 0xe0, 0x0e, 0x7f, 0xe3, 0x70, 0x8b, 0x68, 0x36, 0xd2,
+                0x50, 0x1f, 0xf3, 0x67, 0xbb, 0xdb, 0x3a, 0xc0, 0x39, 0x78, 0xbe, 0x30,
+            ],
+        );
+        let hash = match self {
+            Self::L0 => "39aa50276e7bd99d8c091c51fb6cdee73b3496313980353561a21dc71135ad85",
+            Self::L1 => "4739087b4d158d117259795487500cff081531f098e1060f1f1eb393dd9d14a2",
+        };
+        (data, hash)
+    }
+
+    pub fn split_independent_strps(self) -> Vec<u8> {
+        let mut data = self.native_mixed_chain(true);
+        data[136] |= 0x04; // sps_smvd_enabled_flag on layer 0
+        // At POC 2, select the independent ColPic again. On that
+        // producer L0 keeps POC 1, but L1 now refers to POC 0.
+        data.copy_within(884..901, 1188);
+        data.splice(990..992, [0xa5, 0x1b, 0xc0]);
+        data
+    }
+
     // DecoderApp 24.0, OLS 2. With each base window, compare the
     // upper POC 1 PH PROF switch off/on and count changed luma samples
     // through the two following pictures. Both AMVP slots are native.

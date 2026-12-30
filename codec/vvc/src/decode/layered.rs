@@ -658,13 +658,14 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                     // an ILRP. Use the slot selected by §8.3.6, which can
                     // name the only direct layer or either of two. Check
                     // the producer's own STRP before borrowing its grid.
+                    // §§8.3.5 and 7.3.11.5. Repeating one STRP across
+                    // both lists cannot form a symmetric pair, so the
+                    // producer never reads sym_mvd_flag.
                     if decode.mixed_prediction_lists
                         && decode.sampling.unshifted()
                         && picture.is_independent_layer()
                         && plans[source.index].0.sampling.unshifted()
                         && direct_tools(&picture.coded_picture())
-                        // Keep the independent STRP producer on its existing path.
-                        && !picture.config().sequence().sps_smvd_enabled_flag
                         && picture.picture_header().ph_temporal_mvp_enabled_flag != Some(true)
                         && let Some(base) = active().next()
                         && active().all(|r| r == base)

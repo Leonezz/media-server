@@ -6129,34 +6129,77 @@ fn mixed_gpm_uses_the_same_layer_colpic_and_exports_the_selected_partition() {
 }
 
 #[test]
-fn direct_smvd_does_not_qualify_an_independent_strp_colpic() {
+fn an_independent_colpic_still_requires_one_shared_strp_with_smvd_enabled() {
     for (case, _, _) in gpm::SpatialProf::NATIVE_MIXED_VTM {
-        let mut data = case.native_mixed_chain(true);
-        data[136] |= 0x04; // sps_smvd_enabled_flag on the independent base
-        let aus = without_suffix_sei(&data);
-        assert!(
-            aus[1]
-                .pictures()
-                .next()
-                .unwrap()
-                .config()
-                .sequence()
-                .sps_smvd_enabled_flag
-        );
+        let bad = without_suffix_sei(&case.split_independent_strps());
         let mut decoder = LayeredDecoder::default();
-        decoder.decode(&aus[0]).unwrap();
+        let mut support = LayeredDecodeSupport::default();
+        for (i, au) in bad[..2].iter().enumerate() {
+            preflight(&mut support, au, &[3 * i, 3 * i + 1, 3 * i + 2]);
+            decoder.decode_without_block_maps(au).unwrap();
+        }
+        let next = support
+            .advance(&bad[2], &[6, 7, 8], |_, _| unreachable!())
+            .unwrap();
+        let refs = &next.batches[0].batch.references[0];
+        assert_eq!(refs.lists[0][0].source.id(), Some(3));
+        assert_eq!(refs.lists[1][0].source.id(), Some(0));
+        assert_eq!(
+            next.batches[2].batch.references[0].collocated.unwrap().id(),
+            Some(6)
+        );
+        for err in [
+            failure(next.support, Some(2)),
+            failure(decoder.decode(&bad[2]), Some(2)),
+        ] {
+            assert!(matches!(
+                err,
+                DecodeError::Unsupported("inter-layer collocated picture")
+            ));
+        }
         assert!(matches!(
-            failure(decoder.decode(&aus[1]), Some(2)),
-            DecodeError::Unsupported("inter-layer collocated picture")
+            failure(decoder.decode(&bad[3]), None),
+            DecodeError::MissingReference
         ));
+        // The next CVSS restores both the hidden base and the upper references.
+        let mut hash = Sha256::new();
+        for au in &without_suffix_sei(&case.independent_smvd().0) {
+            let pics = decoder.decode_without_block_maps(au).unwrap();
+            hash_samples(&mut hash, pics[0].as_ref().unwrap());
+        }
+        assert_eq!(
+            format!("{:x}", hash.finalize()),
+            "eb2935f1f51979e317276346790b4eb4cdd8ab97ccd07dec83693ec6627440ee"
+        );
     }
 }
 
 #[test]
 fn a_sole_independent_colpic_supplies_only_the_matching_short_term_list() {
     for (case, plain, temporal) in gpm::SpatialProf::NATIVE_MIXED_VTM {
-        for (enabled, hash) in [(false, plain), (true, temporal)] {
-            let aus = without_suffix_sei(&case.native_mixed_chain(enabled));
+        let (bi, bi_hash) = case.independent_smvd();
+        let middle = NATIVE_FOUR_PICTURE_MIDDLE;
+        let bi_middle = "2afa3031efc6dcab792a079b3cf9f08a13cf44fac0faa907eed89ea50ccce490";
+        for (data, enabled, smvd, expected) in [
+            (
+                case.native_mixed_chain(false),
+                false,
+                false,
+                [middle, plain],
+            ),
+            (
+                case.native_mixed_chain(true),
+                true,
+                false,
+                [middle, temporal],
+            ),
+            (bi, true, true, [bi_middle, bi_hash]),
+        ] {
+            let aus = without_suffix_sei(&data);
+            let producer = aus[1].pictures().next().unwrap();
+            assert!(producer.is_independent_layer());
+            assert_eq!(producer.config().sequence().sps_smvd_enabled_flag, smvd);
+            assert_eq!(producer.picture_header().ph_mvd_l1_zero_flag, Some(!smvd));
             let steps = preflight_three_layers(&aus);
             let refs = &steps[1][2].batch.references[0];
             let [a, b] = case.pair(0, 1);
@@ -6175,8 +6218,7 @@ fn a_sole_independent_colpic_supplies_only_the_matching_short_term_list() {
             // The (32, 32) affine AMVP lookup supplies (48, 0).
             // The same vector is unavailable for the long-term request.
             let [dx0, dx1] = case.pair(if enabled { 48 } else { 0 }, 0);
-            let middle = NATIVE_FOUR_PICTURE_MIDDLE;
-            check_resampled_outputs(&aus, [middle, hash], |i, _, top| {
+            check_resampled_outputs(&aus, expected, |i, _, top| {
                 if i == 1 {
                     assert_eq!(
                         top.subblock_at(0, 0),
