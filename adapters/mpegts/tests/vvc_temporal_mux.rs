@@ -1932,6 +1932,22 @@ fn late_opi_preserves_extension_bits_and_checks_the_original_before_rewriting() 
     );
 }
 
+#[test]
+fn incompatible_extension_cannot_commit_a_late_declaration_after_a_segment_join() {
+    let mut history = codec_vvc::access::VvcOpiHistory::default();
+    let aus = late_opi(0x52);
+    history.advance(&aus[0]).unwrap();
+    history.start_segment();
+    let inserted = history.advance(&aus[1]).unwrap().unwrap();
+    // No extension was known at this join. Do not publish two different
+    // OPI payloads in the same CVS or bind the rejected source fields.
+    assert!(history.advance(&late_opi(0x55)[2]).is_err());
+    assert_eq!(
+        history.advance(&aus[2]).unwrap().unwrap().payload(),
+        inserted.payload()
+    );
+}
+
 fn check_late_opi(p: u8) {
     let aus = late_opi(p);
     assert_eq!(
@@ -2542,25 +2558,28 @@ fn a_subset_cannot_install_an_unannounced_pps_for_a_later_base_picture() {
 fn an_external_temporal_limit_cannot_hide_a_conflicting_in_band_opi() {
     use codec_vvc::{VvcNalUnit, access::VvcOperatingPoint};
 
-    // OLS 0, opi_htid_plus1 = 4. The input explicitly selected TID 5.
-    let opi = VvcNalUnit::decode_exact(&[0, 0x61, 0xf1][..]).unwrap();
-    let mut assembler = VvcAccessUnitAssembler::default()
-        .with_operating_point(VvcOperatingPoint::try_new(0, 5).unwrap());
+    // The initial OPI may be narrower or wider than the external selection.
+    // Neither is a late declaration that may be narrowed for a cold join.
     let key = &access_units(B)[0];
-    for nal in std::iter::once(opi).chain(key.clone().into_nals()) {
-        assert!(assembler.push(nal, ()).unwrap().is_none());
+    for (payload, tid) in [(0xf1, 5), (0x52, 0)] {
+        let opi = VvcNalUnit::decode_exact(&[0, 0x61, payload][..]).unwrap();
+        let mut assembler = VvcAccessUnitAssembler::default()
+            .with_operating_point(VvcOperatingPoint::try_new(0, tid).unwrap());
+        for nal in std::iter::once(opi).chain(key.clone().into_nals()) {
+            assert!(assembler.push(nal, ()).unwrap().is_none());
+        }
+        let au = assembler.finish().unwrap().unwrap();
+        assert_eq!(au.operating_point().highest_tid(), tid);
+        let mut mux = muxer();
+        let mut out = BytesMut::new();
+        assert!(matches!(
+            mux.push_frame(&video(&au, 0, 0), &mut out),
+            Err(MpegTsAdapterError::UnsupportedVvc { pid: BASE, .. })
+        ));
+        assert!(out.is_empty());
+        mux.push_frame(&video(key, 0, 0), &mut out).unwrap();
+        assert_eq!(demux(&out).len(), 2);
     }
-    let au = assembler.finish().unwrap().unwrap();
-    assert_eq!(au.operating_point().highest_tid(), 5);
-    let mut mux = muxer();
-    let mut out = BytesMut::new();
-    assert!(matches!(
-        mux.push_frame(&video(&au, 0, 0), &mut out),
-        Err(MpegTsAdapterError::UnsupportedVvc { pid: BASE, .. })
-    ));
-    assert!(out.is_empty());
-    mux.push_frame(&video(key, 0, 0), &mut out).unwrap();
-    assert_eq!(demux(&out).len(), 2);
 }
 
 #[test]
