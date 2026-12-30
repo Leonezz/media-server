@@ -155,6 +155,28 @@ impl SyntaxTreeBuilder {
         }
     }
 
+    pub(in crate::inspect) fn select_fields_since(
+        &mut self,
+        first: NodeId,
+        fields: &[(FieldSpec, FieldSpec)],
+    ) {
+        if fields.is_empty() {
+            return;
+        }
+        // Keep complete members even if a later sibling hit the output
+        // budget. A missing scope must never redirect us to an earlier item.
+        for node in &mut self.tree.nodes[first.index()..] {
+            if node.status == NodeStatus::Ok
+                && let Some((_, selected)) = fields
+                    .iter()
+                    .find(|(source, _)| std::ptr::eq(node.desc, source.descriptor()))
+                && selected.descriptor().name == node.desc.name
+            {
+                node.desc = selected.descriptor();
+            }
+        }
+    }
+
     fn last_field(&self, field: FieldSpec) -> Option<&SyntaxNode> {
         self.tree.nodes.last().filter(|node| {
             !self.omitted
