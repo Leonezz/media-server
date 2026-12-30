@@ -7,7 +7,7 @@ use std::ops::Range;
 use num::complex::Complex64 as C;
 
 use super::{Packet, qmf::Row, tables::NOISE};
-use crate::sbr::InverseFilterMode;
+use crate::{sbr::InverseFilterMode, usac_frame::InterTesMode};
 
 fn predictor(low: &[Row], band: usize) -> (C, C) {
     let (mut r01, mut r02, mut r12) = (C::default(), C::default(), C::default());
@@ -64,7 +64,6 @@ type Curve = [Level; 64];
 #[derive(Default, Clone)]
 pub(super) struct Adjustment {
     bw: [f64; 5],
-    previous_tones: u64,
     noise_index: usize,
     phase: usize,
     tail: Vec<Row>,
@@ -114,7 +113,6 @@ impl Adjustment {
     ) {
         self.prepare(slots, packet, previous, frame_index);
         let envelopes = packet.grid.high.len();
-        self.previous_tones = self.tones(packet, envelopes - 1);
         let rows = packet.grid.borders[envelopes] - packet.grid.borders[0];
         self.noise_index = (self.noise_index + rows * packet.bands.range().len()) % NOISE.len();
         self.phase = (self.phase + rows) & 3;
@@ -133,23 +131,27 @@ impl Adjustment {
         self.prepare(slots, packet, previous, frame_index);
         let mut rows = self.generate(low, packet);
         let previous_attack = previous.is_some_and(|p| p.grid.attack == Some(p.grid.high.len()));
-        let mut last_tones = 0;
+        let signalled = signalled_tones(packet);
+        let onset = packet.grid.attack.unwrap_or(0);
+        let carried = if onset > 0 && signalled != 0 {
+            signalled & previous.map_or(0, signalled_tones)
+        } else {
+            0
+        };
         for (i, borders) in packet.grid.borders.windows(2).enumerate() {
             let time = borders[0]..borders[1];
             let attack = packet.grid.attack == Some(i) || (i == 0 && previous_attack);
-            let tones = self.tones(packet, i);
+            let tones = if i < onset { carried } else { signalled };
             let levels = levels(&rows[time.clone()], packet, i, tones, attack);
             let smooth = packet.settings.extra2.is_some_and(|s| !s.bs_smoothing_mode);
-            self.assemble(
-                &mut rows[time],
-                &levels,
-                packet.bands.range(),
-                attack,
-                smooth,
-            );
-            last_tones = tones;
+            let interval = &mut rows[time];
+            let bands = packet.bands.range();
+            self.apply_gain_and_noise(interval, &levels, bands.clone(), attack, smooth);
+            if let Some(mode) = packet.inter_tes[i] {
+                inter_tes(interval, bands.clone(), mode);
+            }
+            self.add_tones(interval, &levels, bands);
         }
-        self.previous_tones = last_tones;
         // Variable trailing grids can extend six subband samples into
         // the next block. Newly signalled borders must not overwrite them.
         rows[..self.tail.len()].copy_from_slice(&self.tail);
@@ -188,27 +190,7 @@ impl Adjustment {
         rows
     }
 
-    fn tones(&self, p: &Packet, envelope: usize) -> u64 {
-        let mut tones = 0;
-        for (range, &active) in p
-            .bands
-            .frequencies()
-            .grid(true)
-            .windows(2)
-            .zip(&p.harmonics)
-        {
-            let center = (range[0] + range[1]) / 2;
-            if active
-                && (p.grid.attack.is_none_or(|i| envelope >= i)
-                    || self.previous_tones & (1 << center) != 0)
-            {
-                tones |= 1 << center;
-            }
-        }
-        tones
-    }
-
-    fn assemble(
+    fn apply_gain_and_noise(
         &mut self,
         rows: &mut [Row],
         levels: &Curve,
@@ -243,22 +225,85 @@ impl Adjustment {
                 }
                 row[k] *= gain;
                 self.noise_index = (self.noise_index + 1) % NOISE.len();
-                if sine != 0. {
-                    let odd = if k % 2 == 0 { 1. } else { -1. };
-                    match self.phase {
-                        0 => row[k].re += sine,
-                        1 => row[k].im += odd * sine,
-                        2 => row[k].re -= sine,
-                        _ => row[k].im -= odd * sine,
-                    }
-                } else if !attack {
+                if sine == 0. && !attack {
                     let (re, im) = NOISE[self.noise_index];
                     row[k] += C::new(f64::from(re), f64::from(im)) * (noise / 2147483648.);
                 }
             }
-            self.phase = (self.phase + 1) & 3;
             self.curves.rotate_right(1);
             self.curves[0] = *levels;
+        }
+    }
+
+    fn add_tones(&mut self, rows: &mut [Row], levels: &Curve, bands: Range<usize>) {
+        for k in bands {
+            let sine = levels[k].sine;
+            if sine == 0. {
+                continue;
+            }
+            let odd = if k % 2 == 0 { 1. } else { -1. };
+            for (i, row) in rows.iter_mut().enumerate() {
+                match (self.phase + i) & 3 {
+                    0 => row[k].re += sine,
+                    1 => row[k].im += odd * sine,
+                    2 => row[k].re -= sine,
+                    _ => row[k].im -= odd * sine,
+                }
+            }
+        }
+        self.phase = (self.phase + rows.len()) & 3;
+    }
+}
+
+// A pointer can defer the attack until after the last envelope. The next
+// frame still inherits the transmitted flags, including tones not yet heard.
+// Match their absolute QMF centers even if the frequency grid changes.
+fn signalled_tones(p: &Packet) -> u64 {
+    let mut tones = 0;
+    for (range, &active) in p
+        .bands
+        .frequencies()
+        .grid(true)
+        .windows(2)
+        .zip(&p.harmonics)
+    {
+        if active {
+            let center = (range[0] + range[1]) / 2;
+            tones |= 1 << center;
+        }
+    }
+    tones
+}
+
+// ISO/IEC 23003-3:2020, 7.6.3. Shape the adjusted signal and noise
+// together. The tones are added separately, after energy normalization.
+fn inter_tes(rows: &mut [Row], bands: Range<usize>, mode: InterTesMode) {
+    const EPSILON: f64 = 1e-6;
+    const MIN_GAIN: f64 = 0.2;
+    if mode == InterTesMode::Gamma0 || rows.is_empty() {
+        return;
+    }
+    let energy = |samples: &[C]| samples.iter().map(C::norm_sqr).sum::<f64>();
+    let low = |row: &Row| energy(&row[..bands.start]);
+    let mean = rows.iter().map(low).sum::<f64>() / rows.len() as f64;
+    let gamma = f64::from(mode.gamma());
+    let mut before = 0.;
+    let mut after = 0.;
+    for row in rows.iter_mut() {
+        let envelope = (low(row) / (mean + EPSILON)).sqrt();
+        let gain = (1. + gamma * (envelope - 1.)).max(MIN_GAIN);
+        let high = &mut row[bands.clone()];
+        let power = energy(high);
+        before += power;
+        after += gain * gain * power;
+        for sample in high {
+            *sample *= gain;
+        }
+    }
+    let scale = (before / (after + EPSILON)).sqrt();
+    for row in rows {
+        for sample in &mut row[bands.clone()] {
+            *sample *= scale;
         }
     }
 }
@@ -334,4 +379,34 @@ fn levels(rows: &[Row], p: &Packet, i: usize, tones: u64, attack: bool) -> Curve
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shaping_clamps_the_quiet_slot_and_preserves_envelope_energy() {
+        let mut rows = [[C::new(0., 0.); 64]; 2];
+        rows[1][0] = C::new(0., 2.);
+        for row in &mut rows {
+            row[1] = C::new(3., 4.);
+            row[2] = C::new(-4., 3.);
+            row[3] = C::new(120., 100.);
+        }
+        let original = rows;
+        inter_tes(&mut rows, 1..3, InterTesMode::Gamma4);
+        let loud = 1. + 4. * (2. / (2.0_f64 + 1e-6).sqrt() - 1.);
+        let scale = (100. / (50. * (0.04 + loud * loud) + 1e-6)).sqrt();
+        for ((row, before), gain) in rows.iter().zip(original).zip([0.2, loud]) {
+            assert_eq!(row[0], before[0]);
+            assert_eq!(&row[3..], &before[3..]);
+            for k in 1..3 {
+                assert!((row[k] - before[k] * (gain * scale)).norm() < 1e-12);
+            }
+        }
+        let mut silent = [[C::new(0., 0.); 64]; 2];
+        inter_tes(&mut silent, 1..3, InterTesMode::Gamma4);
+        assert!(silent.iter().flatten().all(|x| *x == C::default()));
+    }
 }

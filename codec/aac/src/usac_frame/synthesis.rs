@@ -1,9 +1,9 @@
 //! Configuration and per-access-unit limits of the native FD synthesis
 //! path. Syntax inspection can use these without linking the filterbank.
 use super::{
-    ChannelPrefix, CoreElement, CoreMode, EnvelopeData, Extension, FdChannel, FrameContext,
-    FrameElement, FrameEnd, InterTesMode, Patching, PvcMode, SbrChannels, SbrPrefix, SecondChannel,
-    UsacConfig, UsacFrame, extension::PreRoll,
+    ChannelPrefix, CoreElement, CoreMode, Extension, FdChannel, FrameContext, FrameElement,
+    FrameEnd, Patching, PvcMode, SbrChannels, SbrPrefix, SecondChannel, UsacConfig, UsacFrame,
+    extension::PreRoll,
 };
 use crate::mpeg4_configuration::usac_specific_config::{
     Element, ExtensionType, FrameLength, StereoConfig,
@@ -29,8 +29,6 @@ pub enum UnsupportedTool {
     HarmonicSbr,
     #[error("SBR pre-processing")]
     SbrPreprocessing,
-    #[error("inter-frame temporal envelope shaping")]
-    InterTes,
 }
 
 /// A recognized coding choice. Damaged data and missing references are
@@ -72,7 +70,6 @@ impl Diagnostic for SynthesisLimit {
                     UnsupportedTool::Pvc => "pvc",
                     UnsupportedTool::HarmonicSbr => "harmonic_sbr",
                     UnsupportedTool::SbrPreprocessing => "sbr_preprocessing",
-                    UnsupportedTool::InterTes => "inter_tes",
                 };
                 reason!("aac.usac.unsupported_tool", bit, tool = label)
             }
@@ -135,7 +132,7 @@ pub enum FdEntry {
 
 impl SbrPrefix {
     // Configuration enables optional tools. Only the AU selects
-    // harmonic transposition, preprocessing, PVC mode and temporal shaping.
+    // harmonic transposition, preprocessing and PVC mode.
     fn unsupported_tool(&self) -> Option<UnsupportedTool> {
         let info = self.update.parameters().map(|p| p.info);
         if info.is_some_and(|i| matches!(i.bs_pvc_mode, Some(PvcMode::Mode1 | PvcMode::Mode2))) {
@@ -152,12 +149,7 @@ impl SbrPrefix {
         if info.is_some_and(|i| i.bs_sbr_preprocessing) {
             return Some(UnsupportedTool::SbrPreprocessing);
         }
-        let shaped = self.spectrum()?.payload.envelopes.iter().any(|data| {
-            matches!(data, EnvelopeData::Bands(rows) if rows.iter().any(|row| {
-                row.bs_inter_temp_shape_mode.is_some_and(|mode| mode != InterTesMode::Gamma0)
-            }))
-        });
-        shaped.then_some(UnsupportedTool::InterTes)
+        None
     }
 }
 

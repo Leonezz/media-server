@@ -226,19 +226,23 @@ impl QmfFrame<'_> {
                 if bands.len() != count + 1 {
                     return Err(AudioIssue::Configuration);
                 }
+                let mut fields = vec![
+                    ("QMF slots", format!("{}..{}", e.slots.start, e.slots.end)),
+                    (
+                        "Resolution",
+                        if e.high_resolution { "High" } else { "Low" }.into(),
+                    ),
+                ];
+                if let Some(mode) = e.inter_tes {
+                    fields.push(("inter-TES γ", mode.gamma().to_string()));
+                }
                 regions.push(AudioRegion {
                     sample_codes: None,
                     channels: output(usize::from(ext.channel)),
                     label: format!("SBR {i} · {speaker}"),
                     samples,
                     sources: extension_sources.clone(),
-                    fields: vec![
-                        ("QMF slots", format!("{}..{}", e.slots.start, e.slots.end)),
-                        (
-                            "Resolution",
-                            if e.high_resolution { "High" } else { "Low" }.into(),
-                        ),
-                    ],
+                    fields,
                     series: vec![
                         plot("Envelope energy", "SBR band", "energy", e.energy),
                         edges("Lower edge", "SBR band", &bands[..count]),

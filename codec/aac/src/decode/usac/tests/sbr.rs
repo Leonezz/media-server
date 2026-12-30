@@ -91,6 +91,48 @@ fn silent_core_still_renders_noise_and_tones() {
 }
 
 #[test]
+fn deferred_attack_carries_only_tones_signalled_in_both_frames() {
+    // Silent core, FIXVAR with a single envelope and bs_pointer = 1.
+    // The first frame never activates its three signalled harmonics.
+    let sent = &[
+        0x80, 0, 0, 0x14, 0x20, 0x05, 0x11, 0xd0, 0x05, 0xd9, 0x48, 0x01,
+    ];
+    let absent = &[0x80, 0, 0, 0x14, 0x20, 0x05, 0x11, 0xd0, 0x05, 0xd8];
+    let mut continuing = decoder(CONFIG);
+    let mut starting = decoder(CONFIG);
+    let mut released = decoder(CONFIG);
+    let first = decode(&mut continuing, sent);
+    assert_eq!(first, decode(&mut starting, absent));
+    assert_eq!(first, decode(&mut released, sent));
+    check(first[1796], -238);
+    let second = decode(&mut continuing, sent);
+    let new = decode(&mut starting, sent);
+    let stopped = decode(&mut released, absent);
+    for (i, expected) in [(959, -367), (1477, -374), (1796, 883)] {
+        check(second[i], expected);
+        check(new[i], 0);
+        check(stopped[i], 0);
+    }
+    check(decode(&mut starting, sent)[1796], 883);
+    check(decode(&mut released, sent)[1796], 0);
+
+    // Move the crossover up one band. The bit indices change but the
+    // three signalled QMF centers still match, in both directions.
+    let shifted = &[
+        0x80, 0, 0, 0x54, 0x20, 0x14, 0x47, 0x40, 0x17, 0x6c, 0x80, 0x10,
+    ];
+    for (before, after, expected) in [
+        (sent.as_slice(), shifted.as_slice(), 883),
+        (shifted.as_slice(), sent.as_slice(), 883),
+        (absent.as_slice(), shifted.as_slice(), 0),
+    ] {
+        let mut d = decoder(CONFIG);
+        decode(&mut d, before);
+        check(decode(&mut d, after)[1796], expected);
+    }
+}
+
+#[test]
 fn coupled_pair_shares_timing_and_keeps_two_signal_histories() {
     let mut d = decoder(&[0x1b, 0x10, 0x20, 0x59, 0]);
     let packet: &'static [u8] = &[
@@ -334,8 +376,141 @@ fn embedded_frames_prime_the_qmf_bank_and_rollback_with_the_outer_frame() {
     assert_eq!(d.decode_pcm(bytes).unwrap(), expected);
 }
 
+const SHAPING: &[u8] = &[0x1b, 0x08, 0x02, 0x59, 0];
+
 #[test]
-fn only_active_pvc_or_inter_tes_block_the_conventional_path() {
+fn inter_tes_scales_the_adjusted_high_bands_but_keeps_the_added_tones() {
+    use crate::usac_frame::InterTesMode::*;
+    let plain = decode(&mut decoder(CONFIG), START);
+    // Same spectrum, three tones and unchanged envelope levels. Only the
+    // shaping flag and its optional two-bit mode vary between these AUs.
+    let absent = &[
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0, 0x03, 0x23, 0xa0, 0x05, 0xd9, 0x48, 0x01,
+    ];
+    let mut packet = [
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0, 0x03, 0x23, 0xa0, 0x11, 0x76, 0x52, 0, 0x40,
+    ];
+    assert_eq!(decode(&mut decoder(SHAPING), absent), plain);
+    for (flag_and_mode, mode, expected) in [
+        (0x11, Gamma0, 64),
+        (0x15, Gamma1, 22),
+        (0x19, Gamma2, 15),
+        (0x1d, Gamma4, 8),
+    ] {
+        packet[11] = flag_and_mode;
+        let out = decoder(SHAPING)
+            .decode(Bytes::copy_from_slice(&packet))
+            .unwrap();
+        assert_eq!(out.sbr[0].envelopes[0].inter_tes, Some(mode));
+        assert_eq!(out.pcm, decode(&mut decoder(SHAPING), &packet));
+        assert_eq!(out.pcm == plain, mode == Gamma0);
+        check(out.pcm[959], expected);
+    }
+}
+
+#[test]
+fn changing_only_the_shaping_modes_swaps_the_coupled_outputs() {
+    // Same nonzero FD spectrum, unpanned envelope and noise, identical tones.
+    let mut au = [
+        0x85, 0x20, 0x04, 0x12, 0x78, 0xdb, 0x52, 0, 0x41, 0x27, 0x8d, 0xb0, 0x18, 0, 0x06, 0,
+        0x01, 0x54, 0x0c, 0x01, 0xcc, 0x30, 0, 0x18, 0, 0,
+    ];
+    let config = &[0x1b, 0x10, 0x22, 0x59, 0];
+    let left = decode(&mut decoder(config), &au);
+    // Swap Gamma1 and Gamma4 without changing the shared frequency grid.
+    au[17] = 0xd4;
+    au[20] = 0x4c;
+    let right = decode(&mut decoder(config), &au);
+    check(left[2 * 959], 19);
+    check(left[2 * 959 + 1], 8);
+    assert_eq!(left.len(), 2 * 2048);
+    assert_eq!(right.len(), left.len());
+    let (left, _) = left.as_chunks::<2>();
+    let (right, _) = right.as_chunks::<2>();
+    for (&[l, r], &swapped) in left.iter().zip(right) {
+        assert_eq!(swapped, [r, l]);
+    }
+}
+
+#[test]
+fn all_eight_fixed_envelopes_keep_their_own_shaping_through_the_qmf_tail() {
+    use crate::usac_frame::InterTesMode::*;
+    // FIXFIX 11, low resolution, eight absolute envelopes, two noise floors.
+    let au = [
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6c, 0x04, 0xc0, 0, 0x03, 0x23, 0xa0, 0x01, 0x91, 0xd0,
+        0x08, 0x32, 0x3a, 0x01, 0x46, 0x47, 0x40, 0x30, 0xc8, 0xe8, 0x07, 0x19, 0x1d, 0, 0xc3,
+        0x23, 0xa0, 0x14, 0x64, 0x74, 0x03, 0xae, 0xc5, 0xd9, 0x48, 0x01,
+    ];
+    let mut d = decoder(SHAPING);
+    let out = d.decode(Bytes::copy_from_slice(&au)).unwrap();
+    let envelopes = &out.sbr[0].envelopes;
+    let modes = [
+        None,
+        Some(Gamma0),
+        Some(Gamma1),
+        Some(Gamma2),
+        Some(Gamma4),
+        Some(Gamma2),
+        Some(Gamma1),
+        Some(Gamma4),
+    ];
+    assert_eq!(envelopes.len(), modes.len());
+    for (i, (e, mode)) in envelopes.iter().zip(modes).enumerate() {
+        assert_eq!(e.slots, i * 4..(i + 1) * 4);
+        assert_eq!(e.inter_tes, mode);
+    }
+    check(out.pcm[957], -20);
+    check(out.pcm[1088], -156);
+    let next = decode(&mut d, &au);
+    // Only the last mode changes, from Gamma4 to Gamma0. Compare the
+    // signed difference in the synthesis tail against the two FDK outputs.
+    let mut control = decoder(SHAPING);
+    let mut last_zero = au;
+    last_zero[35] = 0x02;
+    last_zero[36] = 0x2e;
+    decode(&mut control, &last_zero);
+    let other = decode(&mut control, &au);
+    check(other[192] - next[192], 701 - 689);
+}
+
+#[test]
+fn shaping_modes_belong_to_each_channel_across_a_coupling_change() {
+    use crate::usac_frame::InterTesMode::*;
+    let mut pair = decoder(&[0x1b, 0x10, 0x22, 0x59, 0]);
+    // Silent cores exercise normalization at zero low-band energy.
+    for (packet, coupled, modes, expected) in [
+        (
+            [
+                0x80, 0, 0, 0, 0, 0x01, 0x80, 0x01, 0, 0, 0x15, 0x40, 0xc0, 0x1c, 0xc3, 0, 0x01,
+                0x80, 0,
+            ]
+            .as_slice(),
+            true,
+            [Gamma1, Gamma4],
+            -100,
+        ),
+        (
+            &[
+                0, 0, 0, 0, 0, 0, 0x01, 0xe0, 0, 0, 0, 0x18, 0, 0x02, 0, 0x60, 0, 0x30, 0, 0,
+            ],
+            false,
+            [Gamma2, Gamma0],
+            -20,
+        ),
+    ] {
+        let output = pair.decode(Bytes::from_static(packet)).unwrap();
+        assert_eq!(output.sbr.len(), 2);
+        for (ch, mode) in output.sbr.iter().zip(modes) {
+            assert_eq!(ch.coupled, coupled);
+            assert_eq!(ch.envelopes[0].inter_tes, Some(mode));
+        }
+        check(output.pcm[1477], expected);
+        assert!(output.pcm.iter().all(|x| x.is_finite()));
+    }
+}
+
+#[test]
+fn inactive_pvc_and_shaping_do_not_enable_preprocessing() {
     let mut d = decoder(&[0x1b, 0x08, 0x03, 0x59, 0]);
     let mut reference = decoder(CONFIG);
     assert_eq!(
@@ -349,29 +524,16 @@ fn only_active_pvc_or_inter_tes_block_the_conventional_path() {
         decode(&mut reference, START)
     );
     assert_eq!(decode(&mut d, REUSE), decode(&mut reference, REUSE));
-    for (config, packet, tool) in [
-        (
-            CONFIG,
-            &[
-                0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x0c, 0, 0x0b, 0x63, 0xa0, 0x0b, 0xb2, 0x90,
-                0x02,
-            ][..],
-            UnsupportedTool::SbrPreprocessing,
-        ),
-        (
-            &[0x1b, 8, 2, 0x59, 0],
-            &[
-                0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0, 0x0b, 0x63, 0xa0, 0x1d, 0x76, 0x52, 0,
-                0x40,
-            ][..],
-            UnsupportedTool::InterTes,
-        ),
-    ] {
-        assert!(matches!(
-            decoder(config).decode_pcm(Bytes::copy_from_slice(packet)),
-            Err(DecodeError::Limit(SynthesisLimit::Unsupported { bit: 47, tool: actual })) if actual == tool
-        ));
-    }
+    let preprocessing = Bytes::from_static(&[
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x0c, 0, 0x0b, 0x63, 0xa0, 0x0b, 0xb2, 0x90, 0x02,
+    ]);
+    assert!(matches!(
+        decoder(CONFIG).decode_pcm(preprocessing),
+        Err(DecodeError::Limit(SynthesisLimit::Unsupported {
+            bit: 47,
+            tool: UnsupportedTool::SbrPreprocessing
+        }))
+    ));
 }
 
 const HBE: &[u8] = &[0x1b, 0x08, 0x04, 0x59, 0];
