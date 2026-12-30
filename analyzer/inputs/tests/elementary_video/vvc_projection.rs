@@ -456,10 +456,10 @@ fn vvc_sdi_distinguishes_auxiliary_roles_in_a_group_and_resets_at_the_next_cvss(
                     Some(if i % 2 == 0 { 0 } else { code })
                 );
             } else {
-                assert!(matches!(
-                    assemblies(&s).unwrap().frames()[i].syntax,
-                    FrameSyntax::Vvc { metadata: None, .. }
-                ));
+                let m = metadata(&s, i);
+                assert!(m.scalability.is_none());
+                assert_eq!(m.auxiliary_id(), None);
+                assert_eq!(m.picture_hash_declarations().len(), 1);
             }
         }
         let mut auxiliary = 0;
@@ -1170,10 +1170,10 @@ fn packed_region_targets_and_carriers_have_separate_layer_scopes() {
         }
     }
     for i in [1, 3, 4] {
-        assert!(matches!(
-            assemblies(&s).unwrap().frames()[i].syntax,
-            FrameSyntax::Vvc { metadata: None, .. }
-        ));
+        let m = metadata(&s, i);
+        assert!(m.local.packed_regions.is_none());
+        assert!(m.packed_regions.is_none());
+        assert_eq!(m.picture_hash_declarations().len(), 1);
     }
 }
 
