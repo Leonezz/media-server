@@ -1195,6 +1195,46 @@ fn a_retained_strp_replays_from_its_original_frame_after_changing_lists() {
     );
 }
 
+#[test]
+fn mixed_temporal_replay_resolves_each_active_slot_before_the_next_colpic() {
+    for (full, hash) in gpm::MIXED_SLOT_VTM {
+        let mut first = None;
+        replay_weighted_upper(
+            &gpm::mixed_slot_chain(full),
+            hash,
+            |i, [base, _], previous, units| {
+                let expected = match (i, full) {
+                    (8, _) => {
+                        first = previous;
+                        return;
+                    }
+                    (11, false) => [
+                        spatial_vector(previous.unwrap(), 2, 0, 20, -24),
+                        spatial_vector(first.unwrap(), 1, 1, -48, 56),
+                    ],
+                    (11, true) => [
+                        spatial_vector(first.unwrap(), 1, 14, 48, -56),
+                        spatial_vector(first.unwrap(), 1, 14, -48, 56),
+                    ],
+                    (14, false) => [
+                        spatial_vector(previous.unwrap(), 3, 0, 16, -20),
+                        spatial_vector(base, 4, 0, 0, 0),
+                    ],
+                    (14, true) => [
+                        spatial_vector(base, 4, 0, 0, 0),
+                        spatial_vector(previous.unwrap(), 3, 0, -16, 20),
+                    ],
+                    _ => return,
+                };
+                assert_eq!(
+                    units.at(32, 32).unwrap().motion,
+                    SpatialMotion::Translational(expected)
+                );
+            },
+        );
+    }
+}
+
 fn check_reordered_displays(
     s: &AnalysisSession,
     digest: &str,

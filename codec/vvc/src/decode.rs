@@ -1128,7 +1128,7 @@ fn mixed_references_supported<S, T>(
         return true;
     }
     // §8.5.5.9. The sampler applies PROF independently to
-    // each selected slot. Layered preflight still checks both source
+    // each selected slot. Layered preflight still checks the source
     // PUs and their scaling windows. With TMVP it also validates
     // the native ColPic. Without it no temporal candidate is built.
     let [refs] = batch.references.as_slice() else {

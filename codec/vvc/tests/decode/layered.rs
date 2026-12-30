@@ -5019,18 +5019,131 @@ fn an_unused_active_slot_is_not_an_inactive_strp_tail() {
     let aus = without_suffix_sei(&data);
     let top = aus[3].pictures().nth(2).unwrap();
     assert_eq!(top.slices()[0].active_counts(), [1, 2]);
-    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
-    for au in &aus[..3] {
-        decoder.decode_without_block_maps(au).unwrap();
+    check_resampled_outputs(&aus, gpm::SHARED_TMVP_HASHES, |i, _, top| {
+        if i == 3 {
+            assert_eq!(
+                top.at(32, 32).unwrap().motion,
+                InterMotion::Translational([direct_vector(2)(20, -24), direct_vector(3)(0, 0)])
+            );
+        }
+    });
+    // Change only the STRP sign in the last slice header. Even though
+    // no CU selects L1[1], it must resolve when active (now POC 5).
+    let mut lost = data.clone();
+    let sign = lost.len() - 27;
+    lost[sign] ^= 0x10;
+    check_missing_final_strp(&lost, &data);
+}
+
+#[test]
+fn mixed_temporal_slots_keep_their_own_weights_and_colocated_motion() {
+    for (full, hash) in gpm::MIXED_SLOT_VTM {
+        let aus = without_suffix_sei(&gpm::mixed_slot_chain(full));
+        let mut order = VvcLayeredOutputOrder::default();
+        let index = if full { 14 } else { 1 };
+        let list = usize::from(!full);
+        for (i, au) in aus.iter().enumerate() {
+            let step = order
+                .observe_au(au, &[3 * i, 3 * i + 1, 3 * i + 2])
+                .unwrap();
+            let refs = &step[2].batch.references[0];
+            if i == 3 {
+                let upper = au.pictures().nth(2).unwrap();
+                let slice = &upper.slices()[0];
+                assert_eq!(slice.active_counts(), if full { [15, 15] } else { [1, 2] });
+                assert_eq!(
+                    slice.collocated_reference(upper.picture_header()),
+                    Some((list, usize::from(index)))
+                );
+                assert_eq!(
+                    refs.collocated,
+                    Some(VvcReferenceSource::Picture { id: 5, poc: 1 })
+                );
+                assert_eq!(
+                    refs.lists[list][0].source,
+                    VvcReferenceSource::Picture { id: 9, poc: 3 }
+                );
+                if full {
+                    for slots in &refs.lists {
+                        assert!(slots[14].active && !slots[15].active);
+                        assert_eq!(slots[15].source, VvcReferenceSource::Missing);
+                    }
+                }
+            } else if i == 4 {
+                assert_eq!(
+                    refs.collocated,
+                    Some(VvcReferenceSource::Picture { id: 11, poc: 3 })
+                );
+            }
+        }
+        check_resampled_outputs(&aus, [gpm::RETAINED_TMVP_HASHES[0], hash], |i, _, top| {
+            let indexed = |dx_16, dy_16| {
+                Some(Translation {
+                    ref_idx: index,
+                    reference: VvcReferenceSource::Picture { id: (), poc: 1 },
+                    dx_16,
+                    dy_16,
+                })
+            };
+            let expected = match (i, full) {
+                (3, false) => [direct_vector(2)(20, -24), indexed(-48, 56)],
+                (3, true) => [indexed(48, -56), indexed(-48, 56)],
+                (4, false) => [direct_vector(3)(16, -20), direct_vector(4)(0, 0)],
+                (4, true) => [direct_vector(4)(0, 0), direct_vector(3)(-16, 20)],
+                _ => return,
+            };
+            assert_eq!(
+                top.at(32, 32).unwrap().motion,
+                InterMotion::Translational(expected)
+            );
+        });
     }
-    assert!(matches!(
-        failure(decoder.decode(&aus[3]), Some(2)),
-        DecodeError::Unsupported("mixed or subpicture RPR")
-    ));
-    assert!(matches!(
-        failure(decoder.decode(&aus[3]), None),
-        DecodeError::MissingReference
-    ));
+}
+
+#[test]
+fn mixed_repeated_strps_cannot_substitute_another_layer_or_the_current_picture() {
+    let aus = without_suffix_sei(&gpm::mixed_slot_chain(true));
+    let mut order = VvcLayeredOutputOrder::default();
+    let steps: Vec<_> = aus
+        .iter()
+        .enumerate()
+        .map(|(i, au)| {
+            order
+                .observe_au(au, &[3 * i, 3 * i + 1, 3 * i + 2])
+                .unwrap()
+        })
+        .collect();
+    let mut support = LayeredDecodeSupport::default();
+    for same_poc in [true, false] {
+        for (au, step) in aus.iter().zip(&steps).take(3) {
+            support.advance(au, step).unwrap();
+        }
+        let mut bad = steps[3].clone();
+        let slot = &mut bad[2].batch.references[0].lists[1][14];
+        if same_poc {
+            // The remaining repetitions still identify upper picture 5.
+            slot.source = VvcReferenceSource::Picture { id: 3, poc: 1 };
+        } else {
+            slot.target = VvcReferenceTarget::ShortTerm(3);
+            slot.source = VvcReferenceSource::Picture { id: 11, poc: 3 };
+        }
+        let err = failure(support.advance(&aus[3], &bad), Some(2));
+        if same_poc {
+            assert!(matches!(err, DecodeError::MissingReference));
+        } else {
+            assert!(matches!(
+                err,
+                DecodeError::Unsupported("mixed or subpicture RPR")
+            ));
+        }
+        assert!(matches!(
+            failure(support.advance(&aus[4], &steps[4]), None),
+            DecodeError::MissingReference
+        ));
+        for (au, step) in aus.iter().zip(&steps) {
+            support.advance(au, step).unwrap();
+        }
+    }
 }
 
 #[test]
@@ -5038,20 +5151,25 @@ fn dropping_an_inactive_strp_fails_at_its_first_active_use_and_resets() {
     let good = gpm::inactive_tmvp_chain(true);
     let mut lost = gpm::inactive_tmvp_chain(false);
     lost.extend_from_slice(&good[lost.len()..]);
-    let aus = without_suffix_sei(&lost);
+    check_missing_final_strp(&lost, &good);
+}
+
+fn check_missing_final_strp(lost: &[u8], good: &[u8]) {
+    let aus = without_suffix_sei(lost);
+    let (bad, prefix) = aus.split_last().unwrap();
     let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
-    for au in &aus[..4] {
+    for au in prefix {
         decoder.decode_without_block_maps(au).unwrap();
     }
     assert!(matches!(
-        failure(decoder.decode(&aus[4]), None),
+        failure(decoder.decode(bad), None),
         DecodeError::Syntax(VvcCodecError::InvalidPicture {
             reason: "missing active reference picture"
         })
     ));
-    let fresh = without_suffix_sei(&good);
+    let fresh = without_suffix_sei(good);
     assert!(matches!(
-        failure(decoder.decode(&fresh[4]), None),
+        failure(decoder.decode(fresh.last().unwrap()), None),
         DecodeError::MissingReference
     ));
     for au in &fresh {

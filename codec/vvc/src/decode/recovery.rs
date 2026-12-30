@@ -86,28 +86,15 @@ fn native_strps<T, R: Copy + Eq>(
         None => None,
         Some((list, index)) => Some(active[list].get(index)?.source),
     };
-    if refs.collocated != collocated {
+    if refs.collocated != collocated || !super::layered::consistent_sources(refs) {
         return None;
     }
-    let slots = active.into_iter().flatten();
-    for (index, r) in slots.clone().enumerate() {
-        let VvcReferenceSource::Picture { id, .. } = r.source else {
-            return None;
-        };
+    for r in active.into_iter().flatten() {
         // §8.5.2.12 (598)–(605). A decoded STRP can follow
         // ColPic in output order. Keep its signed temporal distance.
         super::same_layer_poc(au.config(), batch.poc, r).ok()?;
         if !matches!(r.target, VvcReferenceTarget::ShortTerm(_))
             || r.scale.is_none_or(|s| s.constraints_active)
-        {
-            return None;
-        }
-        // §8.3.2, Note 2. Repeated slots within or across the
-        // lists must resolve to the same picture and geometry.
-        if slots
-            .clone()
-            .take(index)
-            .any(|other| other != r && (other.target == r.target || other.source.id() == Some(id)))
         {
             return None;
         }
@@ -480,8 +467,8 @@ impl Recovery {
                 }
             }
             // §8.3.3. The direct lists use this AU's POC. A mixed
-            // temporal pair uses that same marking only for the ILRP,
-            // since its native STRP has a different POC.
+            // temporal RPL uses that marking only for the ILRP.
+            // All native STRPs have a different POC.
             if !inter_layer.is_empty()
                 && let [refs] = batch.references.as_slice()
             {
@@ -811,8 +798,8 @@ impl Recovery {
         if retain {
             let field = temporal.unwrap_or_else(|| {
                 // §§8.3.3 and 8.5.2.12. With TMVP off, defer the ILRP
-                // marking until export. In the mixed pair the native STRP
-                // has a distinct POC and remains short-term.
+                // marking until export. The native STRPs in a mixed RPL
+                // have different POCs from the ILRP and remain short-term.
                 if inter_layer.len() == 1
                     && !sampling.unshifted()
                     && let [refs] = batch.references.as_slice()

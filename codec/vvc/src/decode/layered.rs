@@ -296,46 +296,62 @@ pub(super) fn active_with_strp_tails<'a, S, T>(
     Some([prefix(0)?, prefix(1)?])
 }
 
-// §§7.4.8 and 8.3.2. With one native STRP and a resampled ILRP,
-// only the STRP can be ColPic. Layered preflight checks the original
-// RPL entries and the exact ColPic binding, including its source id.
+// §§8.3.6, 8.5.2.11 and 8.5.5.3. Temporal merge and SbCol use slot
+// zero of each list. AMVP and ColPic can select other active STRPs.
+// Layered preflight checks each RPL entry and the exact ColPic ID.
 pub(super) fn mixed_rpr_pair<S, T>(
     picture: &crate::access::CodedPicture<'_, S>,
     refs: &crate::output::VvcSliceReferences<T>,
 ) -> bool {
-    let Some([[a], [b]]) = active_with_strp_tails(picture, refs) else {
+    let Some([[a, rest0 @ ..], [b, rest1 @ ..]]) = active_with_strp_tails(picture, refs) else {
         return false;
     };
-    let (local, direct, native_list) = if matches!(a.target, VvcReferenceTarget::ShortTerm(_)) {
-        (a, b, 0)
+    let (local, direct) = if matches!(a.target, VvcReferenceTarget::ShortTerm(_)) {
+        (a, b)
     } else {
-        (b, a, 1)
+        (b, a)
     };
-    let (VvcReferenceTarget::ShortTerm(local_poc), VvcReferenceTarget::InterLayer { poc, .. }) =
-        (local.target, direct.target)
-    else {
+    let VvcReferenceTarget::InterLayer { poc, .. } = direct.target else {
         return false;
     };
-    // §§8.3.6 and 8.5.2.12. A decoded STRP can follow this AU in
-    // output order. Its signed distance determines NoBackwardPredFlag.
-    // Only the ILRP shares this AU's POC and long-term marking.
-    matches!(local.source, VvcReferenceSource::Picture { .. })
-        && super::same_layer_poc(picture.config(), poc, local).is_ok()
-        && matches!(direct.source, VvcReferenceSource::Picture { poc: actual, .. } if actual == poc)
-        && local.scale.is_some_and(|s| !s.constraints_active)
+    let slot = picture.slices()[0].collocated_reference(picture.picture_header());
+    // §§8.3.6 and 8.5.2.12. Every active STRP contributes to
+    // NoBackwardPredFlag, even when no CU selects that slot. Only
+    // the ILRP shares this AU's POC and long-term marking.
+    std::iter::once(local).chain(rest0).chain(rest1).all(|r| {
+        matches!(r.target, VvcReferenceTarget::ShortTerm(_))
+            && matches!(r.source, VvcReferenceSource::Picture { .. })
+            && super::same_layer_poc(picture.config(), poc, r).is_ok()
+            && r.scale.is_some_and(|s| !s.constraints_active)
+    }) && matches!(direct.source, VvcReferenceSource::Picture { poc: actual, .. } if actual == poc)
         && direct
             .scale
             .is_some_and(|s| s.constraints_active && s.translation.is_none())
         && direct_tools(picture)
-        && match picture.slices()[0].collocated_reference(picture.picture_header()) {
-            None => refs.collocated.is_none(),
-            Some((list, 0)) => {
-                list == native_list
-                    && picture.config().sequence().sps_affine_enabled_flag
-                    && matches!(refs.collocated, Some(VvcReferenceSource::Picture { poc, .. }) if poc == local_poc)
-            }
-            _ => false,
+        && (slot.is_none() || picture.config().sequence().sps_affine_enabled_flag)
+        && super::check_collocated_reference(slot, refs).is_ok()
+}
+
+// §8.3.2, Note 2. Within and across lists, repeated active targets
+// must resolve to the same coded picture and geometry. An ID cannot
+// stand for two different pictures in the same prediction.
+pub(super) fn consistent_sources<T: Copy + Eq>(
+    refs: &crate::output::VvcSliceReferences<T>,
+) -> bool {
+    let slots = refs.lists.iter().flatten().filter(|r| r.active);
+    for (index, r) in slots.clone().enumerate() {
+        let Some(id) = r.source.id() else {
+            return false;
+        };
+        if slots
+            .clone()
+            .take(index)
+            .any(|other| other != r && (other.target == r.target || other.source.id() == Some(id)))
+        {
+            return false;
         }
+    }
+    true
 }
 
 // §§8.3.2–3. Both lists may repeat an earlier PU or select different
@@ -517,6 +533,14 @@ fn plan_inter_layer<S, T: Copy + Eq>(
     if let [source] = selected.as_slice()
         && (local || source.temporal == ColMotion::Projected)
     {
+        if local
+            && batch
+                .references
+                .iter()
+                .any(|refs| !consistent_sources(refs))
+        {
+            return Err(DecodeError::MissingReference);
+        }
         // A sole ILRP cannot form the opposite-side STRP pair needed
         // by DMVR or BDOF. The sampler checks actual affine and subblock
         // modes before dispatch. Never disable wraparound on a native PU.
