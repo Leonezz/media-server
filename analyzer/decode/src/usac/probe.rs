@@ -1,9 +1,14 @@
 //! Selected-sample evidence. Clock edits and speaker order stay with the
 //! playback layer. Each region covers one output of its coded element.
-use analyzer_playback::{AudioChannels, AudioProbe, AudioRegion, AudioSynthesis, ChannelLayout};
-use codec_aac::decode::{
-    WindowInput,
-    usac::{CoreInput, DecodedFrame, Windowing},
+use analyzer_playback::{
+    AudioChannels, AudioProbe, AudioRegion, AudioSynthesis, ChannelLayout, Speaker,
+};
+use codec_aac::{
+    decode::{
+        SbrEvidence, WindowInput,
+        usac::{ChannelEvidence, CoreInput, DecodedFrame, Windowing},
+    },
+    mpeg4_configuration::usac_specific_config::UsacConfig,
 };
 
 use crate::{
@@ -12,70 +17,92 @@ use crate::{
     errors::AudioIssue,
 };
 
+fn current(bits: std::ops::Range<usize>) -> WindowInput {
+    WindowInput {
+        inputs_back: 0,
+        bits,
+    }
+}
+
+// The post-QMF PCM is not a pointwise sum of the core windows. Record
+// the actual filterbank input, including any preceding PVC controls.
+fn qmf_sources(
+    ch: &ChannelEvidence,
+    packet: &SbrEvidence,
+) -> (Vec<WindowInput>, Option<&'static str>) {
+    let mut timing = None;
+    let mut sources = Vec::with_capacity(2 + usize::from(packet.pvc_overlap.is_some()));
+    match &ch.core_input {
+        CoreInput::Current => sources.push(current(ch.bits.clone())),
+        CoreInput::StartupSilence => timing = Some("Startup silence"),
+        CoreInput::Delayed(input) => {
+            timing = Some(if input.inputs_back == 0 {
+                "Embedded pre-roll"
+            } else {
+                "Previous access unit"
+            });
+            sources.push(input.clone());
+        }
+    }
+    if let Some(overlap) = &packet.pvc_overlap {
+        sources.push(overlap.input.clone());
+    }
+    sources.push(current(packet.bits.clone()));
+    (sources, timing)
+}
+
 pub(super) fn build(
     access: &Access<'_>,
     layout: &ChannelLayout,
-    rate: u32,
+    config: &UsacConfig,
     decoded: DecodedFrame,
 ) -> Result<(Vec<f32>, AudioProbe), AudioIssue> {
     let DecodedFrame { channels, sbr, pcm } = decoded;
-    let extended = !sbr.is_empty();
-    if channels.len() != layout.len() || (extended && sbr.len() != channels.len()) {
-        return Err(AudioIssue::InvalidUnit);
-    }
+    let clock = config.frame_length();
+    let rate = config.frequency().hz();
+    let extended = clock.has_sbr();
     let rendered = RenderedPcm::try_new(layout, layout, rate, &pcm)?;
     let n = rendered.samples_per_channel();
-    let core_samples = channels
-        .first()
-        .ok_or(AudioIssue::InvalidUnit)?
-        .spectrum
-        .len();
+    let core_samples = clock.core_samples() as usize;
+    if channels.len() != layout.len()
+        || n != clock.output_samples() as usize
+        || channels.iter().any(|ch| ch.spectrum.len() != core_samples)
+    {
+        return Err(AudioIssue::InvalidUnit);
+    }
+    let mut packets = sbr.iter();
     let mut inputs = Vec::new();
     let mut regions = Vec::with_capacity(channels.len());
     let mut windows = Vec::with_capacity(channels.len());
     for (channel, ch) in channels.into_iter().enumerate() {
+        // ChannelOrder validates the LFE positions and the decoder
+        // requires a fully mapped layout in the same order as the PCM.
+        let lfe = matches!(layout.speakers()[channel], Speaker::Lfe | Speaker::Lfe2);
         let mut timing = None;
-        if extended {
-            // The post-QMF output is not a pointwise sum of core windows.
-            // Keep core plots and attribute the PCM to both coded elements.
-            let packet = &sbr[channel];
-            if usize::from(packet.channel) != channel {
-                return Err(AudioIssue::InvalidUnit);
-            }
-            let current = |bits| WindowInput {
-                inputs_back: 0,
-                bits,
-            };
-            let mut sources = Vec::with_capacity(2 + usize::from(packet.pvc_overlap.is_some()));
-            match ch.core_input {
-                CoreInput::Current => sources.push(current(ch.bits.clone())),
-                CoreInput::StartupSilence => timing = Some("Startup silence"),
-                CoreInput::Delayed(input) => {
-                    timing = Some(if input.inputs_back == 0 {
-                        "Embedded pre-roll"
-                    } else {
-                        "Previous access unit"
-                    });
-                    sources.push(input);
-                }
-            }
-            if let Some(overlap) = &packet.pvc_overlap {
-                sources.push(overlap.input.clone());
-            }
-            sources.push(current(packet.bits.clone()));
+        if extended && !lfe {
+            let packet = packets
+                .next()
+                .filter(|p| usize::from(p.channel) == channel)
+                .ok_or(AudioIssue::InvalidUnit)?;
+            let (sources, input) = qmf_sources(&ch, packet);
+            timing = input;
             inputs.push(sources);
         } else {
             if ch.core_input != CoreInput::Current {
                 return Err(AudioIssue::InvalidUnit);
             }
-            append_windows(
-                &mut windows,
-                access,
-                channel,
-                &ch.windowed,
-                &ch.overlap,
-                ch.windows,
-            )?;
+            if extended {
+                inputs.push(vec![current(ch.bits.clone())]);
+            } else {
+                append_windows(
+                    &mut windows,
+                    access,
+                    channel,
+                    &ch.windowed,
+                    &ch.overlap,
+                    ch.windows,
+                )?;
+            }
         }
         let mut series = vec![
             plot(
@@ -106,6 +133,8 @@ pub(super) fn build(
         if let Some(input) = timing {
             fields.push(("QMF input", input.into()));
             fields.push(("Current core", "Held for the next frame".into()));
+        } else if extended && lfe {
+            fields.push(("QMF input", "LFE core only".into()));
         }
         if ch.windowing == Windowing::StopStart {
             fields.push(("Effective window", "StopStart".into()));
@@ -120,17 +149,28 @@ pub(super) fn build(
             series,
         });
     }
+    if packets.next().is_some() {
+        return Err(AudioIssue::InvalidUnit);
+    }
     let mut fields = vec![("Core channels", layout.len().to_string())];
     let synthesis = if extended {
+        let has_packets = !sbr.is_empty();
         let origins = |input| input_origins(access, input);
         rendered.append_sbr(&mut regions, sbr, origins, AudioChannels::Output)?;
         rendered.append_pcm(&mut regions, &inputs, origins)?;
         fields.push(("Core samples", core_samples.to_string()));
         fields.push(("Output samples", n.to_string()));
         fields.push(("Sampling rate", format!("{rate} Hz")));
-        AudioSynthesis {
-            transform: "Inverse MDCT, overlap-add, spectral band replication and QMF synthesis",
-            history: "The core overlap, SBR predictors and QMF filter state can span earlier inputs or embedded pre-roll. Output ranges identify the current extension and the core block supplied to the filterbank, if present.",
+        if has_packets {
+            AudioSynthesis {
+                transform: "Inverse MDCT, overlap-add, spectral band replication and QMF synthesis",
+                history: "The core overlap, SBR predictors and QMF filter state can span earlier inputs or embedded pre-roll. Output ranges identify the current extension and the core block supplied to the filterbank, if present.",
+            }
+        } else {
+            AudioSynthesis {
+                transform: "Inverse MDCT, overlap-add and QMF upsampling",
+                history: "Core overlap and QMF filter state can span earlier inputs or embedded pre-roll. Each LFE output uses the current core without high-band replication.",
+            }
         }
     } else {
         AudioSynthesis {

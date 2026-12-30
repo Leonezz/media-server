@@ -14,7 +14,8 @@ pub struct DecodedFrame {
     pub pcm: Vec<f32>,
     /// One entry per output channel, in the same order as the PCM.
     pub channels: Vec<ChannelEvidence>,
-    /// Resolved high-band evidence for this AU only, indexed by core channel.
+    /// Transmitted SBR data in output order. Use `SbrEvidence::channel`
+    /// for the PCM index, since LFE channels carry no SBR data.
     pub sbr: Vec<SbrEvidence>,
 }
 

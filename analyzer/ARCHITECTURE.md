@@ -1435,7 +1435,12 @@ predictor, patch construction, high-band adjustment and QMF banks. Coupled
 channels share timing and inverse filtering while retaining separate
 predictors. Embedded pre-roll primes the entire signal path. Publish the
 new history only after all elements have rendered successfully.
-Reject LFE with SBR and MPEG Surround at binding. Check
+With an SBR output clock, every LFE advances its own QMF bank using only
+the low bands. An LFE carries no SBR data (ISO/IEC 23003-3:2020 §6.2.6).
+Use the core channel index for predictor history and PCM placement, even
+when the packet list omits preceding LFEs. The probe follows the configured
+clock even for LFE-only layouts and attributes those outputs to their core
+ranges. Reject MPEG Surround at binding. Check
 harmonic transposition and PVC mode on the actual frame, including any
 required pre-roll children. For conventional patches, the effective SBR
 info controls pre-processing even when the frequency header is inherited.

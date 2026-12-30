@@ -204,6 +204,54 @@ fn time_deltas_after_pvc_use_the_last_transmitted_levels() {
 }
 
 #[test]
+fn pvc_history_follows_the_core_index_after_an_lfe_and_a_pair() {
+    // Explicit LFE, L/R and center. Both the pair and the single have
+    // bs_pvc set. Only the single switches to PVC and back (delta zero).
+    let mut d = decoder(&[0x1b, 0x01, 0x06, 0, 0x88, 0xa4, 0x2b, 0x20, 0x05, 0x64, 0]);
+    let mut center = decoder(TWO);
+    let sequence: &[(&[u8], &[u8])] = &[
+        (
+            &[
+                0x80, 0, 0, 0, 0, 0, 0, 0, 0x18, 0, 0x10, 0, 0, 0xa0, 0x60, 0x03, 0x0c, 0, 0x06, 0,
+                0, 0, 0, 0x20, 0x20, 0, 0x28, 0, 0x01, 0x80,
+            ],
+            &[0x80, 0, 0x04, 0x04, 0, 0x05, 0, 0, 0x30, 0],
+        ),
+        (
+            &[
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0, 0, 0x06, 0, 0, 0x50, 0x60, 0xc0, 0, 0x60,
+                0, 0, 0, 0x01, 0x40, 0x80, 0, 0x02, 0xe7, 0,
+            ],
+            PVC,
+        ),
+        (
+            &[
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0, 0, 0x06, 0, 0, 0x50, 0x60, 0xc0, 0, 0x60,
+                0, 0, 0, 0x01, 0x40, 0x20, 0x40, 0, 0x03, 0x18, 0, 0,
+            ],
+            &[0, 0, 0x02, 0x80, 0x40, 0x80, 0, 0x06, 0x30, 0, 0],
+        ),
+    ];
+    for &(multi, mono) in sequence {
+        let frame = d.decode(Bytes::copy_from_slice(multi)).unwrap();
+        let single = center.decode(Bytes::copy_from_slice(mono)).unwrap();
+        let [left, right, last] = frame.sbr.as_slice() else {
+            panic!()
+        };
+        assert_eq!((left.channel, right.channel, last.channel), (1, 2, 3));
+        assert_eq!(left.bits, right.bits);
+        assert_eq!(last.envelopes, single.sbr[0].envelopes);
+        let (rows, rest) = frame.pcm.as_chunks::<4>();
+        assert!(rest.is_empty());
+        assert_eq!(rows.len(), single.pcm.len());
+        for (row, expected) in rows.iter().zip(single.pcm) {
+            assert_eq!(row[0], 0.);
+            assert_eq!(row[3], expected);
+        }
+    }
+}
+
+#[test]
 fn returning_from_pvc_checks_the_new_index_range_before_commit() {
     // 70 fits a 1.5 dB row. Returning with zero delta at 3 dB
     // would exceed 63, even though the previous index was legal.
@@ -216,17 +264,20 @@ fn returning_from_pvc_checks_the_new_index_range_before_commit() {
         assert_eq!(decode(&mut d, au), decode(&mut reference, au));
     }
     let delta = Bytes::from_static(&[0, 0, 0x02, 0x80, 0x40, 0x80, 0, 0x06, 0x30, 0, 0]);
-    assert!(matches!(
-        d.decode_pcm(delta),
-        Err(DecodeError::SbrScale {
-            channel: 0,
-            kind: SbrScaleKind::Envelope,
-            row: 0,
-            band: 0,
-            value: 70,
-            ..
-        })
-    ));
+    // A second attempt must still see the same 1.5 dB predictor.
+    for _ in 0..2 {
+        assert!(matches!(
+            d.decode_pcm(delta.clone()),
+            Err(DecodeError::SbrScale {
+                channel: 0,
+                kind: SbrScaleKind::Envelope,
+                row: 0,
+                band: 0,
+                value: 70,
+                ..
+            })
+        ));
+    }
     let absolute = &[0, 0, 0x02, 0x80, 0x40, 0, 0x14, 0, 0x31, 0x80, 0];
     assert_eq!(decode(&mut d, absolute), decode(&mut reference, absolute));
 }
