@@ -267,25 +267,34 @@ impl<T: Copy> Dpb<T> {
     // §C.1. The selected temporal ceiling must actually occur. A hidden
     // picture can supply that evidence, even after the first releases.
     pub(super) fn confirm_timing(&mut self, now: Option<&OutputTime>) -> OutputResult<T, ()> {
-        let Some(now) = now else {
-            self.pending_interval = None;
-            return Ok(());
-        };
         if let Some((origin, id, nal, reason)) = &self.pending_interval {
-            if !origin.same_as(&now.origin) {
+            if let Some(now) = now.filter(|now| origin.same_as(&now.origin)) {
+                if now.witnessed {
+                    return Err(OutputError::Signal {
+                        id: *id,
+                        signal: VvcOrderSignal::PictureTiming(*nal),
+                        reason,
+                    });
+                }
+            } else {
                 self.pending_interval = None;
-            } else if now.witnessed {
-                return Err(OutputError::Signal {
-                    id: *id,
-                    signal: VvcOrderSignal::PictureTiming(*nal),
-                    reason,
-                });
             }
         }
-        if now.witnessed {
-            for time in self.entries.iter_mut().filter_map(|e| e.time.as_mut()) {
-                if !time.witnessed && time.origin.same_as(&now.origin) {
-                    time.witnessed = true;
+        // Old, unwitnessed clocks cannot acquire a witness after a break.
+        // Retire their evidence before a later bump drains multiple epochs.
+        for stamp in self
+            .entries
+            .iter_mut()
+            .map(|e| &mut e.time)
+            .chain([&mut self.last_time])
+        {
+            if let Some(time) = stamp
+                && !time.witnessed
+            {
+                if let Some(current) = now.filter(|n| time.origin.same_as(&n.origin)) {
+                    time.witnessed = current.witnessed;
+                } else {
+                    *stamp = None;
                 }
             }
         }
@@ -543,6 +552,17 @@ impl<T: Copy> Dpb<T> {
         }
         let mut current = drap::Slot::new(&following);
         if picture.output {
+            // §C.3.3 (1610) only applies with PictureOutputFlag set.
+            // Hidden pictures still advance the removal clock.
+            if let Some(time) = signals.hrd
+                && let Some(reason) = time.stamp.output_issue()
+            {
+                return Err(OutputError::Signal {
+                    id,
+                    signal: VvcOrderSignal::PictureTiming(time.nal),
+                    reason,
+                });
+            }
             if self
                 .last_output
                 .is_some_and(|p| p >= (picture.poc, picture.layer.get()))

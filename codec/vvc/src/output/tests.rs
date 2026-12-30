@@ -577,16 +577,92 @@ fn picture(poc: i32) -> Picture {
 }
 
 fn store(dpb: &mut Dpb<i32>, pic: Picture) -> VvcCodecResult<VvcOutputBatch<i32>> {
+    store_timed(dpb, pic, None)
+}
+
+fn store_timed(
+    dpb: &mut Dpb<i32>,
+    pic: Picture,
+    hrd: Option<&crate::access::OutputTime>,
+) -> VvcCodecResult<VvcOutputBatch<i32>> {
     let mut batch = VvcOutputBatch::new(&pic, 1);
     dpb.store(
         &pic,
         pic.poc,
         &mut batch,
         Default::default(),
-        Default::default(),
+        crate::access::OutputSignals {
+            hrd,
+            ..Default::default()
+        },
     )
     .map_err(|error| error.report(|_, _| {}))?;
     Ok(batch)
+}
+
+fn first_stamp() -> crate::access::OutputTime {
+    let units = assemble(nals(include_bytes!("../../tests/vtm-pt-spacing-p.vvc")));
+    crate::access::VvcHrdClock::default()
+        .output_time(&units[0], 0)
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn a_hidden_picture_has_no_output_clock_constraint() {
+    let mut stamp = first_stamp();
+    stamp.stamp.removal = 2;
+    stamp.stamp.output = 1;
+    let mut dpb = Dpb::default();
+    let hidden = store_timed(
+        &mut dpb,
+        Picture {
+            output: false,
+            ..picture(0)
+        },
+        Some(&stamp),
+    )
+    .unwrap();
+    assert_eq!(hidden.output, VvcPictureOutput::Hidden);
+    assert!(matches!(
+        store_timed(&mut dpb, picture(1), Some(&stamp)),
+        Err(VvcCodecError::InvalidPicture {
+            reason: "VVC output precedes CPB removal"
+        })
+    ));
+}
+
+#[test]
+fn draining_an_unwitnessed_clock_cannot_mask_a_later_interval_error() {
+    // A single drain releases two pairs from independent clocks. Neither
+    // has seen Htid yet, but the second clock will subsequently see it.
+    let mut dpb = Dpb::default();
+    let mut stamp = first_stamp();
+    for poc in 0..4 {
+        if poc == 2 {
+            stamp = first_stamp();
+        }
+        stamp.witnessed = false;
+        stamp.stamp.output = (poc % 2) as u64;
+        dpb.confirm_timing(Some(&stamp)).unwrap();
+        let mut pic = picture(poc);
+        pic.limits.capacity = 5;
+        pic.limits.reorder = 4;
+        let batch = store_timed(&mut dpb, pic, Some(&stamp)).unwrap();
+        assert_eq!(batch.output, VvcPictureOutput::Implicit);
+    }
+    let mut batch = VvcOutputBatch::new(&picture(4), 1);
+    dpb.start_sequence(false, &mut batch).unwrap();
+    assert_eq!(batch.before, [0, 1, 2, 3]);
+    stamp.witnessed = true;
+    assert!(matches!(
+        dpb.confirm_timing(Some(&stamp)),
+        Err(OutputError::Signal {
+            id: 3,
+            signal: VvcOrderSignal::PictureTiming(0),
+            reason: "VVC output interval violates FrVal"
+        })
+    ));
 }
 
 #[test]

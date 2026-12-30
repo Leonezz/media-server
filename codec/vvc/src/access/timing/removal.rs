@@ -169,6 +169,12 @@ pub struct VvcHrdTime {
     pub output: u64,
 }
 
+impl VvcHrdTime {
+    pub(crate) fn output_issue(self) -> Option<&'static str> {
+        (self.output < self.removal).then_some("VVC output precedes CPB removal")
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Counter {
     msb: u64,
@@ -299,7 +305,7 @@ pub(crate) struct OutputTime {
     pub(crate) origin: VvcAssemblyPosition,
     pub(crate) witnessed: bool,
     pub(crate) nal: usize,
-    time: VvcHrdTime,
+    pub(crate) stamp: VvcHrdTime,
     rate: Option<RemovalRate>,
 }
 
@@ -310,14 +316,14 @@ impl OutputTime {
         }
         // §C.3.3 (1611), §C.4 item 11. Hidden and discarded pictures
         // never enter the ordered output history.
-        let Some(ticks) = self.time.output.checked_sub(previous.time.output) else {
+        let Some(ticks) = self.stamp.output.checked_sub(previous.stamp.output) else {
             return Some("VVC DPB output time moves backwards");
         };
         previous.rate?.output_issue(
             self.rate?,
             ticks,
-            self.time.num_units_in_tick,
-            self.time.time_scale,
+            self.stamp.num_units_in_tick,
+            self.stamp.time_scale,
         )
     }
 }
@@ -356,22 +362,23 @@ impl VvcHrdClock {
         nal: usize,
     ) -> Result<Option<OutputTime>, (VvcCodecError, Option<usize>)> {
         let mut crossing = None;
-        let mut read = |this: &mut Self| this.observe_indexed(unit, |i| crossing = Some(i));
+        let mut read = |this: &Self| this.candidate(unit, |i| crossing = Some(i));
         let mut result = read(self);
         if matches!(result, Err(VvcCodecError::Unsupported { .. })) && self.0.take().is_some() {
             // A new BP may independently establish a supported schedule.
             result = read(self);
         }
         match result {
-            Ok(Some(time)) => {
-                let active = self.0.as_ref().expect("observed HRD time");
-                Ok(Some(OutputTime {
+            Ok(Some(active)) => {
+                let stamp = OutputTime {
                     origin: active.origin.clone(),
                     witnessed: active.witnessed,
                     nal,
-                    time,
+                    stamp: active.time,
                     rate: active.rate,
-                }))
+                };
+                self.0 = Some(active);
+                Ok(Some(stamp))
             }
             Ok(None) | Err(VvcCodecError::Unsupported { .. }) => Ok(None),
             Err(error) => Err((error, crossing)),
@@ -391,14 +398,22 @@ impl VvcHrdClock {
         unit: &VvcAccessUnit<T>,
         at: impl FnOnce(&T),
     ) -> VvcCodecResult<Option<VvcHrdTime>> {
-        self.observe_indexed(unit, |index| at(&unit.units()[index].1))
+        let Some(next) = self.candidate(unit, |index| at(&unit.units()[index].1))? else {
+            return Ok(None);
+        };
+        let time = next.time;
+        if let Some(reason) = time.output_issue() {
+            return Err(VvcCodecError::picture(reason));
+        }
+        self.0 = Some(next);
+        Ok(Some(time))
     }
 
-    fn observe_indexed<T>(
-        &mut self,
+    fn candidate<T>(
+        &self,
         unit: &VvcAccessUnit<T>,
         at: impl FnOnce(usize),
-    ) -> VvcCodecResult<Option<VvcHrdTime>> {
+    ) -> VvcCodecResult<Option<Active>> {
         let (signal, reference) = unit.hrd_signal();
         let active = self.0.as_ref();
         let period = match &signal.bp {
@@ -498,9 +513,6 @@ impl VvcHrdClock {
                 .and_then(|v| v.checked_add(period.offset))
                 .ok_or_else(clock_overflow)?,
         };
-        if time.output < time.removal {
-            return Err(VvcCodecError::picture("VVC output precedes CPB removal"));
-        }
         // Annex C requires an actual VCL at the selected opTid. An
         // assembler can restart at a BP, but its predecessor is then
         // unknown. Keep the clock's BP join semantics without inferring
@@ -538,7 +550,7 @@ impl VvcHrdClock {
                 ));
             }
         }
-        self.0 = Some(Active {
+        Ok(Some(Active {
             origin: adjacent.map_or_else(|| unit.position(), |a| a.origin.clone()),
             previous: unit.position(),
             layer,
@@ -549,8 +561,7 @@ impl VvcHrdClock {
             period: period.clone(),
             base,
             predictor,
-        });
-        Ok(Some(time))
+        }))
     }
 }
 
