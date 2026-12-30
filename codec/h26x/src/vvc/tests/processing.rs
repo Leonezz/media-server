@@ -142,6 +142,10 @@ fn processing_order_prefix_bits_alignment_and_epb_positions() {
     assert!(p.matches(&[0, 0, 1, 129]));
     assert!(!p.matches(&[0, 0, 1, 127]) && !p.matches(&[0, 0, 1]));
     let bit = node(&t, "prefixes[0].bits[16].po_sei_prefix_data_bit");
+    assert_eq!(
+        bit.desc.semantics.domain,
+        Some(wire_codec::ValueDomain::Contextual)
+    );
     assert_eq!(raw[11], 3);
     assert_eq!(bit.span.start, BitPos::new(12, 0));
     assert_eq!(t.node_at_bit(bit.span.start), BitHit::Node(bit.id));

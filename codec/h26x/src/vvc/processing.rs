@@ -166,8 +166,9 @@ pub struct VvcProcessingPrefix {
     /// Exact prefix length minus one, including partial octets.
     #[wire(domain = Numeric)]
     pub po_num_bits_in_prefix_indication_minus1: u8,
+    /// Each bit belongs to the prefix for the selected SEI payload type.
     /// Packed MSB first. Unused low bits are zero here.
-    #[wire(domain = Bytes)]
+    #[wire(domain = Contextual)]
     pub po_sei_prefix_data_bit: Box<[u8]>,
     // Derived while checking the bits above at their original cursor.
     #[wire(skip)]

@@ -93,7 +93,7 @@ pub struct VvcAiUsageEntry {
     #[wire(values=VvcAiRestriction)]
     pub aurr_restriction: VvcAiRestriction,
     /// Original mask including reserved values. Absent means all contexts.
-    #[wire(domain = Structure)]
+    #[wire(domain = Bitmask, reference(spec = media_standards::H274_V4, clause = "Table 36", role = value_table))]
     pub aurr_context: Option<VvcAiUsageContext>,
     /// Exclusion of NNPFC, NNPFA, GFV and GEFV processes for this entry.
     #[wire(domain = Flag)]

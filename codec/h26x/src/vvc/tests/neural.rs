@@ -383,12 +383,12 @@ fn neural_dynamic_extension_length_and_reserved_data_never_consume_the_model() {
             crate::VvcProcessingSuitability::Optimal
         );
         if n > 4 {
+            let reserved = node(&t, "chunks[0].nnpfc_reserved_metadata_extension");
             assert_eq!(
-                node(&t, "chunks[0].nnpfc_reserved_metadata_extension")
-                    .span
-                    .effective_bits,
-                (n as u32 - 4).min(64)
+                reserved.desc.semantics.domain,
+                Some(wire_codec::ValueDomain::Reserved)
             );
+            assert_eq!(reserved.span.effective_bits, (n as u32 - 4).min(64));
         }
         if n == 69 {
             check_prefix(210, &body, start as u16, true);

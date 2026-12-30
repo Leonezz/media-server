@@ -141,6 +141,10 @@ fn ai_usage_preserves_distinct_future_codes_before_interpretation() {
     assert_eq!(info.restrictions[1].aurr_restriction, Reserved(255));
     assert!(!t.ebsp_escapes.is_empty());
     let last = node(&t, "restrictions[255].aurr_context");
+    assert_eq!(
+        last.desc.semantics.domain,
+        Some(wire_codec::ValueDomain::Bitmask)
+    );
     assert_eq!(last.span.effective_bits, 16);
     assert_eq!(t.node_at_bit(last.span.start), BitHit::Node(last.id));
     let zero = request(&valid(Prefix, &[225, 4, 0x64, 0x80, 0, 0x60, 128]).0);

@@ -118,8 +118,8 @@ pub struct VvcNeuralMetadata {
     /// Suitability for machine analysis.
     #[wire(values=Suitability)]
     pub nnpfc_for_machine_analysis_idc: Suitability,
-    /// Bit length of ignored reserved data. Its original bits remain in the NAL.
-    #[wire(domain = Numeric)]
+    /// Reserved extension bits in bitstream order. Only their length is retained here.
+    #[wire(domain = Reserved)]
     pub nnpfc_reserved_metadata_extension: u16,
 }
 
