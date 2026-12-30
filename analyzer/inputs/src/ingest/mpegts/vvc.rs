@@ -511,7 +511,11 @@ impl VvcIndex {
                 && draft.frames[id.0 as usize].track_id == track
         });
         let assembly = &mut draft.container_configs.video_assembly;
-        assembly.bind_vvc_timing(logical.iter().copied(), |i| unit.timing(i));
+        assembly.bind_vvc_sei(
+            logical.iter().copied(),
+            |i| unit.timing(i),
+            |i| unit.face_video_context(i),
+        );
         let order = assembly.bind_vvc_origins(&mut self.origins, unit, |i| logical[i]);
         register_track(draft, track);
         let caps = draft

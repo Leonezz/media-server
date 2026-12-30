@@ -3,7 +3,8 @@
 
 use super::{VvcPictureMetadata, VvcSeiSource};
 use codec_vvc::access::{
-    VvcNeuralUpdate, VvcProcessingUpdate, VvcSignedContentUpdate, VvcTextDescriptionUpdate,
+    VvcFaceVideoUpdate, VvcNeuralUpdate, VvcProcessingUpdate, VvcSignedContentUpdate,
+    VvcTextDescriptionUpdate,
 };
 use std::sync::Arc;
 
@@ -17,6 +18,7 @@ pub struct VvcSeiUpdate<T> {
 
 pub type VvcTextUpdate = VvcSeiUpdate<VvcTextDescriptionUpdate>;
 pub type VvcProcessingDeclaration = VvcSeiUpdate<VvcProcessingUpdate>;
+pub type VvcFaceDeclaration = VvcSeiUpdate<VvcFaceVideoUpdate>;
 pub type VvcSignedDeclaration = VvcSeiUpdate<VvcSignedContentUpdate>;
 pub type VvcNeuralDeclaration = VvcSeiUpdate<VvcNeuralUpdate>;
 
@@ -26,6 +28,7 @@ pub(in crate::ingest::elementary) struct Updates {
     processing: Box<[VvcProcessingDeclaration]>,
     neural: Box<[VvcNeuralDeclaration]>,
     signed: Box<[VvcSignedDeclaration]>,
+    face: Box<[VvcFaceDeclaration]>,
 }
 
 impl Updates {
@@ -34,6 +37,7 @@ impl Updates {
         processing: impl Iterator<Item = VvcProcessingUpdate>,
         neural: impl Iterator<Item = VvcNeuralUpdate>,
         signed: impl Iterator<Item = VvcSignedContentUpdate>,
+        face: impl Iterator<Item = VvcFaceVideoUpdate>,
         origin: impl Fn((usize, u32)) -> Option<VvcSeiSource>,
     ) -> Option<Arc<Self>> {
         fn annotated<T>(
@@ -54,7 +58,13 @@ impl Updates {
         let processing = annotated(processing, &origin, |d| (d.nal, d.rbsp_offset));
         let neural = annotated(neural, &origin, |d| (d.nal, d.rbsp_offset));
         let signed = annotated(signed, &origin, |d| (d.nal, d.rbsp_offset));
-        if text.is_empty() && processing.is_empty() && neural.is_empty() && signed.is_empty() {
+        let face = annotated(face, &origin, |d| (d.nal, d.rbsp_offset));
+        if text.is_empty()
+            && processing.is_empty()
+            && neural.is_empty()
+            && signed.is_empty()
+            && face.is_empty()
+        {
             return None;
         }
         Some(Arc::new(Self {
@@ -62,6 +72,7 @@ impl Updates {
             processing,
             neural,
             signed,
+            face,
         }))
     }
 
@@ -74,11 +85,26 @@ impl Updates {
                 selected;
         }
     }
-}
 
-impl VvcTextUpdate {
-    pub(super) fn position(&self) -> (usize, u32) {
-        (self.declaration.nal, self.declaration.rbsp_offset)
+    /// The message location belongs to the selected AU. Its payload
+    /// may have been promoted out of a physical nesting envelope.
+    pub(super) fn source(&self, nal: usize, offset: u32) -> Option<VvcSeiSource> {
+        fn at<T>(
+            items: &[VvcSeiUpdate<T>],
+            target: (usize, u32),
+            position: impl Fn(&T) -> (usize, u32),
+        ) -> Option<VvcSeiSource> {
+            let index = items
+                .binary_search_by_key(&target, |u| position(&u.declaration))
+                .ok()?;
+            items[index].source
+        }
+        let key = (nal, offset);
+        at(&self.text, key, |d| (d.nal, d.rbsp_offset))
+            .or_else(|| at(&self.neural, key, |d| (d.nal, d.rbsp_offset)))
+            .or_else(|| at(&self.face, key, |d| (d.nal, d.rbsp_offset)))
+            .or_else(|| at(&self.processing, key, |d| (d.nal, d.rbsp_offset)))
+            .or_else(|| at(&self.signed, key, |d| (d.nal, d.rbsp_offset)))
     }
 }
 
@@ -98,7 +124,6 @@ impl VvcPictureMetadata {
         self.updates.as_ref().map_or(&[], |g| &g.processing)
     }
 
-    /// Filter characteristics, activations and cancellations in physical NAL order.
     /// Physical DSCI, DSCS and DSCV declarations. No signature validation is performed.
     pub fn signed_content_updates(&self) -> &[VvcSignedDeclaration] {
         self.updates.as_ref().map_or(&[], |g| &g.signed)
@@ -108,6 +133,17 @@ impl VvcPictureMetadata {
         self.selected_updates.as_ref().map_or(&[], |g| &g.signed)
     }
 
+    /// GFV and GEFV suffix messages as recorded, including ignored declarations.
+    pub fn face_video_updates(&self) -> &[VvcFaceDeclaration] {
+        self.updates.as_ref().map_or(&[], |g| &g.face)
+    }
+
+    /// Surviving declarations, with prediction sources in decoding order.
+    pub fn selected_face_video_updates(&self) -> &[VvcFaceDeclaration] {
+        self.selected_updates.as_ref().map_or(&[], |g| &g.face)
+    }
+
+    /// Filter characteristics, activations and cancellations in physical NAL order.
     pub fn neural_updates(&self) -> &[VvcNeuralDeclaration] {
         self.updates.as_ref().map_or(&[], |g| &g.neural)
     }

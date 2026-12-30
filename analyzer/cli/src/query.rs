@@ -9,12 +9,14 @@ use analyzer_core::{
 use analyzer_inputs::ingest::elementary::{
     FrameSyntax, VvcAlphaSampleEnd, VvcAlphaState, VvcAnnotation, VvcColourTransform,
     VvcColourTransformState, VvcColourVolumeStatus, VvcConstituentFrame, VvcDisplayState,
-    VvcFilmGrainState, VvcMaskState, VvcNeuralDeclaration, VvcNeuralEntry, VvcNeuralFilterState,
-    VvcNeuralRelease, VvcNeuralUpdateKind, VvcOrigin, VvcPictureMetadata, VvcPresentation,
-    VvcProcessingDeclaration, VvcProcessingUpdateKind, VvcProjection, VvcRegionsState,
-    VvcSeiSource, VvcSequenceMetadata, VvcSignedContentAssociation, VvcSignedContentIgnore,
-    VvcSignedContentSignal, VvcSignedDeclaration, VvcTextDescriptionState, VvcTextOperation,
-    VvcTextPurpose, VvcTextRelease, VvcTextUpdate, assemblies,
+    VvcFaceDeclaration, VvcFaceInstance, VvcFacePrediction, VvcFaceRelease,
+    VvcFaceVideoAssociation, VvcFaceVideoRole, VvcFaceVideoSignal, VvcFilmGrainState, VvcMaskState,
+    VvcNeuralDeclaration, VvcNeuralEntry, VvcNeuralFilterState, VvcNeuralMode, VvcNeuralRelease,
+    VvcNeuralUpdateKind, VvcOrigin, VvcPictureMetadata, VvcPresentation, VvcProcessingDeclaration,
+    VvcProcessingUpdateKind, VvcProjection, VvcRegionsState, VvcSeiSource, VvcSequenceMetadata,
+    VvcSignedContentAssociation, VvcSignedContentIgnore, VvcSignedContentSignal,
+    VvcSignedDeclaration, VvcTextDescriptionState, VvcTextOperation, VvcTextPurpose,
+    VvcTextRelease, VvcTextUpdate, assemblies,
 };
 use analyzer_inputs::ingest::mp4::Mp4Av2Plane;
 use analyzer_inputs::{
@@ -60,6 +62,8 @@ pub enum Entity {
     ProcessingOrders,
     /// VVC neural post-filter declarations and effective target IDs. No model execution.
     NeuralFilters,
+    /// VVC generative face video declarations and output associations. No model execution.
+    FaceVideo,
     /// VVC signed content declarations by producer picture. Does not verify signatures.
     SignedContent,
     Gops,
@@ -262,6 +266,7 @@ impl Plan<'_> {
                     | Entity::TextDescriptions
                     | Entity::ProcessingOrders
                     | Entity::NeuralFilters
+                    | Entity::FaceVideo
                     | Entity::SignedContent
             ) {
                 let track = q.selection.track.or_else(|| {
@@ -481,7 +486,7 @@ impl Plan<'_> {
                 let raw = f.kind == FrameKind::Config && updates.peek().is_none();
                 updates.chain(raw.then(|| json!({"record":f.id,"track":f.track_id,"unit_ids":f.sub_units})))
             })),
-            Entity::Annotations | Entity::TextDescriptions | Entity::ProcessingOrders | Entity::NeuralFilters | Entity::SignedContent => {
+            Entity::Annotations | Entity::TextDescriptions | Entity::ProcessingOrders | Entity::NeuralFilters | Entity::FaceVideo | Entity::SignedContent => {
                 let index = assemblies(s);
                 // Filter by the producer, even for an implicit release. Only
                 // expand the selected page into owned JSON values.
@@ -507,6 +512,12 @@ impl Plan<'_> {
                         (count, items.map(move |item|(p,a,item)))
                     });
                     page.collect_grouped(groups, |(p,a,item)| identify(neural_row(s,item), p, a))
+                } else if q.entity == Entity::FaceVideo {
+                    let groups = rows.map(|(p,a,m)| {
+                        let (count, items) = face_rows(m);
+                        (count, items.map(move |item|(p,a,item)))
+                    });
+                    page.collect_grouped(groups, |(p,a,item)| identify(face_row(s,item), p, a))
                 } else if q.entity == Entity::SignedContent {
                     let groups = rows.map(|(p,a,m)| {
                         let (count, items) = declaration_rows(m.signed_content_updates(), m.selected_signed_content_updates());
@@ -1113,6 +1124,104 @@ fn processing_row(s: &AnalysisSession, view: &str, update: &VvcProcessingDeclara
     row
 }
 
+// H.274 §8.36. Layout prediction uses decoding order. Associations with
+// a released base, fusion picture and translator use output order.
+enum FaceRow<'a> {
+    Local(&'static str, &'a VvcFaceDeclaration),
+    Effective(&'a VvcFaceInstance),
+    Omitted(usize),
+}
+
+fn face_rows(m: &VvcPictureMetadata) -> (usize, impl Iterator<Item = FaceRow<'_>>) {
+    let (count, declarations) =
+        declaration_rows(m.face_video_updates(), m.selected_face_video_updates());
+    let (instances, omitted) = match m.face_video() {
+        Some(VvcFaceRelease::Available(view)) => (view.as_ref(), None),
+        Some(VvcFaceRelease::Omitted { count }) => (&[][..], Some(FaceRow::Omitted(*count))),
+        None => (&[][..], None),
+    };
+    let len = count + instances.len() + usize::from(omitted.is_some());
+    let rows = declarations
+        .map(|(view, d)| FaceRow::Local(view, d))
+        .chain(instances.iter().map(FaceRow::Effective))
+        .chain(omitted);
+    (len, rows)
+}
+
+fn face_row(s: &AnalysisSession, item: FaceRow<'_>) -> Value {
+    let source = |value: Option<VvcSeiSource>| value.map(|src| vvc_sei_source(s, src));
+    match item {
+        FaceRow::Local(view, update) => {
+            let d = update.declaration;
+            let mode = |network: VvcNeuralMode| match network {
+                VvcNeuralMode::Inline => json!({"mode":"inline"}),
+                VvcNeuralMode::Uri => json!({"mode":"uri"}),
+                VvcNeuralMode::Reserved(code) => json!({"mode":"reserved","code":code}),
+            };
+            let prediction = |kind: VvcFacePrediction| match kind {
+                VvcFacePrediction::Keypoints => "keypoints",
+                VvcFacePrediction::Matrices => "matrices",
+                VvcFacePrediction::EnhancementMatrices => "enhancement_matrices",
+            };
+            let mut row = match d.signal {
+                VvcFaceVideoSignal::Face {
+                    id,
+                    count,
+                    base,
+                    fusion,
+                    network,
+                    chroma_key,
+                    prediction: layout,
+                } => json!({"kind":"gfv","gfv_id":id,"gfv_cnt":count,"base":base,"fusion":fusion,
+                       "network":network.map(mode),"chroma_key":chroma_key,"prediction":layout.map(prediction)}),
+                VvcFaceVideoSignal::Enhancement {
+                    id,
+                    face_id,
+                    count,
+                    base,
+                    network,
+                    prediction: layout,
+                    pupil_max,
+                } => {
+                    json!({"kind":"gefv","gefv_id":id,"gfv_id":face_id,"gfv_cnt":count,"base":base,
+                       "network":network.map(mode),"prediction":layout.map(prediction),"pupil_max":pupil_max})
+                }
+                VvcFaceVideoSignal::InvalidFace => json!({"kind":"invalid_gfv"}),
+                VvcFaceVideoSignal::InvalidEnhancement => json!({"kind":"invalid_gefv"}),
+            };
+            row["association"] = match d.association {
+                VvcFaceVideoAssociation::Face => json!({"state":"face"}),
+                VvcFaceVideoAssociation::Associated { nal, rbsp_offset } => {
+                    json!({"state":"associated", "nal_index":nal,"rbsp_byte":rbsp_offset})
+                }
+                VvcFaceVideoAssociation::MissingFace => json!({"state":"missing_face"}),
+                VvcFaceVideoAssociation::Ignored => json!({"state":"ignored"}),
+                VvcFaceVideoAssociation::Unknown => json!({"state":"unknown"}),
+            };
+            row["decoding_base"] = json!(d.base.map(|base| json!({
+                "aus_ago":base.aus_ago,"nal_index":base.nal,"rbsp_byte":base.rbsp_offset
+            })));
+            row["view"] = view.into();
+            row["nal_index"] = d.nal.into();
+            row["rbsp_byte"] = d.rbsp_offset.into();
+            row["source"] = json!(source(update.source));
+            row
+        }
+        FaceRow::Effective(e) => {
+            let role = match e.role {
+                VvcFaceVideoRole::Base => "base",
+                VvcFaceVideoRole::Fusion => "fusion",
+                VvcFaceVideoRole::Driving => "driving",
+                VvcFaceVideoRole::Unknown => "unknown",
+            };
+            json!({"kind":"effective","gfv_id":e.gfv_id,"gfv_cnt":e.gfv_cnt,"role":role,
+                "source":source(e.source),"base_source":source(e.base),
+                "fusion_source":source(e.fusion),"translator_source":source(e.translator)})
+        }
+        FaceRow::Omitted(count) => json!({"kind":"history","state":"omitted","count":count}),
+    }
+}
+
 // H.274 §8.28. A declaration can precede the released picture or
 // arrive in a later AU. Resolve its original source only for the requested page.
 enum NeuralRow<'a> {
@@ -1175,7 +1284,7 @@ fn neural_row(s: &AnalysisSession, item: NeuralRow<'_>) -> Value {
         NeuralRow::Effective(entry) => {
             let source = |src| {
                 assemblies(s)
-                    .and_then(|index| index.vvc_neural_source(src))
+                    .and_then(|index| index.vvc_message_source(src))
                     .map(|src| vvc_sei_source(s, src))
             };
             let mut row = match entry.state {
@@ -1268,7 +1377,7 @@ fn text_row(s: &AnalysisSession, m: &VvcPictureMetadata, item: TextRow<'_>) -> V
             row["text_id"] = id.into();
             row["source"] = json!(
                 assemblies(s)
-                    .and_then(|i| i.vvc_text_source(&entry))
+                    .and_then(|i| i.vvc_message_source(entry.source))
                     .map(|src| vvc_sei_source(s, src))
             );
             row
@@ -1311,6 +1420,15 @@ fn vvc_imaging_fields(
     }
     if !metadata.signed_content_updates().is_empty() {
         row["vvc_signed_content_updates"] = metadata.signed_content_updates().len().into();
+    }
+    if !metadata.face_video_updates().is_empty() {
+        row["vvc_face_video_updates"] = metadata.face_video_updates().len().into();
+    }
+    if let Some(face) = metadata.face_video() {
+        row["vvc_face_video"] = match face {
+            VvcFaceRelease::Available(view) => json!({"count":view.len(),"omitted":false}),
+            VvcFaceRelease::Omitted { count } => json!({"count":count,"omitted":true}),
+        };
     }
     if !metadata.neural_updates().is_empty() {
         row["vvc_neural_updates"] = metadata.neural_updates().len().into();

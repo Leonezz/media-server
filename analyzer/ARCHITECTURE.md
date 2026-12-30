@@ -607,6 +607,13 @@ configuration. A citation alone says nothing about which checks ran.
   gives the AU distance to its initialization. Missing context and a changed
   verification scope after extraction leave the association unknown. No
   credential lookup or signature verification runs during analysis.
+- **VVC face video.** `query face-video` reports GFV and GEFV instances
+  (H.274 §8.36) in physical and selected pictures. SEI inspection reuses the
+  predictor layout bound at the original NAL in decoding order. At release
+  the DPB supplies the base, fusion and translator references in output order.
+  Each emitted instance resolves to original NAL and RBSP coordinates. The
+  history budget admits all instances for one picture together or retains
+  only their count. No network is fetched and no picture is synthesized.
 - **VVC neural post-filters.** `query neural-filters` links physical and
   selected 210 and 211 messages to each picture's effective declarations.
   Decoding order selects the first base and the most recent pre-VCL update.

@@ -7,7 +7,7 @@ pub use super::parameters::rtp::{RtpParameterRecord, RtpParameterSource, RtpReco
 pub use super::parameters::{ParameterActivation, ParameterDeclaration, ParameterKind};
 use super::parameters::{ParameterChange, ParameterSnapshot, ParameterTimeline, VideoParameters};
 use crate::index::{BuiltinSession, parameters::ParameterQuery};
-use crate::ingest::elementary::{VvcNeuralSource, VvcSeiSource};
+use crate::ingest::elementary::{VvcMessageReference, VvcSeiSource};
 use crate::{
     AnalysisSession, ByteSource, CodecKind, FrameId, MediaFrame, SnapshotVec, SubUnit, SubUnitId,
     SubUnitKind, TrackId,
@@ -291,7 +291,7 @@ impl VvcReferenceIndex {
         signal: Option<(VvcPictureId, VvcOrderSignal)>,
         error: codec_vvc::VvcCodecError,
         origin: impl FnOnce(usize) -> SubUnitId,
-        neural: impl FnOnce(VvcNeuralSource) -> Option<VvcSeiSource>,
+        resolve: impl FnOnce(VvcMessageReference) -> Option<VvcSeiSource>,
     ) -> VvcOrderFailure {
         let mut source = None;
         let (summary, context) = if let Some((id, VvcOrderSignal::DependentRap(nal))) = signal {
@@ -411,24 +411,41 @@ impl VvcReferenceIndex {
                     nal_index = nal
                 ),
             )
-        } else if let Some((id, VvcOrderSignal::NeuralFilter { nal, rbsp_offset })) = signal
-            && let Some(message) = neural(VvcNeuralSource {
+        } else if let Some((
+            id,
+            kind @ (VvcOrderSignal::NeuralFilter { nal, rbsp_offset }
+            | VvcOrderSignal::FaceVideo { nal, rbsp_offset }),
+        )) = signal
+            && let Some(message) = resolve(VvcMessageReference {
                 id,
                 nal,
                 rbsp_offset,
             })
         {
             source = Some(message.unit);
-            (
-                "Inconsistent VVC neural filter activation in output order",
-                yams_diagnostics::frame!(
-                    "references.vvc_neural_filter",
-                    frame_id = id.frame.0,
-                    unit_id = message.unit.0,
-                    rbsp_byte = message.rbsp_byte,
-                    nal_index = nal
-                ),
-            )
+            if matches!(kind, VvcOrderSignal::FaceVideo { .. }) {
+                (
+                    "Inconsistent VVC generative face video declaration in output order",
+                    yams_diagnostics::frame!(
+                        "references.vvc_face_video",
+                        frame_id = id.frame.0,
+                        unit_id = message.unit.0,
+                        rbsp_byte = message.rbsp_byte,
+                        nal_index = nal
+                    ),
+                )
+            } else {
+                (
+                    "Inconsistent VVC neural filter activation in output order",
+                    yams_diagnostics::frame!(
+                        "references.vvc_neural_filter",
+                        frame_id = id.frame.0,
+                        unit_id = message.unit.0,
+                        rbsp_byte = message.rbsp_byte,
+                        nal_index = nal
+                    ),
+                )
+            }
         } else if let [id] = ids {
             (
                 "Missing or inconsistent VVC picture references",
@@ -666,7 +683,7 @@ impl VvcReferenceTracker {
         id: VvcPictureId,
         has_parameters: bool,
         origin: impl Fn(usize) -> SubUnitId,
-        neural: impl FnOnce(VvcNeuralSource) -> Option<VvcSeiSource>,
+        resolve: impl FnOnce(VvcMessageReference) -> Option<VvcSeiSource>,
     ) -> Result<VvcOutputBatch<VvcPictureId>, VvcOrderFailure> {
         let mut signal = None;
         let batch = self
@@ -674,7 +691,7 @@ impl VvcReferenceTracker {
             .observe_tracked(au, id, |id, sei| signal = Some((id, sei)))
             .map_err(|error| {
                 *self = Self::default();
-                index.reject_order(&[id], signal, error, &origin, neural)
+                index.reject_order(&[id], signal, error, &origin, resolve)
             })?;
         self.advance_restart(au, id.frame, &batch, has_parameters);
         let dpb = vvc_transition(
@@ -747,7 +764,7 @@ impl VvcLayeredReferenceTracker {
         index: &mut VvcReferenceIndex,
         au: &VvcLayeredAccessUnit<SubUnitId>,
         ids: &[VvcPictureId],
-        neural: impl FnOnce(VvcNeuralSource) -> Option<VvcSeiSource>,
+        resolve: impl FnOnce(VvcMessageReference) -> Option<VvcSeiSource>,
     ) -> Result<VvcLayeredObservation, VvcOrderFailure> {
         if self.position.as_ref().is_some_and(|p| !au.follows(p)) {
             *self = Self::default();
@@ -758,7 +775,7 @@ impl VvcLayeredReferenceTracker {
             .observe_au_tracked(au, ids, |id, sei| signal = Some((id, sei)))
             .map_err(|error| {
                 *self = Self::default();
-                index.reject_order(ids, signal, error, |nal| au.units()[nal].1, neural)
+                index.reject_order(ids, signal, error, |nal| au.units()[nal].1, resolve)
             })?;
         self.position = Some(au.position());
         // The caller has already bound every active set to its physical

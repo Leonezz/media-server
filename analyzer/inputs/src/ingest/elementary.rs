@@ -16,7 +16,8 @@ use codec_av2::{
 };
 use codec_vvc::{
     VvcAccessUnit, VvcAccessUnitAssembler, VvcAnnexB, VvcApsType, VvcAssemblyPosition, VvcConfig,
-    VvcNalUnit, VvcNaluType, VvcRandomAccess, VvcSyntax, access::VvcTimingContext,
+    VvcNalUnit, VvcNaluType, VvcRandomAccess, VvcSyntax,
+    access::{VvcFaceVideoContext, VvcNalContext, VvcTimingContext},
     output::VvcPictureOutput,
 };
 use wire_codec::{
@@ -34,23 +35,24 @@ mod vvc_metadata;
 mod vvc_projection;
 pub use av2_metadata::{Av2FrameMetadata, Av2MetadataOrigin};
 pub use codec_h26x::{
-    VvcConstituentFrame, VvcSignedContentIgnore, VvcSignedContentSignal, VvcTextOperation,
-    VvcTextPurpose,
+    VvcConstituentFrame, VvcFacePrediction, VvcFaceVideoSignal, VvcNeuralMode,
+    VvcSignedContentIgnore, VvcSignedContentSignal, VvcTextOperation, VvcTextPurpose,
 };
 pub use codec_vvc::access::{VvcColourTransformState, VvcColourVolumeStatus};
 pub use codec_vvc::access::{
-    VvcNeuralUpdateKind, VvcProcessingUpdateKind, VvcSignedContentAssociation,
+    VvcFaceVideoAssociation, VvcNeuralUpdateKind, VvcProcessingUpdateKind,
+    VvcSignedContentAssociation,
 };
 pub use codec_vvc::output::{
-    VvcAlphaSampleEnd, VvcAlphaState, VvcDisplayState, VvcFilmGrainState, VvcMaskState,
-    VvcNeuralFilterState, VvcRegionsState, VvcTextDescriptionState,
+    VvcAlphaSampleEnd, VvcAlphaState, VvcDisplayState, VvcFaceVideoRole, VvcFilmGrainState,
+    VvcMaskState, VvcNeuralFilterState, VvcRegionsState, VvcTextDescriptionState,
 };
 pub use vvc_metadata::{
     VvcAlphaLifetime, VvcAnnotation, VvcAnnotationSources, VvcColourTransform, VvcDepth,
-    VvcNeuralDeclaration, VvcNeuralEntry, VvcNeuralRelease, VvcNeuralSource,
-    VvcOmnidirectionalPresentation, VvcOptimization, VvcPacking, VvcPictureMetadata,
-    VvcPresentation, VvcProcessingDeclaration, VvcSeiSource, VvcSequenceMetadata,
-    VvcSignedDeclaration, VvcTextRelease, VvcTextUpdate, VvcVuiAspectRatio,
+    VvcFaceDeclaration, VvcFaceInstance, VvcFaceRelease, VvcMessageReference, VvcNeuralDeclaration,
+    VvcNeuralEntry, VvcNeuralRelease, VvcOmnidirectionalPresentation, VvcOptimization, VvcPacking,
+    VvcPictureMetadata, VvcPresentation, VvcProcessingDeclaration, VvcSeiSource,
+    VvcSequenceMetadata, VvcSignedDeclaration, VvcTextRelease, VvcTextUpdate, VvcVuiAspectRatio,
 };
 pub use vvc_projection::VvcProjection;
 
@@ -196,6 +198,14 @@ impl FrameAssembly {
     }
 }
 
+// The two layouts belong to disjoint NAL types. Retain only a shared
+// layout for a NAL that actually needed its declaring AU to inspect it.
+#[derive(Debug, Clone)]
+enum VvcSeiContext {
+    Timing(VvcTimingContext),
+    FaceVideo(VvcFaceVideoContext),
+}
+
 /// Only identifiers and syntax decisions survive ingestion, except for
 /// negotiated parameter sets which have no physical NAL in the recording.
 #[derive(Debug, Clone, Default)]
@@ -223,7 +233,7 @@ pub struct AssemblyIndex {
     // Only changed or excluded physical units need a selection decision.
     // Rewrites keep the recipe, never a second copy of the media.
     vvc_projection: imbl::HashMap<SubUnitId, VvcProjection>,
-    vvc_timing: imbl::HashMap<SubUnitId, VvcTimingContext>,
+    vvc_sei: imbl::HashMap<SubUnitId, VvcSeiContext>,
     requested_vvc_operating_point: Option<crate::VvcOperatingPoint>,
     // A malformed AU start has no committed FrameAssembly to recover later.
     vvc_missing_zero: imbl::HashSet<FrameId>,
@@ -429,22 +439,28 @@ impl AssemblyIndex {
         self.vvc_projection.get(&unit).copied().unwrap_or_default()
     }
 
-    pub(crate) fn vvc_timing(&self, unit: SubUnitId) -> Option<&VvcTimingContext> {
-        self.vvc_timing.get(&unit)
+    pub(crate) fn vvc_sei(&self, unit: SubUnitId) -> Option<VvcNalContext<'_>> {
+        Some(match self.vvc_sei.get(&unit)? {
+            VvcSeiContext::Timing(layout) => VvcNalContext::Timing(layout),
+            VvcSeiContext::FaceVideo(layout) => VvcNalContext::FaceVideo(layout),
+        })
     }
 
     // Bind only the input NALs. OLS extraction may rewrite scalable nesting
     // and move the payload within the RBSP, even if its value is unchanged.
-    pub(crate) fn bind_vvc_timing<'a>(
+    pub(crate) fn bind_vvc_sei<'a>(
         &mut self,
         units: impl Iterator<Item = SubUnitId>,
-        context: impl Fn(usize) -> Option<&'a VvcTimingContext>,
+        timing: impl Fn(usize) -> Option<&'a VvcTimingContext>,
+        face: impl Fn(usize) -> Option<&'a VvcFaceVideoContext>,
     ) {
-        self.vvc_timing.extend(
-            units
-                .enumerate()
-                .filter_map(|(i, id)| context(i).map(|timing| (id, timing.clone()))),
-        );
+        self.vvc_sei.extend(units.enumerate().filter_map(|(i, id)| {
+            let layout = timing(i)
+                .cloned()
+                .map(VvcSeiContext::Timing)
+                .or_else(|| face(i).cloned().map(VvcSeiContext::FaceVideo))?;
+            Some((id, layout))
+        }));
     }
 
     pub(crate) fn vvc_discarded(&self, unit: SubUnitId) -> bool {
@@ -821,7 +837,7 @@ impl AssemblyIndex {
             id,
             has_parameters,
             &origin,
-            |source| vvc_metadata::history::neural_source(&self.frames, source),
+            |source| vvc_metadata::history::message_source(&self.frames, source),
         );
         let start = self.vvc_references.replay_start(id.frame);
         if start == Some(id.frame)
@@ -890,7 +906,7 @@ impl AssemblyIndex {
             pending.retire(*last);
         }
         let observation = tracker.observe(&mut self.vvc_references, au, &ids, |source| {
-            vvc_metadata::history::neural_source(&self.frames, source)
+            vvc_metadata::history::message_source(&self.frames, source)
         })?;
         for (index, result) in frames.zip(observation.batches) {
             self.frames[index].reconstruction_supported =
@@ -1004,6 +1020,7 @@ impl AssemblyIndex {
         for view in batch.neural_filters {
             self.release_neural(view);
         }
+        self.release_faces(&batch.face_video);
         for change in batch.vui_colour_changes {
             self.update_vvc_modality(change.id, |m| m.pending_ignore_vui_colour = change.ignore);
         }
@@ -2174,10 +2191,11 @@ fn missing_vvc_zero(draft: &mut IngestDraft, id: SubUnitId) {
 fn commit_vvc(draft: &mut IngestDraft, au: VvcAccessUnit<SubUnitId>, origins: &mut VvcOrigins) {
     let units = au.units();
     let group = units[0].1.0 as usize..units[units.len() - 1].1.0 as usize + 1;
-    draft
-        .container_configs
-        .video_assembly
-        .bind_vvc_timing(units.iter().map(|u| u.1), |i| au.timing(i));
+    draft.container_configs.video_assembly.bind_vvc_sei(
+        units.iter().map(|u| u.1),
+        |i| au.timing(i),
+        |i| au.face_video_context(i),
+    );
     commit_vvc_group(draft, au, group, origins);
 }
 

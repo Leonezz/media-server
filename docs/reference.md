@@ -789,6 +789,8 @@ AV2 长度前缀完整但值为零时，只标记该前缀损坏并继续检查�
 
 **签名声明。** `yams-probe query signed-content input.vvc` 按生产图片列出初始化（DSCI，220）、子流选择（DSCS，221）与验证消息（DSCV，222）。`view` 区分物理和选层记录，`source` 指回原始 NAL 与 RBSP 字节。关联为 `declared` 时，`aus_ago` 表示本次初始化距当前 AU 的解码顺序间隔。缺少上下文或选层改变验证范围时标为 `unknown`，忽略的声明标为 `ignored`。签名长度为字节数。查询只报告码流声明，`signature_checked` 固定为 `false`，不访问密钥地址，也不能证明视频真实性。
 
+**生成式人脸视频。** `yams-probe query face-video input.vvc` 按生产画面列出 GFV（223）和增强消息 GEFV（224）。`source` 指回原始 NAL 和逻辑 RBSP 字节，`association` 说明增强消息能否与同一图片单元的 GFV 配对。检查预测字段时看 `decoding_base`，其中 `aus_ago` 按解码顺序计数。检查显示效果所需的声明时看 `kind=effective`，`base_source`、`fusion_source` 和 `translator_source` 按显示顺序确定。重排可能使它们指向解码顺序中更晚的记录。相同实例的重复声明各有来源，生效时只计一次。历史预算不足时返回 `kind=history`、`state=omitted` 和实例数。查询不输出网络地址或模型数据，也不生成画面。
+
 **神经网络后处理滤镜。** 用 `yams-probe query neural-filters input.vvc` 查看滤镜特性（NNPFC，类型 210）、激活和取消（NNPFA，类型 211）。`view` 区分原始声明和选层结果，`source` 保留原始 NAL 与 RBSP 偏移。只检查一个生产记录时可加 `--record N`。分析器不下载模型，也不执行滤镜。
 
 - `target_known` 表示按解码顺序能为整幅图确定声明。激活更新时，目标取自首个 VCL 之前的最近一次更新。重复的基础声明不会改变首次声明的适用起点。

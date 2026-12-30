@@ -3,10 +3,14 @@
 
 pub(super) mod history;
 mod updates;
-pub use history::{VvcNeuralEntry, VvcNeuralRelease, VvcNeuralSource, VvcTextRelease};
+pub use history::{
+    VvcFaceInstance, VvcFaceRelease, VvcMessageReference, VvcNeuralEntry, VvcNeuralRelease,
+    VvcTextRelease,
+};
 pub(super) use updates::Updates;
 pub use updates::{
-    VvcNeuralDeclaration, VvcProcessingDeclaration, VvcSignedDeclaration, VvcTextUpdate,
+    VvcFaceDeclaration, VvcNeuralDeclaration, VvcProcessingDeclaration, VvcSignedDeclaration,
+    VvcTextUpdate,
 };
 
 use super::{
@@ -293,6 +297,7 @@ pub struct VvcPictureMetadata {
     selected_updates: Option<Arc<Updates>>,
     text: Option<Box<VvcTextRelease>>,
     neural: Option<Box<VvcNeuralRelease>>,
+    face: Option<Box<VvcFaceRelease>>,
     pub source_picture_timing:
         Option<Box<VvcPresentation<VvcDisplayState<codec_h26x::VvcSourcePictureTiming>>>>,
     /// Eligibility of the local message, refined when the picture is released.
@@ -715,6 +720,7 @@ impl History {
                         au.processing_updates(layer),
                         au.neural_updates(layer),
                         au.signed_content_updates(layer),
+                        au.face_video_updates(layer),
                         |at| Some(origin(at)),
                     ),
                 )
@@ -846,6 +852,7 @@ impl Sources {
                         au.processing_updates(),
                         au.neural_updates(),
                         au.signed_content_updates(),
+                        au.face_video_updates(),
                         source,
                     ),
                     source,
@@ -883,6 +890,7 @@ impl Sources {
                         au.processing_updates(),
                         au.neural_updates(),
                         au.signed_content_updates(),
+                        au.face_video_updates(),
                         |at| Some(origin(at)),
                     ),
                 )

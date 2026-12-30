@@ -194,10 +194,11 @@ impl<'a> Projection<'a> {
             self.history.clear();
             return Ok(());
         }
-        draft
-            .container_configs
-            .video_assembly
-            .bind_vvc_timing(group.iter().map(|u| u.1), |i| physical.timing(i));
+        draft.container_configs.video_assembly.bind_vvc_sei(
+            group.iter().map(|u| u.1),
+            |i| physical.timing(i),
+            |i| physical.face_video_context(i),
+        );
         // The physical splitter accepted these declarations independently
         // of whether this AU can be selected for reconstruction.
         let snapshots = self.metadata.physical(&physical);
@@ -424,6 +425,7 @@ impl Layered {
                     pu.processing_updates(),
                     pu.neural_updates(),
                     pu.signed_content_updates(),
+                    pu.face_video_updates(),
                     origin,
                 ),
                 origin,

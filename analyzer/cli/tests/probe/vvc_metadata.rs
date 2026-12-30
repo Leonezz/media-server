@@ -1680,16 +1680,16 @@ mod neural_fixture;
 
 // Keep the VTM slices and decoded picture hashes. Change only the filter
 // declarations on POC 0, 2 and 1 and append an explicit end of bitstream.
-fn neural_stream(base: &[u8], activations: [&[u8]; 3], replacement: &[u8]) -> Vec<u8> {
+fn timing_with_sei(prefix: &[u8], suffixes: [&[u8]; 3], replacement: &[u8]) -> Vec<u8> {
     let stream = include_bytes!("../../../../codec/vvc/tests/vtm-shutter-timing.vvc");
     let mut wire = Vec::new();
     let mut cursor = 0;
     for (at, kind, msg) in [
-        (341, 0xb9, base),
-        (457, 0xc1, activations[0]),
-        (549, 0xc5, activations[1]),
+        (341, 0xb9, prefix),
+        (457, 0xc1, suffixes[0]),
+        (549, 0xc5, suffixes[1]),
         (607, 0xbe, replacement),
-        (627, 0xc6, activations[2]),
+        (627, 0xc6, suffixes[2]),
     ] {
         wire.extend_from_slice(&stream[cursor..at]);
         if !msg.is_empty() {
@@ -1710,8 +1710,9 @@ fn vvc_neural_filters_page_original_sources_and_follow_display_order() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("filters.vvc");
     let path = file.to_str().unwrap();
-    let write =
-        |last: &[u8]| std::fs::write(&file, neural_stream(BASE, [ACTIVE, &[], last], &[])).unwrap();
+    let write = |last: &[u8]| {
+        std::fs::write(&file, timing_with_sei(BASE, [ACTIVE, &[], last], &[])).unwrap()
+    };
     write(&[]);
     let query = ["query", "neural-filters", path];
     let all = report(&query);
@@ -1778,7 +1779,7 @@ fn vvc_neural_expired_filter_attributes_the_original_or_queued_activation() {
         ([target, &[][..], &[][..]], 8),
         ([&[][..], target, &[][..]], 10),
     ] {
-        std::fs::write(&file, neural_stream(&pair, signals, &update)).unwrap();
+        std::fs::write(&file, timing_with_sei(&pair, signals, &update)).unwrap();
         let issues = report(&["query", "issues", path]);
         let rows = issues["data"]["rows"].as_array().unwrap();
         assert_eq!(rows.len(), 1);
@@ -1790,4 +1791,105 @@ fn vvc_neural_expired_filter_attributes_the_original_or_queued_activation() {
         assert_eq!(rows[2]["source"]["record"], record);
         assert!(rows.iter().all(|r| r["kind"] != "effective"));
     }
+}
+
+#[test]
+fn vvc_face_video_separates_the_decoding_predictor_from_released_sources() {
+    // The decoding order is POC 0, 2, 1. The predicted point uses the
+    // dimensions of the first base, but the middle POC supplies the
+    // translator and the base actually in force on display.
+    const BASE: &[u8] = b"\xdf\x04\x11\xe5\xb0\xaa";
+    const PREDICTED: &[u8] = b"\xdf\x03\x11\x19\x74";
+    const FUSION: &[u8] = b"\xdf\x03\x11\x56\xd0";
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("face.vvc");
+    let path = file.to_str().unwrap();
+    let write = |messages| std::fs::write(&file, timing_with_sei(&[], messages, &[])).unwrap();
+    let query = ["query", "face-video", path];
+    write([BASE, PREDICTED, BASE]);
+    let all = report(&query);
+    let rows = all["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 6);
+    assert_eq!(rows[2]["prediction"], "keypoints");
+    assert_eq!(
+        rows[2]["decoding_base"],
+        json!({"aus_ago":1,"nal_index":7,"rbsp_byte":2})
+    );
+    assert_eq!(rows[3]["kind"], "effective");
+    assert_eq!(rows[3]["role"], "driving");
+    assert_eq!(rows[3]["source"], rows[2]["source"]);
+    assert_eq!(rows[3]["base_source"], rows[4]["source"]);
+    assert_eq!(
+        rows[3]["translator_source"],
+        json!({"record":13,"unit_id":13,"rbsp_byte":2})
+    );
+    let page = report(&[&query[..], &["--limit", "1", "--cursor", "3"]].concat());
+    assert_eq!(page["data"]["rows"], json!([rows[3]]));
+    assert_eq!(page["data"]["next_cursor"], 4);
+    let request = json!({"id":"face","command":"query.face-video","record":9});
+    let out = super::plan::from_stdin(&["run", path, "--stdio"], format!("{request}\n"), 0);
+    let response: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        response["result"]["data"]["rows"],
+        json!([rows[2], rows[3]])
+    );
+    let displayed = report(&["query", "displays", path]);
+    let last = &displayed["data"]["rows"][2];
+    assert_eq!(last["picture"], 1);
+    assert_eq!(last["vvc_face_video"], json!({"count":1,"omitted":false}));
+
+    // Exact repetitions retain both physical positions and one release.
+    let repeated = [BASE, BASE].concat();
+    write([&repeated, PREDICTED, FUSION]);
+    let all = report(&query);
+    let rows = all["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 7);
+    assert_eq!(rows[1]["source"]["rbsp_byte"], 8);
+    assert_eq!(rows[3]["decoding_base"]["rbsp_byte"], 8);
+    assert_eq!(rows[4]["translator_source"], rows[1]["source"]);
+    assert_eq!(rows[4]["fusion_source"], rows[5]["source"]);
+
+    // With no base at POC 0, the first released update is a driving
+    // picture. The issue belongs to that suffix, even at end of stream.
+    write([&[], BASE, b"\xdf\x03\x11\x16\xd0"]);
+    let issues = report(&["query", "issues", path]);
+    assert_eq!(issues["data"]["rows"][0]["code"], "VVC_ASSEMBLY_INVALID");
+    assert_eq!(issues["data"]["rows"][0]["record"], 12);
+}
+
+#[test]
+fn vvc_face_video_enhancement_points_to_its_base_without_exporting_network_uris() {
+    // GFV and GEFV from VTM 24.0, placed in one suffix to distinguish
+    // the two RBSP positions while retaining a single physical record.
+    let uri = &b"tag:example.org,2026:test\0urn:example:parameters\0"[..];
+    let payload = [
+        &b"\xdf\x39\x11\xd0"[..],
+        uri,
+        b"\x26\x94\x72\x2a\x17\x70",
+        b"\xe0\x38\x20\x8e\x80",
+        uri,
+        b"\xae\x86\xd3\x58",
+    ]
+    .concat();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("enhanced.vvc");
+    std::fs::write(&file, timing_with_sei(&[], [&payload, &[], &[]], &[])).unwrap();
+    let value = report(&["query", "face-video", file.to_str().unwrap()]);
+    let rows = value["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["gfv_id"], 7);
+    assert_eq!(rows[1]["kind"], "gefv");
+    assert_eq!(rows[1]["gefv_id"], 3);
+    assert_eq!(rows[1]["pupil_max"], 1);
+    assert_eq!(
+        rows[1]["association"],
+        json!({"state":"associated","nal_index":7,"rbsp_byte":2})
+    );
+    assert_eq!(rows[1]["network"], json!({"mode":"uri"}));
+    assert_eq!(
+        rows[1]["source"],
+        json!({"unit_id":7,"record":7,"rbsp_byte":61})
+    );
+    assert_eq!(rows[2]["source"], rows[0]["source"]);
+    assert!(!value.to_string().contains("example"));
 }

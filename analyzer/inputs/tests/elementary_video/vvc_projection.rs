@@ -1109,7 +1109,7 @@ fn vvc_text_history_resolves_the_selected_source_after_promotion_and_repetition(
                 panic!("missing view for {point} picture {i}");
             };
             let e = text.get(VvcTextPurpose::Comment, 91).unwrap();
-            assert_eq!(index.vvc_text_source(&e), source(0));
+            assert_eq!(index.vvc_message_source(e.source), source(0));
             assert_eq!(m.image_format.unwrap().source, source(14));
             assert_eq!(m.ai_usage.unwrap().source, source(46));
         }
@@ -1374,8 +1374,68 @@ fn vvc_promoted_neural_activation_and_its_base_keep_distinct_physical_offsets() 
             else {
                 panic!()
             };
-            assert_eq!(index.vvc_neural_source(event.source), original(67));
-            assert_eq!(index.vvc_neural_source(base), original(5));
+            assert_eq!(index.vvc_message_source(event.source), original(67));
+            assert_eq!(index.vvc_message_source(base), original(5));
         }
+    }
+}
+
+#[test]
+fn vvc_predictive_face_fields_reuse_the_assembled_context_at_each_wire_anchor() {
+    use analyzer_inputs::ingest::elementary::{VvcFaceRelease, VvcSeiSource};
+    use wire_codec::{BitHit, BitPos};
+    let stream = include_bytes!("../../../../codec/vvc/tests/vtm-shutter-timing.vvc");
+    let data = [
+        &stream[..457],
+        b"\0\0\0\x01\0\xc1\xdf\x04\x11\xe5\xb0\xaa\x80",
+        &stream[457..549],
+        b"\0\0\0\x01\0\xc5\xdf\x03\x11\x19\x74\x80",
+        &stream[549..627],
+        b"\0\0\0\x01\0\xc6\xdf\x04\x11\xe5\xb0\xaa\x80",
+        &stream[627..],
+        b"\0\0\0\x01\0\xb1",
+    ]
+    .concat();
+    for options in [InputOptions::default(), selected("0:5")] {
+        let s = options
+            .open_source(
+                ByteSource::from_bytes("face.vvc", Bytes::copy_from_slice(&data)),
+                formats::VVC_ANNEX_B,
+            )
+            .unwrap();
+        let m = metadata(&s, 1);
+        let [u] = m.face_video_updates() else {
+            panic!()
+        };
+        assert_eq!(u.declaration.base.unwrap().aus_ago, 1);
+        assert_eq!(m.selected_face_video_updates(), m.face_video_updates());
+        let Some(VvcFaceRelease::Available(active)) = m.face_video() else {
+            panic!()
+        };
+        assert_eq!(active.len(), 1);
+        let at = |id| {
+            Some(VvcSeiSource {
+                unit: SubUnitId(id),
+                rbsp_byte: 2,
+            })
+        };
+        assert_eq!(active[0].source, at(10));
+        assert_eq!(active[0].base, at(13));
+        assert_eq!(active[0].translator, at(13));
+        let suffix = view(&s, EntityAnchor::SubUnit(SubUnitId(10)));
+        let packet = view(&s, EntityAnchor::Packet(PacketId(10)));
+        let name = "keypoints.point[0].gfv_coordinate_dx_abs";
+        let field = suffix.tree.find_by_path(name).unwrap();
+        assert_eq!(field.value, SyntaxValue::UInt(4));
+        assert_eq!(field.span.start, BitPos::new(5, 5));
+        assert_eq!(field.span.effective_bits, 5);
+        assert_eq!(
+            suffix.tree.node_at_bit(BitPos::new(6, 1)),
+            BitHit::Node(field.id)
+        );
+        assert_eq!(
+            packet.tree.find_by_path(name).unwrap().span,
+            field.span.shifted_bytes(4)
+        );
     }
 }
