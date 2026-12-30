@@ -50,6 +50,12 @@ impl HevcProfileSpace {
         self as u8
     }
 
+    /// Only profile space zero uses the profile assignments in H.265.
+    #[inline]
+    pub const fn defines_profile_idc(self) -> bool {
+        matches!(self, Self::General)
+    }
+
     #[inline]
     pub const fn rfc6381_prefix(self) -> &'static str {
         match self {
@@ -483,7 +489,11 @@ impl Default for HevcProfileTierLevel {
 impl HevcProfileTierLevel {
     #[inline]
     pub const fn profile_name(&self) -> &'static str {
-        self.general_profile_idc.name()
+        if self.general_profile_space.defines_profile_idc() {
+            self.general_profile_idc.name()
+        } else {
+            "Reserved profile space"
+        }
     }
 
     /// Format the canonical ISO/IEC 14496-15 Annex E.3 RFC 6381 codec parameter suffix
@@ -900,6 +910,9 @@ mod tests {
             assert_eq!(report.parsed.unwrap(), ptl);
             assert_eq!(reader.position_bits(), bytes.len() * 8);
             assert_eq!(ptl.general.profile_name(), name);
+            let mut other = ptl.general;
+            other.general_profile_space = HevcProfileSpace::A;
+            assert_eq!(other.profile_name(), "Reserved profile space");
             assert_eq!(ptl.general.general_profile_idc, profile);
             assert_eq!(profile.as_u8(), idc);
             assert_eq!(
