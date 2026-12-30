@@ -15,13 +15,13 @@ use webrtc_formats::sdp_extension::{
 
 use super::{
     ClientNegotiatedSession, NegotiateParams, NegotiatedAudioFec, NegotiatedDataChannel,
-    NegotiatedExtMap, NegotiatedRtx, NegotiatedSession, NegotiatedTrack, NegotiatedVideoFec,
+    NegotiatedExtMap, NegotiatedSession, NegotiatedTrack, NegotiatedVideoFec, RemoteRtpSource,
     ServerDescriptionParams, SessionRole, WhepClientAnswerParams, WhepMsidConfig,
     build_local_candidates,
     codec::{
-        match_audio_codec, match_audio_red, match_first_video_in_media, match_flexfec,
-        match_red_ulpfec, match_rtx_for_pt, match_telephone_event, match_video_codec, rtp_payloads,
-        unsupported_whip_audio,
+        MatchedCodec, match_audio_codec, match_audio_red, match_first_video_in_media,
+        match_flexfec, match_red_ulpfec, match_rtx_for_pt, match_telephone_event,
+        match_video_codec, rtp_payloads, unsupported_whip_audio,
     },
     media::{
         BundleSection, LocalDescription, build_rejected_media, direction, has_rtcp_rsize,
@@ -54,6 +54,7 @@ struct RemoteOffer<'a> {
 }
 
 struct OfferedSection<'a> {
+    media_index: usize,
     media: &'a SDPMediaDescription,
     mid: String,
     active: bool,
@@ -87,6 +88,7 @@ impl<'a> RemoteOffer<'a> {
                 .then(|| rtp_payloads(media, index))
                 .transpose()?;
             sections.push(OfferedSection {
+                media_index: index,
                 media,
                 mid: mid.unwrap_or_else(|| index.to_string()),
                 active,
@@ -157,36 +159,37 @@ impl Answerer<'_> {
 
     fn video(
         &self,
-        media: &SDPMediaDescription,
+        section: &OfferedSection<'_>,
         payloads: &[RtpPayload<'_>],
-        mid: &str,
         local_ufrag: &str,
         used_ssrcs: &mut Vec<u32>,
     ) -> WebRtcProtoResult<Option<(NegotiatedTrack<RtpVideoCodec>, Option<NegotiatedVideoFec>)>>
     {
-        let Some((pt, codec, fmtp)) = (match self {
+        let media = section.media;
+        let mid = section.mid.as_str();
+        let Some(MatchedCodec {
+            pt,
+            codec,
+            fmtp,
+            source,
+            ..
+        }) = (match self {
             Self::WhipServer => match_video_codec(payloads, None),
             Self::WhepServer(config) => match_video_codec(payloads, config.preferred_video_codec),
             Self::WhepClient => match_first_video_in_media(payloads),
-        }) else {
+        })
+        else {
             return Ok(None);
         };
         let ssrc =
             super::alloc_distinct_ssrc(used_ssrcs, rand::rng().random_range(100_000..u32::MAX - 3));
         used_ssrcs.push(ssrc);
         let (remote_ssrc, remote_rtx_ssrc) = extract_media_ssrcs(media);
-        let rtx = match_rtx_for_pt(payloads, pt, u64::from(codec.clock_rate())).map(
-            |(payload_type, rtx_time_ms)| {
-                let rtx_ssrc = super::alloc_distinct_ssrc(used_ssrcs, ssrc.wrapping_add(1));
-                used_ssrcs.push(rtx_ssrc);
-                NegotiatedRtx {
-                    payload_type,
-                    ssrc: rtx_ssrc,
-                    remote_ssrc: remote_rtx_ssrc,
-                    rtx_time_ms,
-                }
-            },
-        );
+        let rtx = match_rtx_for_pt(payloads, pt, u64::from(codec.clock_rate())).map(|matched| {
+            let rtx_ssrc = super::alloc_distinct_ssrc(used_ssrcs, ssrc.wrapping_add(1));
+            used_ssrcs.push(rtx_ssrc);
+            matched.bind(rtx_ssrc, remote_rtx_ssrc)
+        });
         let (rids, simulcast, simulcast_layers) = if matches!(self, Self::WhipServer) {
             extract_simulcast_info(media)
         } else {
@@ -228,6 +231,10 @@ impl Answerer<'_> {
             NegotiatedTrack {
                 mid: mid.to_owned(),
                 payload_type: pt,
+                remote_source: Some(RemoteRtpSource {
+                    media_index: section.media_index,
+                    payload: source,
+                }),
                 clock_rate: codec.clock_rate(),
                 channels: None,
                 ssrc,
@@ -247,19 +254,26 @@ impl Answerer<'_> {
 
     fn audio(
         &self,
-        media: &SDPMediaDescription,
+        section: &OfferedSection<'_>,
         payloads: &[RtpPayload<'_>],
-        mid: &str,
         local_ufrag: &str,
         used_ssrcs: &mut Vec<u32>,
     ) -> WebRtcProtoResult<Option<(NegotiatedTrack<RtpAudioCodec>, Option<NegotiatedAudioFec>)>>
     {
+        let media = section.media;
+        let mid = section.mid.as_str();
         let preferred = match self {
             Self::WhepServer(config) => Some(*config),
             Self::WhipServer | Self::WhepClient => None,
         };
-        let Some((pt, codec, clock_rate, channels, fmtp)) =
-            match_audio_codec(media, payloads, preferred)
+        let Some(MatchedCodec {
+            pt,
+            codec,
+            clock_rate,
+            channels,
+            fmtp,
+            source,
+        }) = match_audio_codec(media, payloads, preferred)
         else {
             return Ok(None);
         };
@@ -277,6 +291,10 @@ impl Answerer<'_> {
             NegotiatedTrack {
                 mid: mid.to_owned(),
                 payload_type: pt,
+                remote_source: Some(RemoteRtpSource {
+                    media_index: section.media_index,
+                    payload: source,
+                }),
                 clock_rate,
                 channels,
                 ssrc,
@@ -393,7 +411,7 @@ impl Answerer<'_> {
                     None
                 }
                 (SDPMediaType::Video, Some(payloads)) if has_video && video.is_none() => self
-                    .video(media, payloads, &mid, local.ufrag, &mut used_ssrcs)?
+                    .video(section, payloads, local.ufrag, &mut used_ssrcs)?
                     .map(|(mut track, vf)| {
                         let caps = capabilities(track.payload_type);
                         if track.simulcast.is_none() && caps.rtp_stream_id.is_none() {
@@ -404,8 +422,7 @@ impl Answerer<'_> {
                         (track.map_codec(RtpCodec::Video), vf, None, caps)
                     }),
                 (SDPMediaType::Audio, Some(payloads)) if has_audio && audio.is_none() => {
-                    let selected =
-                        self.audio(media, payloads, &mid, local.ufrag, &mut used_ssrcs)?;
+                    let selected = self.audio(section, payloads, local.ufrag, &mut used_ssrcs)?;
                     // RFC 9725 §4.4.3. Do not create a video-only WHIP
                     // publication when the requested audio is unsupported.
                     if selected.is_none()
@@ -486,8 +503,8 @@ impl Answerer<'_> {
                     }
                 };
                 let pt = match media.media_line.media_type {
-                    SDPMediaType::Video => match_first_video_in_media(payloads).map(|p| p.0),
-                    SDPMediaType::Audio => match_audio_codec(media, payloads, None).map(|p| p.0),
+                    SDPMediaType::Video => match_first_video_in_media(payloads).map(|p| p.pt),
+                    SDPMediaType::Audio => match_audio_codec(media, payloads, None).map(|p| p.pt),
                     _ => None,
                 };
                 if let Some(payload) = payloads.iter().find(|p| Some(p.map.payload_type) == pt) {

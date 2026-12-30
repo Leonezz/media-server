@@ -1627,6 +1627,7 @@ mod tests {
             video: Some(NegotiatedTrack {
                 mid: "0".into(),
                 payload_type: 96,
+                remote_source: None,
                 clock_rate: 90_000,
                 channels: None,
                 ssrc: 0x5000,
@@ -1664,6 +1665,7 @@ mod tests {
             audio: Some(NegotiatedTrack {
                 mid: "1".into(),
                 payload_type: 111,
+                remote_source: None,
                 clock_rate: 48_000,
                 channels: Some(2),
                 ssrc: 0x6000,
@@ -1736,6 +1738,7 @@ mod tests {
             let video = session.video.as_mut().unwrap();
             video.rtx = Some(crate::negotiate::NegotiatedRtx {
                 payload_type: 103,
+                remote_source: None,
                 ssrc: 0x5001,
                 remote_ssrc: fid,
                 rtx_time_ms: Some(3000),
