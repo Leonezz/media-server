@@ -78,7 +78,8 @@ const FRAME: Syntax = Syntax {
         "crc16",
     ],
     contextual: Some(|root, node| {
-        root.desc == Frame::F.encoded.descriptor() && node.desc == Frame::F.body.descriptor()
+        (root.desc == Frame::F.encoded.descriptor() && node.desc == Frame::F.body.descriptor())
+            .then_some(UnitScope::Branch)
     }),
     trace: |bytes, context| {
         let TraceContext::Flac(info) = context else {

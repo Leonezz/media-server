@@ -1340,7 +1340,16 @@ Compatible frames share that binding. A partial frame can still
 supply its known channels. An unresolved pre-roll fragment also breaks
 history in both directions.
 Standalone MP4 reads start cold and mark missing history before the
-unresolved payload. The LPD reader follows all four divisions, including
+unresolved payload. Deep inspection replays up to 512 earlier coded
+samples on this track and binding. It retains the last parsed AU, including
+partial channel and eSBR state. The USAC reader owns the entire selected
+AU, including its provisional cold verdict. The byte scope stays fixed
+when the inner bit reader fails early. Replacing it preserves separate
+sample and container errors and the original offsets of neighboring AUs.
+A discontinuity or invalid predecessor cuts the history. Missing
+state remains explicit when the bounded replay cannot restore it. This
+path is independent of PCM eligibility and never runs synthesis.
+The LPD reader follows all four divisions, including
 transitions, ACELP subframes, TCX spectra and LPC filter parameters.
 TCX shares the arithmetic decoder with FD. Within a superframe the next
 transform uses the preceding transform's model. An ACELP-only

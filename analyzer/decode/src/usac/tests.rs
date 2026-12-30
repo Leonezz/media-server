@@ -27,6 +27,350 @@ fn file(chunks: &[(&[u8], &[&[u8]])]) -> AnalysisSession {
 }
 
 #[test]
+fn contextual_inspection_recovers_the_model_only_inside_the_same_run() {
+    use crate::audio::expanded_unit;
+
+    for asc in [MONO, MONO_768] {
+        let s = file(&[(asc, &[FIRST, NEXT])]);
+        let view = expanded_unit(&s, FrameId(2));
+        let tree = &view.tree;
+        assert!(tree.find_by_path("previous_window_missing").is_none());
+        assert!(tree.find_by_path("coded_data").is_none());
+        assert!(tree.find_by_path("arith_data[0].arith_finish").is_some());
+        let alignment = tree.find_by_path("byte_alignment").unwrap();
+        assert_eq!(alignment.span.wire_bits(), 2);
+    }
+    for (s, id) in [
+        (file(&[(MONO, &[NEXT])]), 1),
+        (file(&[(MONO, &[FIRST]), (MONO, &[NEXT])]), 3),
+        (file(&[(MONO, &[FIRST, &[0xc0], NEXT])]), 3),
+    ] {
+        let view = expanded_unit(&s, FrameId(id));
+        let tree = &view.tree;
+        assert!(tree.find_by_path("previous_window_missing").is_some());
+        assert!(tree.find_by_path("arith_data[0]").is_none());
+        assert_eq!(
+            tree.find_by_path("coded_data").unwrap().span.wire_bits(),
+            19
+        );
+    }
+}
+
+#[test]
+fn bad_transition_drops_only_the_history_before_the_next_reset() {
+    use crate::audio::expanded_unit;
+    // Both TCX packets align alone. The second wrongly expects FD,
+    // which is detected only when replaying their full syntax history.
+    let tcx = &[0xc6, 0x50, 0, 0x30, 0x0f, 0xd8][..];
+    let s = file(&[(MONO, &[tcx, LPD, NEXT, FIRST, NEXT])]);
+    for id in [1, 2] {
+        assert!(!s.frame(FrameId(id)).unwrap().is_corrupted);
+    }
+    let missing = expanded_unit(&s, FrameId(3));
+    assert!(
+        missing
+            .tree
+            .find_by_path("previous_window_missing")
+            .is_some()
+    );
+    assert!(missing.tree.find_by_path("coded_data").is_some());
+    let restored = expanded_unit(&s, FrameId(5));
+    assert!(
+        restored
+            .tree
+            .find_by_path("previous_window_missing")
+            .is_none()
+    );
+    assert!(
+        restored
+            .tree
+            .find_by_path("arith_data[0].arith_finish")
+            .is_some()
+    );
+}
+
+const ROLL_TRANSITION: &[u8] = &[
+    0xc1, 0x20, 0x20, 0x00, 0xd4, 0x65, 0x00, 0x03, 0x00, 0xfd, 0x91, 0x90, 0x00, 0x0c, 0x03, 0xf6,
+    0xfe, 0xc0,
+];
+
+#[test]
+fn mdat_replaces_only_the_selected_cold_verdict_and_keeps_sibling_coordinates() {
+    use analyzer_core::{DecodeState, EntityAnchor, Expansion, inspect_lineage_node};
+    use wire_codec::InspectFocus;
+
+    let pair = &[ROLL_FIRST, ROLL_TRANSITION][..];
+    let aac = &[0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c][..];
+    let s = file(&[(PRE_ROLL, pair), (PRE_ROLL, pair), (&[0x11, 0x90], &[aac])]);
+    let ids = [FrameId(2), FrameId(5)];
+    let packet = s.frame(ids[0]).unwrap().packet_ids[0];
+    let stack = s.resolve_lineage(EntityAnchor::Packet(packet));
+    let mut view = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+    let aac = s.frame(FrameId(7)).unwrap().sub_units[0];
+    for id in [ids[0], ids[1], FrameId(7)] {
+        let sample = view
+            .tree
+            .nodes
+            .iter()
+            .find(|n| view.sample_at(n.id) == Some(id))
+            .unwrap()
+            .id;
+        assert!(view.expand(&s, Expansion::Node(sample)).unwrap());
+    }
+    assert_eq!(view.inspection_summary().decode, DecodeState::Failed);
+    assert!(view.inspection_summary().coverage.root_ok);
+    // Attaching the independent AAC branch must not freeze the two
+    // provisional USAC failures into a permanent container verdict.
+    let region = view.region_for_unit(&s, aac).unwrap();
+    let read = crate::playback().unit_inspector(&s, aac).unwrap();
+    let detail = read(&s, s.sub_unit(aac).unwrap(), None, &mut || false).unwrap();
+    view = view.with_unit_page(&s, region, detail).unwrap();
+    assert_eq!(view.inspection_summary().decode, DecodeState::Failed);
+    for (i, id) in ids.into_iter().enumerate() {
+        let uid = s.frame(id).unwrap().sub_units[0];
+        let unit = s.sub_unit(uid).unwrap();
+        let region = view.region_for_unit(&s, uid).unwrap();
+        let base = u64::from(region.start) * 8;
+        assert!(base > 0);
+        let read = crate::playback().unit_inspector(&s, uid).unwrap();
+        let inspect = |offset| read(&s, unit, Some(InspectFocus::Byte(offset)), &mut || false);
+        assert!(inspect(ROLL_TRANSITION.len()).is_err());
+        let detail = inspect(ROLL_TRANSITION.len() - 1).unwrap();
+        view = view.with_unit_page(&s, region, detail).unwrap();
+        assert_eq!(view.region_for_unit(&s, uid), Some(region));
+        assert!(view.unit_error(uid).is_none());
+        assert!(view.tree.nodes.iter().any(|n| n.name() == "byte_alignment"
+            && n.span.start.to_wire_bits() == base + 139
+            && n.span.end.to_wire_bits() == base + 144));
+        if i == 0 {
+            assert_eq!(view.inspection_summary().decode, DecodeState::Failed);
+            assert!(!view.tree.diagnostics.is_empty());
+        }
+    }
+    assert_eq!(view.inspection_summary().decode, DecodeState::Ok);
+    assert!(view.tree.diagnostics.is_empty());
+}
+
+#[test]
+fn a_standalone_unit_replaces_its_cold_budget_and_omitted_failure() {
+    use analyzer_core::{DecodeState, EntityAnchor, ExpansionError, inspect_lineage_node};
+    use wire_codec::BitSpan;
+
+    let s = file(&[(PRE_ROLL, &[ROLL_FIRST, ROLL_TRANSITION])]);
+    let uid = s.frame(FrameId(2)).unwrap().sub_units[0];
+    let stack = s.resolve_lineage(EntityAnchor::SubUnit(uid));
+    let mut cold = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+    let region = cold.region_for_unit(&s, uid).unwrap();
+    let read = crate::playback().unit_inspector(&s, uid).unwrap();
+    let detail = read(&s, s.sub_unit(uid).unwrap(), None, &mut || false).unwrap();
+    assert_eq!(cold.inspection_summary().decode, DecodeState::Failed);
+    assert_eq!(detail.inspection_summary().decode, DecodeState::Ok);
+    // The same transition failure can occur after the node budget.
+    cold.tree.output_budget_exhausted = true;
+    cold.tree.omitted_child_failure = true;
+    let view = cold.with_unit_page(&s, region, detail.clone()).unwrap();
+    assert_eq!(view.inspection_summary(), detail.inspection_summary());
+    assert_eq!(view.tree.nodes, detail.tree.nodes);
+    assert!(view.tree.diagnostics.is_empty());
+    assert!(view.unit_loaded(uid));
+    assert!(view.error_message.is_none());
+
+    let mut short = detail.clone();
+    short.tree.nodes[0].span = BitSpan::from_byte_range(0, ROLL_TRANSITION.len() - 1);
+    assert!(matches!(
+        view.with_unit_page(&s, region, short),
+        Err(ExpansionError::NoMatch)
+    ));
+
+    let mut unsupported = detail.clone();
+    unsupported.tree.nodes[0].status = wire_codec::NodeStatus::Invalid;
+    unsupported.error_message = Some(analyzer_core::InspectMessage::Unsupported {
+        summary: "tool".into(),
+        cause: yams_diagnostics::reason!("test.usac.unsupported"),
+    });
+    let reported = view.with_unit_page(&s, region, unsupported).unwrap();
+    assert_eq!(
+        reported.inspection_summary().decode,
+        DecodeState::Unsupported
+    );
+    assert!(reported.unit_error(uid).is_some());
+    assert!(reported.error_message.is_none());
+
+    let mut limited = detail;
+    limited.tree.output_budget_exhausted = true;
+    limited.tree.omitted_child_failure = true;
+    let refreshed = view.with_unit_page(&s, region, limited).unwrap();
+    assert!(refreshed.tree.output_budget_exhausted);
+    assert!(refreshed.tree.omitted_child_failure);
+    assert_eq!(refreshed.inspection_summary().decode, DecodeState::Failed);
+}
+
+#[test]
+fn replacing_nested_usac_limits_keeps_other_samples_and_independent_record_errors() {
+    use analyzer_core::{DecodeState, EntityAnchor, Expansion, inspect_lineage_node};
+
+    let s = file(&[(MONO, &[FIRST, FIRST])]);
+    let f = s.frame(FrameId(1)).unwrap();
+    let stack = s.resolve_lineage(EntityAnchor::Packet(f.packet_ids[0]));
+    let mut view = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+    let sample = |v: &analyzer_core::InspectView, id| {
+        v.tree
+            .nodes
+            .iter()
+            .find(|n| v.sample_at(n.id) == Some(id))
+            .unwrap()
+            .id
+    };
+    // Simulate a failed field omitted by the cold codec reader. Both mounts
+    // move the node ids and coalesce the codec's limit into a root notice.
+    let inspect = |anchor| {
+        let stack = s.resolve_lineage(anchor);
+        inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap()
+    };
+    let mut child = inspect(EntityAnchor::Frame(f.id));
+    let parent = child.tree.find_by_path("sample_data").unwrap().id;
+    child.tree.clear_children(parent).unwrap();
+    let mut cold = inspect(EntityAnchor::SubUnit(f.sub_units[0])).tree;
+    cold.output_budget_exhausted = true;
+    cold.omitted_child_failure = true;
+    child.mount_unit(parent, cold, None);
+    let first = sample(&view, f.id);
+    let offset = view.tree.get(first).unwrap().span.start.byte;
+    view.mount_record(first, offset, child.clone()).unwrap();
+    let attach = |view: &analyzer_core::InspectView, id, clipped| {
+        let uid = s.frame(id).unwrap().sub_units[0];
+        let read = crate::playback().unit_inspector(&s, uid).unwrap();
+        let mut detail = read(&s, s.sub_unit(uid).unwrap(), None, &mut || false).unwrap();
+        detail.tree.output_budget_exhausted = clipped;
+        detail.tree.omitted_child_failure = clipped;
+        view.with_unit_page(&s, view.region_for_unit(&s, uid).unwrap(), detail)
+            .unwrap()
+    };
+    for record in [&child, &view] {
+        assert_eq!(record.inspection_summary().decode, DecodeState::Failed);
+        assert!(record.tree.diagnostics.iter().any(|d| d.is_budget_notice()));
+        let repaired = attach(record, f.id, false);
+        assert_eq!(repaired.inspection_summary().decode, DecodeState::Ok);
+        assert!(!repaired.tree.output_budget_exhausted && !repaired.tree.omitted_child_failure);
+        assert!(repaired.tree.diagnostics.is_empty());
+    }
+    let mut view = attach(&view, FrameId(1), true);
+    let second = sample(&view, FrameId(2));
+    assert!(view.expand(&s, Expansion::Node(second)).unwrap());
+    let view = attach(&view, FrameId(2), true);
+    let view = attach(&view, FrameId(1), false);
+    assert_eq!(view.inspection_summary().decode, DecodeState::Failed);
+    assert!(view.tree.output_budget_exhausted && view.tree.omitted_child_failure);
+    assert!(view.tree.diagnostics.iter().any(|d| d.is_budget_notice()));
+    let mut damaged = view.clone();
+    damaged.error_message = Some(analyzer_core::InspectMessage::Invalid(
+        "sample table".into(),
+    ));
+    let damaged = attach(&damaged, FrameId(2), false);
+    assert_eq!(damaged.inspection_summary().decode, DecodeState::Failed);
+    let view = attach(&view, FrameId(2), false);
+    assert_eq!(view.inspection_summary().decode, DecodeState::Ok);
+    assert!(!view.tree.output_budget_exhausted && !view.tree.omitted_child_failure);
+    assert!(view.tree.diagnostics.is_empty());
+}
+
+#[test]
+fn continuous_fd_history_replaces_a_bad_cold_tcx_transition() {
+    // An LPD random-access child precedes an outer TCX packet expecting
+    // FD. Only the uninterrupted stream supplies that predecessor.
+    let s = file(&[(PRE_ROLL, &[ROLL_FIRST, ROLL_TRANSITION])]);
+    assert!(!s.frame(FrameId(2)).unwrap().is_corrupted);
+    let view = crate::audio::expanded_unit(&s, FrameId(2));
+    assert!(view.error_message.is_none());
+    assert!(view.tree.diagnostics.is_empty());
+    assert_eq!(
+        view.inspection_summary().decode,
+        analyzer_core::DecodeState::Ok
+    );
+    assert!(view.inspection_summary().coverage.root_ok);
+    assert!(
+        view.tree
+            .nodes
+            .iter()
+            .any(|n| n.name() == "byte_alignment" && n.span.end.byte == 18)
+    );
+}
+
+#[test]
+fn unsupported_synthesis_does_not_block_tcx_or_sbr_syntax() {
+    use crate::audio::expanded_unit;
+
+    // A preceding TCX division supplies the arithmetic model. No PCM
+    // decoder for linear prediction is required to locate these fields.
+    let tcx = &[0xc6, 0x50, 0x00, 0x30, 0x0f, 0xd8][..];
+    let next = &[0x46, 0x50, 0x00, 0x02, 0x01, 0xfb, 0x00][..];
+    let s = file(&[(MONO, &[tcx, next])]);
+    let view = expanded_unit(&s, FrameId(2));
+    let tree = &view.tree;
+    assert!(
+        tree.find_by_path("tcx_coding[0].arith_reset_flag")
+            .is_some()
+    );
+    assert!(tree.find_by_path("previous_window_missing").is_none());
+    assert_eq!(
+        tree.find_by_path("byte_alignment")
+            .unwrap()
+            .span
+            .wire_bits(),
+        7
+    );
+
+    // 2:1 SBR. The middle packet changes PVC and keeps the first
+    // packet's header. The selected packet signals neither of them.
+    let asc = &[0xf9, 0x46, 0x23, 0x61, 0x00, 0xab, 0x20];
+    let header = &[0x80, 0x00, 0x04, 0xf5, 0x9a, 0xa6, 0x10, 0, 0, 0][..];
+    let change = &[0, 0, 2, 0x11, 0x80, 0, 0, 0, 0][..];
+    let reuse = &[0, 0, 1, 0, 0, 0, 0][..];
+    let s = file(&[(asc, &[header, change, reuse])]);
+    let view = expanded_unit(&s, FrameId(3));
+    let tree = &view.tree;
+    assert!(
+        tree.find_by_path("sbr_invf[0].band[0].bs_invf_mode")
+            .is_some()
+    );
+    assert!(tree.find_by_path("previous_sbr_info_missing").is_none());
+    assert!(tree.find_by_path("previous_sbr_header_missing").is_none());
+    assert!(tree.find_by_path("sbr_data").is_none());
+
+    // The startup header is still in range for the penultimate request,
+    // but not the last one. A cancelled pass publishes no partial page.
+    let mut packets = vec![reuse; MAX_ANALYSIS_RECORDS + 2];
+    packets[0] = header;
+    packets[1] = change;
+    let s = file(&[(asc, &packets)]);
+    let limit = FrameId(MAX_ANALYSIS_RECORDS as u32 + 1);
+    let unit_id = s.frame(limit).unwrap().sub_units[0];
+    let unit = s.sub_unit(unit_id).unwrap();
+    let inspector = crate::playback().unit_inspector(&s, unit_id).unwrap();
+    let mut calls = 0;
+    let Err(error) = inspector(&s, unit, None, &mut || {
+        calls += 1;
+        calls > MAX_ANALYSIS_RECORDS + 10
+    }) else {
+        panic!("syntax replay did not observe cancellation")
+    };
+    assert!(matches!(
+        find_source::<AudioIssue>(&error),
+        Some(AudioIssue::Cancelled)
+    ));
+    let at_limit = expanded_unit(&s, limit);
+    assert!(at_limit.tree.find_by_path("sbr_invf[0]").is_some());
+    let beyond = expanded_unit(&s, FrameId(limit.0 + 1));
+    assert!(beyond.tree.find_by_path("sbr_invf[0]").is_none());
+    assert!(
+        beyond
+            .tree
+            .find_by_path("previous_sbr_header_missing")
+            .is_some()
+    );
+}
+
+#[test]
 fn reverse_seek_restores_the_model_and_filterbank_on_both_core_clocks() {
     for (asc, n, first, next) in [
         (MONO, 1024, -0.016308485, 0.038582068),

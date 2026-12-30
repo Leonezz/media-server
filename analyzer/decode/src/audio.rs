@@ -83,9 +83,11 @@ impl<'a> Access<'a> {
     /// An edit can leave time between two consecutive coded blocks. Codecs
     /// whose overlap follows bitstream order can keep it across that edit.
     /// Explicit discontinuities, damage and clock resets still break the run.
-    pub fn in_coded_order(mut self) -> Self {
-        self.continuity = Continuity::CodedOrder;
-        self
+    pub fn in_coded_order(&self) -> Self {
+        Self {
+            continuity: Continuity::CodedOrder,
+            ..*self
+        }
     }
 
     pub fn bytes(&self) -> Result<Bytes, AudioIssue> {
@@ -320,6 +322,15 @@ pub(super) fn inspect(
     run().map_err(|issue| issue.inspection(unit.frame_id))
 }
 
+pub(super) fn table_options(focus: Option<&InspectFocus>) -> Result<InspectOptions, AudioIssue> {
+    let options = InspectOptions::new();
+    match focus {
+        Some(InspectFocus::Group { .. }) => Err(AudioIssue::InvalidUnit),
+        Some(target) => Ok(options.with_table_page(target, DEFAULT_TABLE_INLINE_LIMIT)),
+        None => Ok(options),
+    }
+}
+
 /// Standalone lossless packets can be inspected even if the enclosing
 /// sample's clock is invalid. Page the same syntax used at ingestion.
 pub(super) fn inspect_lossless<T, Ctx>(
@@ -343,13 +354,10 @@ where
         focus.clone(),
         cancelled,
         |_, bytes, _| {
-            if unit.kind != kind || matches!(focus, Some(InspectFocus::Group { .. })) {
+            if unit.kind != kind {
                 return Err(AudioIssue::InvalidUnit);
             }
-            let mut options = InspectOptions::new();
-            if let Some(target) = &focus {
-                options = options.with_table_page(target, DEFAULT_TABLE_INLINE_LIMIT);
-            }
+            let options = table_options(focus.as_ref())?;
             let report = T::inspect_bytes_with_options(bytes, context()?, options);
             Ok((
                 report.tree,

@@ -339,8 +339,7 @@ pub(super) fn inspect_unit(
                     report.parsed,
                     Err(codec_aac::decode::DecodeError::MissingHeader { .. })
                 ) {
-                    let coded = Access::new(session, access.frame, AAC_ID)?.in_coded_order();
-                    report = prime(&coded, &asc, stop)?.inspect_adts(bytes);
+                    report = prime(&access.in_coded_order(), &asc, stop)?.inspect_adts(bytes);
                 }
                 (report.tree, report.parsed.err())
             } else {
@@ -349,8 +348,8 @@ pub(super) fn inspect_unit(
                     RawInspector::try_new(&config)?.with_sbr_startup(SbrStartup::RequireInBand);
                 let mut report = reader.inspect(bytes.clone());
                 if reader.needs_replay(&report) {
-                    let coded = Access::new(session, access.frame, AAC_ID)?.in_coded_order();
-                    report = prime_syntax(&coded, &asc, reader, stop)?.inspect(bytes);
+                    report =
+                        prime_syntax(&access.in_coded_order(), &asc, reader, stop)?.inspect(bytes);
                 }
                 (report.tree, report.parsed.err())
             };

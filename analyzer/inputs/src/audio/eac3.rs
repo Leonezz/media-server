@@ -64,8 +64,9 @@ const PACKET: Syntax = Syntax {
         "chanmap",
     ],
     contextual: Some(|root, node| {
-        root.desc == Eac3Packet::SCHEMA.root.descriptor()
-            && node.desc == Eac3Packet::F.substreams.descriptor()
+        (root.desc == Eac3Packet::SCHEMA.root.descriptor()
+            && node.desc == Eac3Packet::F.substreams.descriptor())
+        .then_some(UnitScope::Branch)
     }),
     trace: trace::<Eac3Packet>,
 };

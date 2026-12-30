@@ -1236,6 +1236,7 @@ fn usac_fd_support_follows_the_selected_description_and_the_built_provider() {
     };
     assert_eq!(caps["data"]["tracks"][0]["decode"], expected);
     assert_eq!(caps["data"]["record"]["decode"], expected);
+    assert_eq!(caps["data"]["record"]["deep_syntax"], expected);
     #[cfg(feature = "deep-analysis")]
     {
         let decode = &report(&["doctor", file, "--decode"])["coverage"]["decode"];

@@ -466,6 +466,9 @@ pub(crate) enum AudioIssue {
     #[context(from = codec_aac::decode::DecodeError, diagnostic)]
     #[error("{}", aac_failure(.0))]
     AacBackend,
+    #[context]
+    #[error("Invalid USAC access unit")]
+    UsacSyntax,
     #[context(from = codec_aac::decode::usac::DecodeError, diagnostic)]
     #[error("{}", usac_failure(.0))]
     Usac,
@@ -643,6 +646,7 @@ impl Diagnostic for AudioIssue {
             Self::OpusPacket(source) => source.diagnostic_or("opus.packet"),
             Self::OpusHeader(source) => source.diagnostic_or("opus.header"),
             Self::AacInit(source) | Self::AacBackend(source) => source.diagnostic_or("aac.decoder"),
+            Self::UsacSyntax(source) => source.diagnostic_or("aac.usac.syntax"),
             Self::Usac(source) => source.diagnostic_or("aac.usac.decoder"),
             Self::OpusBackend(source) => source.diagnostic_or("opus.decoder"),
         })

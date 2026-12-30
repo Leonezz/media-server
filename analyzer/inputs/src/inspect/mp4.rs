@@ -295,42 +295,49 @@ pub(super) fn inspect_sample(
     session: &AnalysisSession,
     frame: Option<FrameId>,
     slice: &Bytes,
-    parameters: &VideoParameters,
 ) -> (Bytes, SyntaxTree, Option<String>) {
+    match frame.and_then(|id| session.mp4_record(id)) {
+        Some(record) => {
+            super::from_report(slice, Sample::inspect_bytes_with(slice.clone(), record))
+        }
+        None => super::from_report(slice, super::Raw::inspect_bytes(slice.clone())),
+    }
+}
+
+pub(super) fn mount_sample(
+    view: &mut InspectView,
+    session: &AnalysisSession,
+    frame: Option<&MediaFrame>,
+    parameters: &VideoParameters,
+) {
     let Some((frame, record)) =
-        frame.and_then(|id| Some((session.frame(id)?, session.mp4_record(id)?)))
+        frame.and_then(|frame| Some((frame, session.mp4_record(frame.id)?)))
     else {
-        return super::from_report(slice, super::Raw::inspect_bytes(slice.clone()));
+        return;
     };
-    let (raw, mut tree, error) =
-        super::from_report(slice, Sample::inspect_bytes_with(slice.clone(), record));
-    let Some(parent) = tree.find_by_path("sample_data").map(|n| n.id) else {
-        return (raw, tree, error);
+    let Some(parent) = view.tree.find_by_path("sample_data").map(|n| n.id) else {
+        return;
     };
-    if record.status == Mp4DescriptionStatus::Encrypted {
+    let slice = &view.raw_bytes;
+    let parsed = if record.status == Mp4DescriptionStatus::Encrypted {
         let ctx = CencSampleInspectCtx {
             info: crate::ingest::mp4::cenc_track(session, record.init, record.source.track_id),
             entry: crate::ingest::mp4::cenc_sample(session, frame.id),
         };
-        let (subtree, layout_err) =
-            super::trace(CencSampleLayout::inspect_bytes_with(slice.clone(), ctx));
-        tree.mount_subtree(parent, 0, subtree);
-        return (raw, tree, error.or(layout_err));
-    }
-    if session
+        Some(super::trace(CencSampleLayout::inspect_bytes_with(
+            slice.clone(),
+            ctx,
+        )))
+    } else if session
         .mp4_description(frame.id)
         .is_some_and(|d| &d.format == b"wvtt")
     {
-        let (subtree, vtt_err) = super::trace(
+        Some(super::trace(
             mp4_formats::boxes::subtitle::WebVttSample::inspect_bytes(slice.clone()),
-        );
-        tree.mount_subtree(parent, 0, subtree);
-        return (raw, tree, error.or(vtt_err));
-    }
-    if frame.kind == FrameKind::Unit && record.status != Mp4DescriptionStatus::Supported {
-        return (raw, tree, error);
-    }
-    let parsed = if let Some(config) = session
+        ))
+    } else if frame.kind == FrameKind::Unit && record.status != Mp4DescriptionStatus::Supported {
+        None
+    } else if let Some(config) = session
         .mp4_description(frame.id)
         .and_then(|desc| desc.av2_config())
     {
@@ -359,11 +366,13 @@ pub(super) fn inspect_sample(
                 )
             })
     };
-    if let Some((subtree, codec_error)) = parsed {
-        tree.mount_subtree(parent, 0, subtree);
-        return (raw, tree, error.or(codec_error));
+    if let Some((subtree, issue)) = parsed {
+        view.mount_unit(
+            parent,
+            subtree,
+            issue.map(analyzer_core::InspectMessage::Invalid),
+        );
     }
-    (raw, tree, error)
 }
 
 fn inspect_frame(session: &AnalysisSession, frame: &MediaFrame) -> Option<InspectView> {
@@ -868,9 +877,7 @@ fn expand_sample(view: &mut InspectView, session: &AnalysisSession, node: NodeId
         let Some(child) = inspect_frame(session, frame) else {
             return false;
         };
-        view.tree
-            .mount_subtree(node, local.start as u32, child.tree)
-            .is_some()
+        view.mount_record(node, local.start as u32, child).is_some()
     } else {
         let old = view.tree.nodes.len();
         append_samples(&mut view.tree, node, session, source);
