@@ -14,6 +14,8 @@ use wire_codec::WireDecode;
 
 #[path = "decode/blocks.rs"]
 mod blocks;
+#[path = "support/rpr/ciip.rs"]
+mod ciip;
 #[path = "decode/deblocking.rs"]
 mod deblocking;
 #[path = "decode/layered.rs"]
@@ -765,9 +767,78 @@ fn mixed_strps_combine_planar_with_the_selected_scaled_or_native_slot() {
 }
 
 #[test]
+fn mixed_strps_weight_each_ciip_reference_before_planar_blending() {
+    let data = ciip::weighted(ciip::WeightSlots::Selected);
+    let pictures = reference_output(
+        &data,
+        4,
+        "57b0865086fc9ee069cf4d5db1833d0c05f334ebd0e1c40595e256383119c6ab",
+    );
+    let aus = assemble(&data);
+    let table = aus[2].slices()[0].controls.weights.as_ref().unwrap();
+    assert_eq!(table.luma_log2_weight_denom, 3);
+    assert_eq!(table.delta_chroma_log2_weight_denom, Some(1));
+    assert_eq!(table.delta_luma_weight_l0, [Some(-1), Some(2)]);
+    assert_eq!(table.luma_offset_l0, [Some(5), Some(-4)]);
+    assert_eq!(table.delta_chroma_weight_l0, [Some([1, -1]), Some([-2, 1])]);
+    assert_eq!(table.delta_chroma_offset_l0, [Some([-2, 3]), Some([5, -3])]);
+    // DecoderApp after in-loop filtering. The scaled slot uses merge_idx
+    // 0, the native slot uses merge_idx 2, and POC 3 consumes the result.
+    for (x, y, slot, source, mv, values) in [
+        (80, 0, 0, 1, [768, 832], [620, 490, 547]),
+        (72, 16, 1, 0, [0, 0], [164, 461, 510]),
+    ] {
+        assert_motion(&pictures[2], (x, y), slot, source, mv);
+        for (c, v) in values.into_iter().enumerate() {
+            let shift = usize::from(c != 0);
+            assert_eq!(
+                pictures[2].rows(c).nth(y as usize >> shift).unwrap()[x as usize >> shift],
+                v
+            );
+        }
+    }
+    assert_motion(&pictures[3], (0, 0), 0, 2, [64, 0]);
+}
+
+#[test]
+fn mixed_strps_do_not_apply_weights_from_unused_active_slots() {
+    let data = ciip::weighted(ciip::WeightSlots::Unused);
+    let pictures = reference_output(
+        &data,
+        4,
+        "3791d46e7174a59c7d0ee5442fe5047e5df97cd7d96c1951598707c83bb29560",
+    );
+    let aus = assemble(&data);
+    let table = aus[3].slices()[0].controls.weights.as_ref().unwrap();
+    assert_eq!(table.delta_luma_weight_l0, [None, Some(-1), Some(2)]);
+    assert!(
+        pictures[3]
+            .block_map()
+            .unwrap()
+            .units()
+            .iter()
+            .all(|cu| matches!(
+                cu.motion,
+                InterMotion::Translational([Some(Translation { ref_idx: 0, .. }), None])
+            ))
+    );
+}
+
+#[test]
 fn mixed_strps_reject_ciip_with_wpp_and_recover_without_picture_hashes() {
+    check_ciip_recovery(
+        RPR_CIIP_P,
+        "36b4b3debfc5b5b243e94aa7e366e4739594a87206e5ba2c5055496e5902a9ef",
+    );
+    check_ciip_recovery(
+        &ciip::weighted(ciip::WeightSlots::Selected),
+        "da346c783db1b7c72a7c47a15de0301f8468d42384882b1654af5d6d8982be25",
+    );
+}
+
+fn check_ciip_recovery(data: &[u8], expected: &str) {
     // Re-encoding with --WaveFrontSynchro=1 changes only this SPS bit.
-    let mut wpp = RPR_CIIP_P.to_vec();
+    let mut wpp = data.to_vec();
     wpp[16] ^= 0x08;
     let bad = blocks::without_suffix_sei_from(&wpp, 0);
     assert!(
@@ -779,7 +850,7 @@ fn mixed_strps_reject_ciip_with_wpp_and_recover_without_picture_hashes() {
             .unwrap()
             .sps_entropy_coding_sync_enabled_flag
     );
-    let good = blocks::without_suffix_sei_from(RPR_CIIP_P, 0);
+    let good = blocks::without_suffix_sei_from(data, 0);
     let mut decoder = Decoder::with_block_maps(128 * 1024);
     decoder.decode(&bad[0]).unwrap().unwrap();
     assert!(matches!(
@@ -797,7 +868,7 @@ fn mixed_strps_reject_ciip_with_wpp_and_recover_without_picture_hashes() {
     }
     assert_eq!(
         native_sha256(&decoder.decode(&good[3]).unwrap().unwrap()),
-        "36b4b3debfc5b5b243e94aa7e366e4739594a87206e5ba2c5055496e5902a9ef"
+        expected
     );
 }
 

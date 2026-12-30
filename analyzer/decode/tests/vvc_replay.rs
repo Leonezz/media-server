@@ -42,6 +42,9 @@ mod vvc_fixture;
 #[path = "../../../codec/vvc/tests/support/refresh.rs"]
 mod refresh;
 
+#[path = "../../../codec/vvc/tests/support/rpr/ciip.rs"]
+mod ciip;
+
 #[path = "vvc_replay/layered.rs"]
 mod layered;
 
@@ -693,10 +696,17 @@ fn rpr_with_prof_replays_both_slots_after_an_unsupported_affine_picture() {
 
 #[test]
 fn rpr_with_ciip_replays_the_scaled_and_native_merge_sources() {
+    check_ciip_replay(include_bytes!(
+        "../../../codec/vvc/tests/vtm-rpr-ciip-p.vvc"
+    ));
+    check_ciip_replay(&ciip::weighted(ciip::WeightSlots::Selected));
+    check_ciip_replay(&ciip::weighted(ciip::WeightSlots::Unused));
+}
+
+fn check_ciip_replay(data: &[u8]) {
     use analyzer_core::ReferenceSource;
     use analyzer_playback::model::SpatialMotion;
 
-    let data = include_bytes!("../../../codec/vvc/tests/vtm-rpr-ciip-p.vvc");
     let session = open("rpr-ciip.vvc", data.to_vec());
     let frames = assemblies(&session).unwrap().frames();
     let expected = sequential(data);

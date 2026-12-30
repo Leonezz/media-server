@@ -160,11 +160,10 @@ impl<'a> Sampler<'a> {
             prof_disabled: ph.ph_prof_disabled_flag,
             col_slot,
             mixed_prediction_lists,
-            // §§8.5.6.1 and 8.5.6.7. Regular P merge keeps its native
-            // prediction or replaces only the selected scaled slot.
-            // Both paths combine Planar before adding the residual.
+            // §§8.5.6.6–7. The walker and the scaled predictor use the
+            // same L0 weight table. Each weights the selected reference
+            // before LMCS, Planar blending and residual addition.
             strp_ciip: seq.sps_ciip_enabled_flag
-                && weights.is_none()
                 && !sps.sps_entropy_coding_sync_enabled_flag
                 && sps.bit_depth_y() <= MAX_STRP_CIIP_BIT_DEPTH
                 && super::resampled_p_strps(au, refs),
