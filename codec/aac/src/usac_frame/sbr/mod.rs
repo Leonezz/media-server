@@ -138,14 +138,59 @@ pub struct SbrPrefix {
     pub progress: SbrProgress,
 }
 
+/// Only inherited controls participate in the next AU. The band table
+/// is immutable and already shared by dependent spectra.
+#[derive(Clone)]
+pub(super) struct SbrHistory {
+    parameters: Option<SbrParameters>,
+    frequencies: Option<Arc<SbrFrequencies>>,
+    grid: Option<LastGrid>,
+}
+
+#[derive(Clone, Copy)]
+struct LastGrid {
+    overhang: u8,
+    envelope: LastEnvelope,
+}
+
+#[derive(Clone, Copy)]
+enum LastEnvelope {
+    Standard,
+    Pvc(Option<u8>),
+}
+
 #[derive(Clone, Copy)]
 struct SbrContext<'a> {
     slot: SbrSlot,
     independent: bool,
-    previous: Option<&'a SbrPrefix>,
+    previous: Option<&'a SbrHistory>,
 }
 
 impl SbrPrefix {
+    pub(super) fn history(&self) -> SbrHistory {
+        let spectral = self.spectrum();
+        let grid = self.timing().and_then(|t| t.grids.first()).map(|g| {
+            let envelope = match g {
+                SbrGrid::Envelope(_) => LastEnvelope::Standard,
+                SbrGrid::Pvc(_) => {
+                    LastEnvelope::Pvc(spectral.and_then(|s| match s.payload.envelopes.first()? {
+                        EnvelopeData::Pvc(pvc) => pvc.last_id(),
+                        _ => None,
+                    }))
+                }
+            };
+            LastGrid {
+                overhang: g.overhang(),
+                envelope,
+            }
+        });
+        SbrHistory {
+            parameters: self.update.parameters(),
+            frequencies: spectral.map(|s| Arc::clone(&s.frequencies)),
+            grid,
+        }
+    }
+
     pub fn timing(&self) -> Option<&SbrTiming> {
         match &self.progress {
             SbrProgress::NeedsPreviousInfo => None,
@@ -186,7 +231,7 @@ impl SbrPrefix {
         slot: SbrSlot,
         active: &UsacConfig,
         independent: bool,
-        previous: Option<&Self>,
+        previous: Option<&SbrHistory>,
         end: usize,
     ) -> AACCodecResult<Self> {
         let start = position(b, end);

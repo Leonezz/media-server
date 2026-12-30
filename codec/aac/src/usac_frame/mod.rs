@@ -48,7 +48,7 @@ pub use fd::{
     ScaleFactorGroup, ScaleFactors, StereoMask, StereoTns, StereoTools, TimeWarp, TnsCoefficients,
     TnsData, TnsFilter, TnsPlacement, TnsWindow,
 };
-pub use history::{FdHistory, FrameContext};
+pub use history::{FdHistory, FrameContext, SyntaxHistory};
 pub use lpd::{
     AcelpCoreMode, AcelpFrame, AcelpSubframe, Division, FdTransition, LpcFilter, LpcMode, LpcSet,
     LpdBlock, LpdCoding, LpdMode, LpdPrefix, LpdTail, PitchIndex, TcxHeader,
@@ -226,7 +226,7 @@ impl UsacFrame {
                             config,
                             active.config,
                             usac_independency_flag,
-                            active.sbr(index),
+                            active.sbr(index).as_ref(),
                             bits.end,
                         )
                         .map(Box::new)

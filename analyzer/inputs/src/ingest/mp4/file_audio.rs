@@ -11,7 +11,7 @@ use crate::{
 use analyzer_core::{Key, model::PreviewLimit};
 use codec_aac::{
     mpeg4_configuration::usac_specific_config::UsacConfig,
-    usac_frame::{FrameContext, SynthesisLimit, UsacFrame},
+    usac_frame::{FdHistory, FrameContext, SyntaxHistory, SynthesisLimit, UsacFrame},
 };
 use codec_ac3::Eac3Config;
 use media_core::sample::{SamplePayload, SourceSpan};
@@ -158,6 +158,12 @@ impl Packet {
     }
 }
 
+/// A successful syntax read need not establish a playable FD predecessor.
+pub(super) enum UsacHistory {
+    Fd(FdHistory),
+    Syntax(SyntaxHistory),
+}
+
 impl Track {
     fn bind_file_audio(
         &mut self,
@@ -221,28 +227,38 @@ impl Track {
         raw: tokio_util::bytes::Bytes,
         config: &UsacConfig,
     ) -> Result<Packet, String> {
-        // A failed parse, unresolved window or unsupported transition cannot
-        // donate arithmetic state to the next indexed access unit.
+        // Take before parsing so a damaged sample cannot bridge a gap.
+        // A valid AU can carry syntax even when synthesis is unavailable.
         let previous = self.usac.take();
-        let context = FrameContext::new(config);
-        let context = previous
-            .as_ref()
-            .map_or(context, |history| context.with_fd_history(history));
-        let frame =
-            UsacFrame::decode_with_exact(raw, context).map_err(|e| inventory::reason(&e))?;
-        match frame.fd_priming(context) {
-            Ok(_) => {}
-            Err(limit @ SynthesisLimit::Unsupported { .. }) => {
-                return Ok(Packet::UnsupportedUsac(limit));
+        let cold = FrameContext::new(config);
+        let (syntax, playback) = match &previous {
+            Some(UsacHistory::Fd(fd)) => {
+                let context = cold.with_fd_history(fd);
+                (context, context)
             }
+            Some(UsacHistory::Syntax(history)) => (cold.with_history(history), cold),
+            None => (cold, cold),
+        };
+        let frame = UsacFrame::decode_with_exact(raw, syntax).map_err(|e| inventory::reason(&e))?;
+        // A syntax-only predecessor cannot replace an embedded pre-roll
+        // for playback. Only a supported, complete FD run can skip it.
+        let packet = match frame.fd_priming(playback) {
+            Ok(_) => {
+                if let Some(fd) = frame.fd_history(config) {
+                    self.usac = Some(UsacHistory::Fd(fd));
+                    return Ok(Packet::Usac {
+                        primed: frame.has_fd_pre_roll(config),
+                    });
+                }
+                Packet::Usac { primed: false }
+            }
+            Err(limit @ SynthesisLimit::Unsupported { .. }) => Packet::UnsupportedUsac(limit),
             // The description owns static restrictions. Keep the sample
             // clock without emitting the same warning for every packet.
-            Err(_) => return Ok(Packet::Usac { primed: false }),
-        }
-        self.usac = frame.fd_history(config);
-        Ok(Packet::Usac {
-            primed: frame.has_fd_pre_roll(config),
-        })
+            Err(_) => Packet::Usac { primed: false },
+        };
+        self.usac = frame.syntax_history(config).map(UsacHistory::Syntax);
+        Ok(packet)
     }
 
     pub(super) fn index_file_audio(

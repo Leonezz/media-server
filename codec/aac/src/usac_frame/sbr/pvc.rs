@@ -1,6 +1,6 @@
 //! The PVC vector is indexed on the sixteen nominal time slots. The
 //! variable trailing border belongs to the noise grid, not this vector.
-use super::{AACCodecError, AACCodecResult, EnvelopeData, SbrGrid, SbrPrefix};
+use super::{AACCodecError, AACCodecResult, LastEnvelope, SbrHistory};
 use crate::sbr::USAC_SLOTS;
 use std::num::NonZeroU8;
 use wire_codec::{BitCursor, InspectLabel, WireSchema};
@@ -115,38 +115,28 @@ impl PvcEnvelope {
         ids
     }
 
-    fn previous_id(previous: Option<&SbrPrefix>) -> AACCodecResult<Option<u8>> {
-        let Some(previous) = previous else {
-            return Ok(None);
-        };
-        if matches!(
-            previous.timing().and_then(|t| t.grids.first()),
-            Some(SbrGrid::Envelope(_))
-        ) {
-            return Err(AACCodecError::InvalidSyntax(
+    pub(super) fn last_id(&self) -> Option<u8> {
+        self.segments
+            .iter()
+            .rev()
+            .find_map(|s| s.pvc_id)
+            .or(self.inherited)
+    }
+
+    fn previous_id(previous: Option<&SbrHistory>) -> AACCodecResult<Option<u8>> {
+        match previous.and_then(|p| p.grid).map(|g| g.envelope) {
+            Some(LastEnvelope::Standard) => Err(AACCodecError::InvalidSyntax(
                 "PVC ID reuse after a non-PVC frame",
-            ));
+            )),
+            Some(LastEnvelope::Pvc(id)) => Ok(id),
+            None => Ok(None),
         }
-        Ok(
-            match previous
-                .spectrum()
-                .and_then(|s| s.payload.envelopes.first())
-            {
-                Some(EnvelopeData::Pvc(p)) => p
-                    .segments
-                    .iter()
-                    .rev()
-                    .find_map(|s| s.pvc_id)
-                    .or(p.inherited),
-                _ => None,
-            },
-        )
     }
 
     pub(super) fn read(
         b: &mut impl BitCursor,
         independent: bool,
-        previous: Option<&SbrPrefix>,
+        previous: Option<&SbrHistory>,
     ) -> AACCodecResult<Self> {
         let f = &Self::F;
         let div_mode = b.try_map_bits(f.div_mode, 3, |v| PvcDivision::try_from(v as u8))?;

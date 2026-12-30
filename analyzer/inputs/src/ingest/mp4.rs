@@ -569,7 +569,7 @@ struct Track {
     presentation: Option<AudioPresentation>,
     seen_audio: bool,
     flac: flac::Sequence,
-    usac: Option<codec_aac::usac_frame::FdHistory>,
+    usac: Option<file_audio::UsacHistory>,
 }
 
 impl Track {

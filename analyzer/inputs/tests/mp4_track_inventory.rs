@@ -2899,6 +2899,44 @@ fn a_cold_dependent_usac_sample_retains_its_clock_and_undecoded_spectrum() {
 }
 
 #[test]
+fn usac_index_checks_pvc_reuse_only_across_contiguous_sbr_frames() {
+    // A non-PVC envelope makes PVC ID reuse invalid. Without the previous
+    // header, the payload must stop before that field and remain available.
+    let asc = &[0xf9, 0x46, 0x23, 0x61, 0, 0xab, 0x20];
+    let header = &[0, 0, 3, 0x90, 0x53, 0xf9, 0x6c, 0, 0, 0, 0][..];
+    let reuse = &[0, 0, 2, 0x11, 0x80, 4, 0][..];
+    let bytes = audio_file(
+        aac_entry(1, asc),
+        &[
+            (header, 2048),
+            (reuse, 2048),
+            (reuse, 2048),
+            (header, 2048),
+            (reuse, 2048),
+        ],
+        |_| {},
+    );
+    let s = analyzer_inputs::Inputs::from_bytes("pvc.m4a", bytes, None).unwrap();
+    let damaged: Vec<_> = s
+        .frames
+        .iter()
+        .filter(|f| f.is_corrupted)
+        .map(|f| f.id)
+        .collect();
+    assert_eq!(damaged, [FrameId(2), FrameId(5)]);
+    let caps = s.track_capabilities(TrackId(0)).unwrap();
+    assert!(!caps.preview_compatible && caps.syntax_inspectable);
+    assert_eq!(
+        s.diagnostics
+            .iter()
+            .filter(|d| d.code == "MP4_INVALID_SAMPLE")
+            .count(),
+        2
+    );
+    assert_eq!(s.mp4_record(FrameId(3)).unwrap().clock().unwrap().dts, 4096);
+}
+
+#[test]
 fn usac_sbr_payload_keeps_sample_offsets_and_isolates_a_bad_pvc_mode() {
     use wire_codec::{BitHit, BitPos, NodeStatus};
     // A 48 kHz mono, 2:1 SBR ASC and a zero-band FD core followed by

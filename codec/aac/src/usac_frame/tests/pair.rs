@@ -161,10 +161,8 @@ fn fac_uses_actual_window_duration_and_checks_the_previous_domain() {
     let (next, _) = after(MONO, &acelp, long);
     assert_eq!(transition(&next).fac_gain, 69);
     let (tcx, _) = checked(MONO, TCX);
-    let cfg = UsacConfig::decode_exact(MONO).unwrap();
     for prior in [&next, &tcx] {
-        let ctx = FrameContext::new(&cfg).with_previous(prior);
-        let (_, tree) = rejected_with(ctx, long);
+        let tree = rejected_after(MONO, prior, long);
         let node = tree.find_by_path("fac_data_present").unwrap();
         assert_eq!(node.status, NodeStatus::Invalid);
         assert_eq!(tree.diagnostics[0].node_id, node.id);
@@ -275,9 +273,7 @@ fn an_unlocated_right_stream_still_has_a_known_coding_domain() {
     ];
     let (fresh, _) = checked(PAIR, data);
     assert!(stereo_channels(&fresh).1.fac_data.is_some());
-    let config = UsacConfig::decode_exact(PAIR).unwrap();
-    let ctx = FrameContext::new(&config).with_previous(&cold);
-    let (_, tree) = rejected_with(ctx, data);
+    let tree = rejected_after(PAIR, &cold, data);
     let field = tree
         .find_by_path("second_channel.fd_channel_stream.fac_data_present")
         .unwrap();
@@ -315,15 +311,13 @@ fn a_completed_left_tcx_locates_the_fd_stream_but_a_cold_one_does_not() {
         );
         span(&tree, "coded_data", 25, 32);
         assert!(tree.find_by_path("second_channel").is_none());
-        let config = UsacConfig::decode_exact(PAIR).unwrap();
-        let ctx = FrameContext::new(&config).with_previous(&cold);
         let after_fd = &[0xa0, 0x00, 0x00, 0x64, 0x00, 0x03, 0x00, 0xfd, 0xbf, 0xb0];
         let (good, bad) = match mode {
             CoreMode::FrequencyDomain => (after_fd.as_slice(), MIXED),
             CoreMode::LinearPrediction => (MIXED, after_fd.as_slice()),
         };
         after(PAIR, &cold, good);
-        let (_, tree) = rejected_with(ctx, bad);
+        let tree = rejected_after(PAIR, &cold, bad);
         let node = tree
             .find_by_path("second_channel.lpd_channel_stream.core_mode_last")
             .unwrap();

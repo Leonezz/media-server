@@ -371,6 +371,41 @@ fn unsupported_synthesis_does_not_block_tcx_or_sbr_syntax() {
 }
 
 #[test]
+fn ingestion_retains_lpd_syntax_through_a_conflicting_random_access_pre_roll() {
+    // The embedded FD child would reject the outer TCX's LPD predecessor.
+    // The real predecessor makes this AU and the next dependent one valid.
+    let transition = &[
+        0xc1, 0x20, 0x20, 0, 0xd1, 0x48, 1, 4, 0x9e, 0x36, 0xd1, 0x94, 0, 0x0c, 3, 0xf6,
+    ][..];
+    let next = &[0x23, 0x28, 0, 1, 0, 0xfd, 0x80][..];
+    let s = file(&[(PRE_ROLL, &[ROLL_LPD, transition, next])]);
+    for i in 1..=3 {
+        let frame = s.frame(FrameId(i)).unwrap();
+        assert!(!frame.is_corrupted, "AU {i}: {:?}", s.diagnostics);
+        assert!(!record_preview_compatible(&s, frame));
+    }
+    let view = crate::audio::expanded_unit(&s, FrameId(3));
+    let tree = &view.tree;
+    assert!(tree.find_by_path("previous_window_missing").is_none());
+    assert!(
+        tree.find_by_path("tcx_coding[0].arith_reset_flag")
+            .is_some()
+    );
+    assert_eq!(
+        tree.find_by_path("byte_alignment")
+            .unwrap()
+            .span
+            .wire_bits(),
+        6
+    );
+
+    let cold = file(&[(PRE_ROLL, &[transition, next])]);
+    assert!(cold.frame(FrameId(1)).unwrap().is_corrupted);
+    let view = crate::audio::expanded_unit(&cold, FrameId(2));
+    assert!(view.tree.find_by_path("previous_window_missing").is_some());
+}
+
+#[test]
 fn reverse_seek_restores_the_model_and_filterbank_on_both_core_clocks() {
     for (asc, n, first, next) in [
         (MONO, 1024, -0.016308485, 0.038582068),
