@@ -30,7 +30,7 @@ fn check(units: &[VvcNalUnit], reason: Option<&str>) {
 fn vcl_ceilings_are_independent_of_the_nal_transport_schedule() {
     // VTM 24.0 Main 10, level 4. Keep the APS, VCL and DPH, with
     // BP, PT and DUI external. Only the three SPS scales change.
-    let mut units = first(DU, 10);
+    let mut units = first(ORIGINAL_DU, 10);
     units.retain(|n| n.header().nal_unit_type != VvcNaluType::PrefixSeiNut);
     let original = units[0].clone();
     for (rate, size, du, reason) in [
@@ -259,7 +259,7 @@ fn dci_uses_declared_schedules_not_the_sps_level_or_one_schedule_index() {
 
 #[test]
 fn dci_covers_vcl_du_even_when_the_nal_limits_fit() {
-    let mut units = first(DU, 10);
+    let mut units = first(ORIGINAL_DU, 10);
     units.retain(|n| n.header().nal_unit_type != VvcNaluType::PrefixSeiNut);
     units.insert(0, dci::capability(&[|s| main_ten(48, s)]));
     let original = units[1].clone();
@@ -367,4 +367,151 @@ fn dci_hrd_extrema_above_u32_units_cannot_wrap_into_any_finite_tier() {
         units.insert(1, max.clone());
         check(&units, reason);
     }
+}
+
+const ORIGINAL_DU: &[u8] = include_bytes!("../../../../../../tests/vtm-du.vvc");
+const INITIAL_TILES: &str = "tile count exceeds the initial HRD AU limit";
+
+fn rejected_at_initial_au(units: &[VvcNalUnit], expected: &str, index: usize) {
+    // The physical splitter has no chosen OLS or operating point.
+    physical(units.to_vec()).unwrap();
+    for mut reader in [
+        VvcAccessUnitAssembler::default(),
+        VvcAccessUnitAssembler::default()
+            .with_operating_point(VvcOperatingPoint::try_new(0, 0).unwrap()),
+    ] {
+        for (i, n) in units.iter().enumerate() {
+            assert!(reader.push(n.clone(), i).unwrap().is_none());
+        }
+        let mut at = None;
+        let result = reader.finish_tracked(|&id| at = Some(id), Err, |_| {});
+        assert!(
+            matches!(&result, Err(VvcCodecError::InvalidPicture { reason }) if *reason == expected),
+            "{:?}",
+            result.err()
+        );
+        assert_eq!(at, Some(index));
+        // The invalid AU must not be committed.
+        for (i, n) in first(DU, 10).into_iter().enumerate() {
+            assert!(reader.push(n, i).unwrap().is_none());
+        }
+        assert_eq!(reader.finish().unwrap().unwrap().slices().len(), 2);
+    }
+}
+
+#[test]
+fn au_zero_requires_an_applicable_buffering_period() {
+    let original = first(ORIGINAL_DU, 10);
+    rejected_at_initial_au(&original, INITIAL_TILES, 6);
+    let mut external = original.clone();
+    external.retain(|n| n.header().nal_unit_type != VvcNaluType::PrefixSeiNut);
+    check(&external, None);
+
+    // No established BP. A malformed optional message with no consuming
+    // PT or DUI cannot be used to infer an initialization point either.
+    let mut malformed = external.clone();
+    malformed.insert(2, prefix(0, vec![0, 1, 0x59]));
+    check(&malformed, None);
+
+    // The BP alone supplies the initialization point. No PT interval
+    // is needed and timing messages may also be provided externally.
+    let mut only_bp = external.clone();
+    only_bp.insert(2, original[2].clone());
+    rejected_at_initial_au(&only_bp, INITIAL_TILES, 4);
+
+    // The later IDR starts a new CVS, but does not establish AU 0,
+    // regardless of where the first BP came from.
+    for first_au in [external, first(DU, 10)] {
+        let mut reader = VvcAccessUnitAssembler::default();
+        for picture in [&first_au, &original] {
+            for n in picture {
+                assert!(reader.push(n.clone(), ()).unwrap().is_none());
+            }
+            assert!(reader.finish_access_unit().unwrap().is_some());
+        }
+    }
+}
+
+#[test]
+fn one_tile_two_slices_report_the_second_vcl_after_a_dui() {
+    // VTM 24.0, same flat input as DU, transposed to 64×128 with
+    // --Level=4 --TileRowHeightArray=2 --RectSlicePositions="0 0 1 1".
+    // Keep DU's HRD parameters (omitted by the one-tile encoder), BP,
+    // PT, DUIs and DPH. The following PPS, PH and VCL are VTM output.
+    let mut units = first(ORIGINAL_DU, 10);
+    units[0] = edited(&units[0], |s| {
+        assert_eq!(&s[7..10], &[0x20, 0x40, 0x82]);
+        s[7..10].copy_from_slice(&[0x41, 1, 2]);
+    });
+    units[1] = nal(
+        VvcNaluType::PpsNut,
+        &[
+            0, 0, 0x41, 1, 2, 7, 0xa2, 0x5c, 0x84, 3, 0x3d, 0x90, 0xb2, 0xcb, 1,
+        ],
+    );
+    units[5] = nal(VvcNaluType::PhNut, &[0x88, 0, 0x80]);
+    units[6] = nal(VvcNaluType::IdrNLp, &[1, 0xbe, 0xe8, 0x73, 0xd8]);
+    units[8] = nal(VvcNaluType::IdrNLp, &[0x41, 0xbe, 0xe8, 0x73, 0xd8]);
+    rejected_at_initial_au(&units, "slice count exceeds the initial HRD AU limit", 8);
+    units[0] = edited(&units[0], |s| s[3] = 255);
+    let au = VvcAccessUnit::try_new(None, units).unwrap();
+    assert_eq!(au.config().picture().tile_count(), 1);
+    assert_eq!(au.slices().len(), 2);
+}
+
+#[test]
+fn initial_bounds_use_the_sps_canvas_and_the_real_hrd_row() {
+    use wire_codec::{BitRead, RbspBitReader};
+    let mut units = first(ORIGINAL_DU, 10);
+    let sps = units[0].clone();
+    // Fix the actual PPS at 128×64, vary the SPS maximum around
+    // floor(25 * 640 * height / 2228224) == 2.
+    for height in [272, 280] {
+        let mut b = MsbBitWriter::new();
+        let mut r = RbspBitReader::new(sps.payload());
+        b.write_bits(50, r.read_bits(50).unwrap()).unwrap();
+        assert!(!r.read_bit().unwrap());
+        b.write_bit(true); // sps_res_change_in_clvs_allowed_flag
+        assert_eq!((r.read_ue().unwrap(), r.read_ue().unwrap()), (128, 64));
+        b.write_ue(640).unwrap();
+        b.write_ue(height).unwrap();
+        while r.more_rbsp_data() {
+            b.write_bit(r.read_bit().unwrap());
+        }
+        b.write_rbsp_trailing_bits();
+        units[0] = VvcNalUnit::try_new(sps.header(), b.into_ebsp_bytes()).unwrap();
+        if height == 272 {
+            rejected_at_initial_au(&units, INITIAL_TILES, 6);
+        } else {
+            check(&units, None);
+        }
+    }
+
+    // Replace fixed_pic_rate_general_flag=1 and duration_minus1=0
+    // with two clear fixed-rate flags and explicit low_delay_hrd_flag.
+    for low_delay in [false, true] {
+        units[0] = edited(&sps, |s| {
+            assert_eq!(s[121], 0xe0);
+            for i in (122..s.len()).rev() {
+                s[i] = s[i] >> 1 | s[i - 1] << 7;
+            }
+            s[121] = 0x80 | u8::from(low_delay) << 4;
+        });
+        if low_delay {
+            let au = VvcAccessUnit::try_new(None, units.clone()).unwrap();
+            let hrd = au.config().sequence().timing_hrd.as_ref().unwrap();
+            assert_eq!(hrd.sublayers[0].low_delay_hrd_flag, Some(true));
+            assert!(VvcHrdClock::default().observe(&au).is_err());
+        } else {
+            rejected_at_initial_au(&units, INITIAL_TILES, 6);
+        }
+    }
+    // The next known level is not an upper bound for this ratio.
+    for code in [65, 255] {
+        units[0] = edited(&sps, |s| s[3] = code);
+        check(&units, None);
+    }
+    // Main 10 Still Picture is subject to A.4.1, but not A.4.2.
+    units[0] = edited(&sps, |s| s[2] = 65 << 1);
+    check(&units, None);
 }

@@ -200,10 +200,10 @@ fn explicit_count_and_treatment_require_only_the_sps_used_by_this_picture() {
 
 #[test]
 fn inferred_vps_binds_tid_single_layer_fraction_and_general_level() {
-    // FFmpeg trace_headers: sps_max_sublayers_minus1=0, general_level_idc=64.
+    // The DU timing fixture has only TID 0 and uses level 15.5.
     for (field, value) in [(2, 1), (4, 1), (5, 48)] {
         let mut readers = Readers::default();
-        let mut data = sli(64, None);
+        let mut data = sli(255, None);
         readers.picture(&picture(DU, data.clone()), None);
         data[field] = value;
         readers.picture(&picture(DU, data), Some(2));
@@ -214,7 +214,7 @@ fn inferred_vps_binds_tid_single_layer_fraction_and_general_level() {
 fn first_au_appearance_and_content_hold_until_a_new_cvs() {
     let stream = first(DU, 17);
     let mut p = stream[10..].to_vec();
-    let original = sli(64, None);
+    let original = sli(255, None);
     let mut changed = original.clone();
     changed[2] |= 0x10; // sli_cbr_constraint_flag
     p.insert(0, prefix(0, original.clone()));
@@ -236,7 +236,7 @@ fn inherited_sli_checks_the_new_picture_unless_replaced_in_the_first_au() {
     let mut readers = Readers::default();
     readers.picture(&picture(TWO, sli(48, None)), None);
     readers.picture(&first(MIXED, 6), Some(3)); // first VCL using the mixed SPS
-    readers.picture(&picture(DU, sli(64, None)), None);
+    readers.picture(&picture(DU, sli(255, None)), None);
     readers.picture(&picture(TWO, sli(48, Some(2))), None);
 }
 
@@ -280,7 +280,7 @@ fn unused_sps_and_invalid_messages_do_not_supply_level_fields() {
 #[test]
 fn exact_sli_bytes_include_extensions_and_not_the_container() {
     let level = |extension| {
-        let mut body = sli(64, None);
+        let mut body = sli(255, None);
         body[1] += 1;
         body.push(extension);
         body

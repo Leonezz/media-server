@@ -3,7 +3,9 @@
 use super::*;
 use wire_codec::{BitWrite, MsbBitWriter};
 
-pub(super) const DU: &[u8] = include_bytes!("../../../../tests/vtm-du.vvc");
+#[path = "../../../../tests/support/du.rs"]
+mod du;
+pub(super) const DU: &[u8] = &du::compliant_du();
 const WIDTHS: [u8; 5] = [16, 9, 9, 7, 16];
 const VALUES: [u32; 8] = [45000; 8];
 

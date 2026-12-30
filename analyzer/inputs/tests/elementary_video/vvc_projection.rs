@@ -6,6 +6,9 @@ use analyzer_inputs::{
     ingest::elementary::{VvcProjection, VvcRestartParameter},
 };
 
+#[path = "../../../../codec/vvc/tests/support/du.rs"]
+mod du;
+
 const BOTH: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ols.vvc");
 const GROUPED: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-grouped.vvc");
 const ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp.vvc");
@@ -128,7 +131,7 @@ fn explicit_ols_uses_the_same_file_and_memory_reader_and_keeps_nonzero_layer_ids
 fn vvc_picture_timing_uses_the_buffering_period_of_its_own_au_or_predecessor() {
     use wire_codec::{BitHit, BitPos};
     // VTM 24.0 inserts an emulation-prevention byte inside each 9-bit delay.
-    const DU: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-du.vvc");
+    const DU: &[u8] = &du::compliant_du();
     let path = "pic_timing.pt_dpb_output_delay";
     for options in [InputOptions::default(), selected("0:0")] {
         let s = options

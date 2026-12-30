@@ -1,6 +1,8 @@
 //! Integration tests for MPEG-TS (188B) and M2TS (192B) ingestion, WireInspect,
 //! multi-packet AVC/HEVC/Opus/AAC/MP3/AC-3 indexing, RTP MP2T grafting, and lineage.
 
+#[path = "../../../codec/vvc/tests/support/du.rs"]
+mod du;
 #[path = "mpegts/parameters.rs"]
 mod parameters;
 #[path = "mpegts/vvc_fixture.rs"]
@@ -925,7 +927,7 @@ fn vvc_picture_timing_follows_the_logical_nal_across_pes_boundaries() {
 
     // Split the PT immediately before its emulation-prevention byte. The
     // second PT uses the first AU's BP, with a fresh physical NAL range.
-    const DU: &[u8] = include_bytes!("../../../codec/vvc/tests/vtm-du.vvc");
+    const DU: &[u8] = &du::compliant_du();
     // H.222.0 needs an AU delimiter. Reuse the VTM IDR and P delimiters.
     let head = [&vvc_fixture::VTM[..7], &DU[..214]].concat();
     let tail = [&vvc_fixture::VTM[364..371], &DU[336..]].concat();

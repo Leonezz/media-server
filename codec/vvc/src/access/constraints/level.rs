@@ -4,8 +4,8 @@ use super::{MAX_TEMPORAL_ID, ProfileMode, VvcPictureParameters, VvcSequenceHeade
 use crate::{
     VvcCodecError, VvcCodecResult, VvcNaluHeader, VvcProfileTierLevel,
     access::{
-        VvcCpbSchedule, VvcDpbParameters, VvcGeneralTimingHrd, VvcHrdSublayer, VvcVideoParameters,
-        layers,
+        VvcConfig, VvcCpbSchedule, VvcDpbParameters, VvcGeneralTimingHrd, VvcHrdSublayer,
+        VvcVideoParameters, layers,
         pps::{MAX_SLICES, MAX_TILE_COLS, MAX_TILES},
     },
 };
@@ -372,6 +372,51 @@ impl Geometry {
                 (mode != ProfileMode::Still && self.exceeds_dpb(limits, dpb)).then_some(Issue::Dpb)
             })
     }
+}
+
+/// §§A.4.2 c/i, C.1 and C.2.3. With a non-low-delay schedule,
+/// AU 0 is removed at its nominal time, for both AU and DU operation.
+/// In a single-layer OLS its maximum sample count is the SPS canvas.
+/// Return the first excess slice, or the first VCL for a PPS grid issue.
+pub(in crate::access) fn initial_partition_issue(
+    config: &VvcConfig,
+    htid: u8,
+    external_htid: bool,
+    slices: usize,
+) -> Option<(usize, &'static str)> {
+    let sps = config.sequence();
+    let p = &sps.prefix;
+    let ptl = p.profile_tier_level.as_deref()?;
+    if !config.is_independent_layer() || ptl.profile()?.1 == ProfileMode::Still {
+        return None;
+    }
+    let hrd = sps.timing_hrd.as_ref()?;
+    let row = VvcHrdSublayer::for_tid(&hrd.sublayers, p.sps_max_sublayers_minus1, htid)?;
+    if row.low_delay_hrd_flag == Some(true)
+        || (row.nal_schedules.is_empty() && row.vcl_schedules.is_empty())
+    {
+        return None;
+    }
+    // This quotient is not monotone across levels. Unlike a fixed upper
+    // limit it cannot be tested using a ceiling for a reserved level.
+    let code = if config.vps().is_some() || external_htid {
+        ptl.level_for_sublayer(htid)
+    } else {
+        ptl.general_level_idc
+    };
+    let limits = Limits::for_level(VvcLevelIdc::try_from(code).ok()?)?;
+    let max = u64::from(limits.samples);
+    let area = Geometry::new(
+        p.sps_pic_width_max_in_luma_samples,
+        p.sps_pic_height_max_in_luma_samples,
+    )
+    .area;
+    let allowed = |count: u32| (u64::from(count) * area.min(max) / max).max(1) as usize;
+    if config.picture().tile_count() as usize > allowed(limits.tiles) {
+        return Some((0, "tile count exceeds the initial HRD AU limit"));
+    }
+    let limit = allowed(limits.slices);
+    (slices > limit).then_some((limit, "slice count exceeds the initial HRD AU limit"))
 }
 
 // §C.1 steps 4 and 6 select the applicable OLS and test both AU

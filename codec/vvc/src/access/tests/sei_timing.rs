@@ -191,7 +191,8 @@ fn vtm_du_bp_is_identical_before_and_after_binding_the_picture() {
     // Supply PT and DUI per D.4/D.5 and correct the encoder's zero
     // alternative pairs to the two signalled default pairs (D.3.2).
     // Both pictures retain the encoder's original DPH.
-    let bytes = Bytes::from_static(include_bytes!("../../../tests/vtm-du.vvc"));
+    // Select level 15.5 for the two-slice initial AU (§A.4.2).
+    let bytes = Bytes::from_static(buffering::DU);
     let stream = VvcAnnexB::decode_exact(bytes.clone()).unwrap();
     let raw = &stream.units()[2];
     let VvcSyntax::Sei(sei) = raw.nal.syntax() else {

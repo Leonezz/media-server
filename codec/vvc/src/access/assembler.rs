@@ -1409,6 +1409,31 @@ impl<T> VvcAccessUnitAssembler<T> {
                         at(&self.units[i].1);
                         return Err(error);
                     }
+                    // §C.1 step 5. Require a current whole-OLS BP and a
+                    // witness for the selected Htid. A later BP (including
+                    // at a CVS change) does not restart the HRD.
+                    let htid = operating_point.highest_tid();
+                    if matches!(self.sequence, Sequence::Start)
+                        && refresh
+                        && picture.header.temporal_id() == htid
+                        && checked.targets.hrd.has_applicable_period(htid)
+                        && let Some((slice, reason)) =
+                            super::constraints::level::initial_partition_issue(
+                                &picture.config,
+                                htid,
+                                external_htid,
+                                picture.slices.len(),
+                            )
+                    {
+                        let (_, tag) = self
+                            .units
+                            .iter()
+                            .filter(|(n, _)| !n.must_discard() && n.header().nal_unit_type.is_vcl())
+                            .nth(slice)
+                            .expect("bound VCL in picture");
+                        at(tag);
+                        return Err(VvcCodecError::picture(reason));
+                    }
                     targets = checked.targets;
                     if let Err((i, error)) = checked.drap.bind(&mut picture) {
                         at(&self.units[i].1);

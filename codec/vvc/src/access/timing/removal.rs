@@ -20,6 +20,12 @@ struct Period {
     deltas: Option<Arc<[u32]>>,
 }
 
+impl Period {
+    fn covers(&self, htid: u8) -> bool {
+        self.selected == htid && htid <= self.highest
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Delays {
     nal_hrd: bool,
@@ -47,6 +53,10 @@ pub(in crate::access) struct Signal {
 }
 
 impl Signal {
+    pub(in crate::access) fn has_applicable_period(&self, htid: u8) -> bool {
+        matches!(&self.bp, Binding::Bound(period) if period.covers(htid))
+    }
+
     pub(in crate::access) fn note(
         &mut self,
         timing: VvcSeiTiming,
@@ -310,8 +320,7 @@ impl VvcHrdClock {
         // (1605), (1608), (1610). AU-level operation is possible even
         // when DU information is present. Never substitute DU sub-ticks.
         if !unit.config().is_independent_layer()
-            || period.selected != htid
-            || htid > period.highest
+            || !period.covers(htid)
             || period.alternative
             || (active.is_some() && start && period.concatenation)
             || row.low_delay_hrd_flag == Some(true)
