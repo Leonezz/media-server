@@ -726,6 +726,35 @@ fn replay_recovers_the_delayed_core_from_the_last_embedded_unit() {
 }
 
 #[test]
+fn a_seventh_quad_rate_patch_fails_only_during_rendering() {
+    use yams_diagnostics::Diagnostic;
+
+    let asc = &[0xf9, 0x46, 0x23, 0x81, 0, 0x0f, 0xa0];
+    let au = &[0x80, 0, 0x04, 0x10, 0, 0x02, 0xd0, 0, 0, 0x58, 0];
+    let s = file(&[(asc, &[au])]);
+    let id = FrameId(1);
+    assert!(!s.frame(id).unwrap().is_corrupted, "{:?}", s.diagnostics);
+    let view = crate::audio::expanded_unit(&s, id);
+    assert!(view.tree.diagnostics.is_empty());
+    assert!(view.tree.find_by_path("sbr_sinusoidal_coding[0]").is_some());
+    assert!(view.tree.find_by_path("coded_data").is_none());
+
+    let mut decoder = UsacDecoder::default();
+    let error = decoder.decode_audio(&s, id).unwrap_err();
+    let DecodeError::DecoderFailed(failure) = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(failure.frame_id(), id);
+    assert_eq!(failure.stage(), "usac.decode");
+    assert_eq!(failure.diagnostic().unwrap().code(), "aac.usac.sbr_patches");
+    assert!(matches!(
+        find_source::<codec_aac::decode::usac::DecodeError>(&failure),
+        Some(codec_aac::decode::usac::DecodeError::SbrPatches { bit: 21 })
+    ));
+    assert!(decoder.active.is_none());
+}
+
+#[test]
 fn active_sbr_tools_report_a_sample_limit_and_keep_the_selected_syntax() {
     for (asc, sample, path, bit, tool) in [
         (
