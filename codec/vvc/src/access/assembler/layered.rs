@@ -645,7 +645,6 @@ pub struct VvcLayeredAccessUnitAssembler<T = ()> {
     splitter: VvcAccessUnitSplitter<T>,
     reader: VvcAccessUnitAssembler<T>,
     layers: [Sequence; LAYERS],
-    formats: [Option<(crate::VvcChromaFormat, u8)>; LAYERS],
     ended: bool,
 }
 
@@ -682,7 +681,6 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
             reader,
             plan,
             layers: std::array::from_fn(|_| Sequence::Start),
-            formats: [None; LAYERS],
             ended: false,
         })
     }
@@ -767,9 +765,6 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
             ));
         }
         let starts_cvs = au.starts_cvs();
-        if starts_cvs {
-            self.formats.fill(None);
-        }
         // The projected splitter checked the AU-level refresh flag. Full
         // slice types are only available after binding this PU's parameters.
         let aud = aud_unit(&au.units).map(|(a, _)| *a);
@@ -813,22 +808,6 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
                 at(&self.reader.units[index].1);
                 return Err(error);
             }
-            let prefix = &picture.config.sequence().prefix;
-            let format = (
-                prefix.sps_chroma_format_idc,
-                prefix.sample_format.expect("bound SPS").sps_bitdepth_minus8,
-            );
-            let mut references = picture.config.reference_layers();
-            while references != 0 {
-                let reference = references.trailing_zeros() as usize;
-                if self.formats[reference].is_some_and(|f| f != format) {
-                    return Err(VvcCodecError::picture(
-                        "sample format differs between dependent layers",
-                    ));
-                }
-                references &= references - 1;
-            }
-            self.formats[index] = Some(format);
             for slice in &picture.slices {
                 if i == 0 && slice.nal_unit_type.is_irap() && slice.slice_type() != VvcSliceType::I
                 {

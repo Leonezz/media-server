@@ -954,3 +954,145 @@ fn gci_external_does_not_reuse_the_previous_pictures_inferred_sps() {
         current[5]
     );
 }
+
+// Replace sps_bitdepth_minus8 = ue(2) with the equally long ue(1).
+// VTM 24 spatial has this field at physical bits [87,90) in both SPSs.
+fn nine_bit_sps(n: &VvcNalUnit) -> VvcNalUnit {
+    let report = VvcSequenceHeader::inspect_bytes(n.payload().clone());
+    let field = report
+        .tree
+        .nodes
+        .iter()
+        .find(|f| f.name() == "sps_bitdepth_minus8")
+        .unwrap();
+    assert_eq!(field.span.effective_bits, 3);
+    let last = field.span.start.to_wire_bits() as usize + 2;
+    let value = edited(n, |s| s[last / 8] ^= 0x80 >> (last % 8));
+    let seq = VvcSequenceHeader::inspect_bytes(value.payload().clone())
+        .parsed
+        .unwrap();
+    assert_eq!(seq.prefix.sample_format.unwrap().sps_bitdepth_minus8, 1);
+    value
+}
+
+#[test]
+fn dependent_formats_before_ols_projection() {
+    let mut units = spatial();
+    let mut other = units.clone();
+    other[8] = nine_bit_sps(&other[8]);
+    // The OLS DPB permits both values. OLS 0 would entirely remove
+    // the enhancement PU. The original VCLs still bind both SPSs.
+    assert_eq!(physical(other.clone()).err(), Some(12));
+    other[3] = nine_bit_sps(&other[3]);
+    physical(other).unwrap();
+    // No mismatch on a spare SPS in a dependent layer.
+    let spare = edited(&nine_bit_sps(&units[8]), |s| s[0] = 0x21);
+    units.insert(9, spare);
+    physical(units).unwrap();
+    // Shared OLS membership alone is not a dependency.
+    let mut grouped = first_au(include_bytes!("../../../tests/vtm-grouped.vvc"), 13);
+    grouped[8] = nine_bit_sps(&grouped[8]);
+    physical(grouped).unwrap();
+}
+
+#[test]
+fn dependent_formats_include_chroma_even_if_dpb_permits_422() {
+    let mut units = spatial();
+    // Increase the DPB limit to 4:4:4 and signal 4:2:2 on the upper
+    // layer. Remove the two 4:2:0-only collocation flags, the first
+    // two bits of the final three bytes before packing this SPS.
+    units[2] = edited(&units[2], |v| v[23] |= 2);
+    physical(units.clone()).unwrap();
+    let mut s = unescape_ebsp_to_rbsp(units[8].payload()).into_owned();
+    s[1] ^= 0x18;
+    let start = s.len() - 3;
+    let [a, b, c] = s[start..] else {
+        unreachable!()
+    };
+    s[start..].copy_from_slice(&[(a << 2) | (b >> 6), (b << 2) | (c >> 6), c << 2]);
+    s.pop(); // the original stop bit moved to the preceding byte
+    units[8] = VvcNalUnit::try_new(units[8].header(), rbsp_vec_to_ebsp_bytes(s)).unwrap();
+    let upper = VvcSequenceHeader::inspect_bytes(units[8].payload().clone())
+        .parsed
+        .unwrap();
+    assert_eq!(
+        upper.prefix.sps_chroma_format_idc,
+        crate::VvcChromaFormat::Yuv422
+    );
+    assert_eq!(physical(units).err(), Some(12));
+}
+
+#[test]
+fn dependent_formats_external_sets_are_checked_on_first_use() {
+    let input = spatial();
+    let survey: VvcLayerSurvey = input.iter().map(VvcNalUnit::header).collect();
+    let first = physical(input).unwrap();
+    let point = VvcOperatingPoint::try_new(1, 0).unwrap();
+    let selection = survey.select_ols(&first, Some(point), None).unwrap();
+    let (parameters, picture): (Vec<_>, Vec<_>) = selection
+        .extract_au(first)
+        .unwrap()
+        .into_iter()
+        .partition(|(n, _)| selection.includes_parameter(n.header()));
+    let VvcOlsSelection::Layered(plan) = selection else {
+        panic!()
+    };
+    for mismatch in [false, true] {
+        let mut sets: Vec<_> = parameters.iter().map(|(n, _)| n.clone()).collect();
+        let upper = sets
+            .iter_mut()
+            .find(|n| {
+                n.header().nal_unit_type == VvcNaluType::SpsNut
+                    && n.header().nuh_layer_id.get() == 1
+            })
+            .unwrap();
+        if mismatch {
+            *upper = nine_bit_sps(upper);
+        }
+        let mut reader =
+            VvcLayeredAccessUnitAssembler::try_with_parameter_sets(plan.clone(), &sets).unwrap();
+        for (n, src) in &picture {
+            assert!(reader.push(n.clone(), *src.original()).unwrap().is_none());
+        }
+        let mut at = None;
+        let result = reader.finish_tracked(|&i| at = Some(i));
+        assert_eq!(result.is_err(), mismatch, "{:?}", result.err());
+        if mismatch {
+            assert_eq!(at, Some(12));
+        }
+    }
+}
+
+#[test]
+fn dependent_formats_end_of_sequence_and_sparse_access_units() {
+    use VvcNaluType::EosNut;
+    let units = first_au(include_bytes!("../../../tests/vtm-spatial.vvc"), 19);
+    let mut reader = VvcAccessUnitSplitter::default();
+    let mut check = |input: &[VvcNalUnit], fail: Option<usize>| {
+        for (i, n) in input.iter().enumerate() {
+            assert!(reader.push(n.clone(), i).unwrap().is_none());
+        }
+        let mut at = None;
+        let result = reader.finish_access_unit_tracked(|&i| at = Some(i), Err);
+        assert_eq!(result.is_err(), fail.is_some(), "{:?}", result.err());
+        if fail.is_some() {
+            assert_eq!(at, fail);
+        }
+    };
+    // EOS after the base PU cannot hide a mismatch in this same AU.
+    let mut bad = units[..14].to_vec();
+    bad[8] = nine_bit_sps(&bad[8]);
+    bad.insert(8, nal(EosNut, &[]));
+    check(&bad, Some(13));
+    // Re-enter, skip the lower PU, then change both layers at a new CVS.
+    check(&units[..14], None);
+    check(
+        &[units[14].clone(), units[17].clone(), units[18].clone()],
+        None,
+    );
+    let mut next = units[..14].to_vec();
+    for i in [3, 8] {
+        next[i] = nine_bit_sps(&next[i]);
+    }
+    check(&next, None);
+}

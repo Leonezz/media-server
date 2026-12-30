@@ -39,6 +39,7 @@ struct LayerOrder {
 
 #[derive(Clone, Copy)]
 struct Picture {
+    dependencies: u64,
     constraints: Constraints,
     references: InclusionReferences,
     ctbs: u64,
@@ -72,6 +73,7 @@ struct SpsSyntax {
 }
 
 pub(super) struct PhysicalPu {
+    dependencies: u64,
     constraints: Constraints,
     pub references: InclusionReferences,
     pub timing: SpsTiming,
@@ -440,8 +442,39 @@ struct PhysicalPictures {
     required_htid_plus1: u8,
 }
 
+// §7.4.3.3, dependencyFlag in Eq. (28). Compare the SPSs actually
+// used by pictures, including transitive references and layers that an
+// OLS selection may later discard. A sparse AU retains the latest known
+// reference format. An EOS does not take effect in a later PU of this AU.
+struct LayerFormats([Option<(crate::VvcChromaFormat, u8)>; VvcLayerId::MAX_ASSIGNED as usize + 1]);
+
+impl Default for LayerFormats {
+    fn default() -> Self {
+        Self([None; VvcLayerId::MAX_ASSIGNED as usize + 1])
+    }
+}
+
+impl LayerFormats {
+    fn observe(&mut self, pu: &PhysicalPu) -> VvcCodecResult<()> {
+        let format = pu.mask.sample_format();
+        let mut references = pu.dependencies;
+        while references != 0 {
+            let reference = references.trailing_zeros() as usize;
+            if self.0[reference].is_some_and(|f| f != format) {
+                return Err(VvcCodecError::picture(
+                    "sample format differs between dependent layers",
+                ));
+            }
+            references &= references - 1;
+        }
+        self.0[usize::from(pu.layer.get())] = Some(format);
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct SourceSequence {
+    formats: LayerFormats,
     selected: Option<VvcOperatingPoint>,
     profiles: SourceProfiles,
     info: OperatingInfo,
@@ -510,6 +543,7 @@ impl SourceSequence {
         // Check the physical PU order before an OLS can discard any of them.
         if starts_cvs {
             self.sps_in_cvs = 0;
+            self.formats = LayerFormats::default();
             self.profiles.start_cvs(layers, &video.timing_ols);
         } else if layers & !self.layers != 0
             || !same_vps_content(self.vps.as_ref(), video.vps.as_ref())
@@ -581,6 +615,7 @@ impl SourceSequence {
                         .check_slice(kind, n.picture_header().is_some(), first_vcl)
                         .inspect_err(|_| at(tag))?;
                     if first_vcl {
+                        self.formats.observe(pu).inspect_err(|_| at(tag))?;
                         self.profiles
                             .check_picture(
                                 &video.timing_ols,
@@ -1097,6 +1132,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                     }
                     let layer = bit(picture.layer);
                     let pu = PhysicalPu {
+                        dependencies: picture.dependencies,
                         constraints: picture.constraints,
                         references: picture.references,
                         timing,
@@ -1378,6 +1414,7 @@ impl<T> VvcAccessUnitSplitter<T> {
         }
         Ok((
             Picture {
+                dependencies: rules.dependencies,
                 constraints: bound.constraints.for_picture(
                     rules,
                     header.temporal_id(),

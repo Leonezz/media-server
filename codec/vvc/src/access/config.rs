@@ -553,9 +553,6 @@ impl VvcConfig {
     pub fn is_independent_layer(&self) -> bool {
         self.0.layer.independent()
     }
-    pub(super) fn reference_layers(&self) -> u64 {
-        self.0.layer.dependencies
-    }
     pub(super) fn constraints(&self, tid: u8, immediate: bool) -> super::constraints::Constraints {
         self.0.constraints.for_picture(
             &self.0.layer,
