@@ -673,15 +673,15 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                     }
                     // §§8.3.3 and 8.5.2.12. An independent ColPic can
                     // supply the current STRP even though ColPic itself is
-                    // an ILRP. Validate its own reference before borrowing
-                    // the native grid. The current ILRPs cannot use it.
+                    // an ILRP. Use the slot selected by §8.3.6, which can
+                    // name a different layer from the leading ILRP. Check
+                    // the producer's own STRP before borrowing its grid.
                     if mixed
                         && decode.sampling.unshifted()
                         && picture.is_independent_layer()
                         && plans[source.index].0.sampling.unshifted()
                         && direct_tools(&picture.coded_picture())
                         && picture.picture_header().ph_temporal_mvp_enabled_flag != Some(true)
-                        && refs.lists.iter().any(|list| list.first() == Some(col))
                         && let Some(base) = active().next()
                         && active().all(|r| r == base)
                         && let Some(pocs) =

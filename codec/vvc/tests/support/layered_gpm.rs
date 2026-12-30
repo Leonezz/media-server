@@ -987,10 +987,11 @@ pub enum MixedGpm {
     UnscaledDirectColPic,
     UnscaledBaseColPic,
     UnscaledLateBase,
+    UnscaledMiddleFirst,
 }
 
 impl MixedGpm {
-    pub const VTM: [(Self, [&str; 2]); 5] = [
+    pub const VTM: [(Self, [&str; 2]); 6] = [
         (
             Self::Horizontal,
             [
@@ -1024,6 +1025,13 @@ impl MixedGpm {
             [
                 UNSCALED_MIDDLE,
                 "8184a42724a5c00151d4db7f5b479ad23aabcefe2ca6dc9cad84ea511ce9d7a2",
+            ],
+        ),
+        (
+            Self::UnscaledLateBase,
+            [
+                UNSCALED_MIDDLE,
+                "95fb22e571249f17251719a9717b6957b0153e918250f9280e71ce05801dcbc7",
             ],
         ),
     ];
@@ -1061,6 +1069,7 @@ impl MixedGpm {
 
     pub fn chain(self) -> Vec<u8> {
         let source = match self {
+            Self::UnscaledMiddleFirst => RepeatedIlrp::NativeFirst,
             Self::LocalColPic | Self::LocalTemporal | Self::UnscaledDual => {
                 RepeatedIlrp::OtherLayer
             }
@@ -1080,7 +1089,8 @@ impl MixedGpm {
             | Self::UnscaledDual
             | Self::UnscaledDirectColPic
             | Self::UnscaledBaseColPic
-            | Self::UnscaledLateBase => &[
+            | Self::UnscaledLateBase
+            | Self::UnscaledMiddleFirst => &[
                 0xf4, 0x00, 0x6e, 0xdb, 0x06, 0x7d, 0xf3, 0xd9, 0x7d, 0xdf, 0x6d, 0xd0, 0x41, 0xf4,
                 0xa8, 0xfd, 0xae, 0xe0,
             ],
@@ -1092,6 +1102,11 @@ impl MixedGpm {
         if matches!(self, Self::UnscaledTemporal) {
             // The single-source control disables PROF in POC 3.
             current[1] |= 0x80;
+        } else if matches!(self, Self::UnscaledMiddleFirst) {
+            // Same RPLs as UnscaledLateBase. Select L1[0] (layer 2)
+            // instead of L0[0] in the NativeFirst slice header.
+            assert_eq!(current[13], 0xf6);
+            current[13] = 0xf2;
         } else if matches!(self, Self::UnscaledBaseColPic | Self::UnscaledLateBase) {
             // Change only sh_collocated_ref_idx from L1[14] (layer 2)
             // to L1[13] (layer 0). Keep both active lists and all MVDs.
@@ -1116,6 +1131,7 @@ impl MixedGpm {
                 | Self::UnscaledDirectColPic
                 | Self::UnscaledBaseColPic
                 | Self::UnscaledLateBase
+                | Self::UnscaledMiddleFirst
         ) {
             unscale_base(&mut data);
         }

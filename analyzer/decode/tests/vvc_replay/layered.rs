@@ -1336,7 +1336,10 @@ fn mixed_replay_resolves_the_direct_colpic_and_both_same_poc_references() {
 #[test]
 fn mixed_gpm_replay_keeps_both_slot_14_sources_and_the_following_field() {
     for (case, [_, hash]) in gpm::MixedGpm::VTM {
-        let (short_mvp, long_mvp) = if matches!(case, gpm::MixedGpm::UnscaledBaseColPic) {
+        let (short_mvp, long_mvp) = if matches!(
+            case,
+            gpm::MixedGpm::UnscaledBaseColPic | gpm::MixedGpm::UnscaledLateBase
+        ) {
             (-48, 0)
         } else {
             (0, 16)
@@ -1344,8 +1347,15 @@ fn mixed_gpm_replay_keeps_both_slot_14_sources_and_the_following_field() {
         let (dx, dy, x, y) = match case {
             gpm::MixedGpm::Native => (16, 0, 16, -10),
             gpm::MixedGpm::UnscaledDirectColPic => (16, -4, 9, -7),
-            gpm::MixedGpm::UnscaledBaseColPic => (0, 0, -7, -10),
+            gpm::MixedGpm::UnscaledBaseColPic | gpm::MixedGpm::UnscaledLateBase => (0, 0, -7, -10),
             _ => (12, -4, 19, -7),
+        };
+        // In the late-base stream both slot 14 references name
+        // layer 0. L1[0] names layer 2 at the same POC.
+        let (first, last) = if matches!(case, gpm::MixedGpm::UnscaledLateBase) {
+            (10, 9)
+        } else {
+            (9, 10)
         };
         let s = open("mixed-gpm.vvc", ended(&without_hashes(&case.chain())));
         let frames = assemblies(&s).unwrap().frames();
@@ -1355,20 +1365,27 @@ fn mixed_gpm_replay_keeps_both_slot_14_sources_and_the_following_field() {
                 11 => {
                     assert_eq!(units.at(16, 16).unwrap().motion, SpatialMotion::Geometric);
                     assert_eq!(
+                        units.at(0, 0).unwrap().motion,
+                        SpatialMotion::Translational([
+                            mv(8, 2, 0, short_mvp + 4, 0),
+                            mv(first, 3, 0, long_mvp, -4)
+                        ])
+                    );
+                    assert_eq!(
                         units.at(16, 0).unwrap().motion,
                         SpatialMotion::Translational([
                             mv(9, 3, 14, long_mvp - 4, -4),
-                            mv(10, 3, 14, long_mvp, 0)
+                            mv(last, 3, 14, long_mvp, 0)
                         ])
                     );
                     assert_eq!(
                         units.at(0, 16).unwrap().motion,
                         SpatialMotion::Translational([
                             mv(8, 2, 0, short_mvp + 8, 0),
-                            mv(10, 3, 14, long_mvp, -4)
+                            mv(last, 3, 14, long_mvp, -4)
                         ])
                     );
-                    [mv(9, 3, 14, dx - 4, dy), mv(10, 3, 14, dx, dy + 4)]
+                    [mv(9, 3, 14, dx - 4, dy), mv(last, 3, 14, dx, dy + 4)]
                 }
                 14 => {
                     assert_eq!(
@@ -1443,7 +1460,7 @@ fn mixed_gpm_replay_keeps_the_local_colpic_and_both_slot_14_bindings() {
 }
 
 #[test]
-fn mixed_ilrp_replay_recovers_after_an_unsupported_leading_slot_or_nonleading_base_colpic() {
+fn mixed_ilrp_replay_recovers_after_an_unsupported_nonleading_base() {
     use codec_vvc::decode::DecodeError;
     let cases = gpm::RepeatedIlrp::DIRECT_COLPIC_VTM
         .into_iter()
@@ -1455,8 +1472,8 @@ fn mixed_ilrp_replay_recovers_after_an_unsupported_leading_slot_or_nonleading_ba
             )
         });
     for (bad, good, reason) in cases.chain([(
+        gpm::MixedGpm::UnscaledMiddleFirst.chain(),
         gpm::MixedGpm::UnscaledLateBase.chain(),
-        gpm::MixedGpm::UnscaledBaseColPic.chain(),
         "inter-layer collocated picture",
     )]) {
         let bad = without_hashes(&bad);

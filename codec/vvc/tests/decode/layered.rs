@@ -5323,7 +5323,16 @@ fn check_direct_colpic_bindings(case: gpm::RepeatedIlrp) {
 
 #[test]
 fn a_direct_colpic_and_the_upper_layer_cannot_exchange_same_poc_strps() {
-    let aus = without_suffix_sei(&gpm::MixedGpm::UnscaledBaseColPic.chain());
+    for case in [
+        gpm::MixedGpm::UnscaledBaseColPic,
+        gpm::MixedGpm::UnscaledLateBase,
+    ] {
+        check_mixed_strp_origins(case);
+    }
+}
+
+fn check_mixed_strp_origins(case: gpm::MixedGpm) {
+    let aus = without_suffix_sei(&case.chain());
     let mut order = VvcLayeredOutputOrder::default();
     // Decreasing opaque IDs. Only the DPB retains the decoding order.
     let steps: Vec<_> = aus
@@ -5339,6 +5348,9 @@ fn a_direct_colpic_and_the_upper_layer_cannot_exchange_same_poc_strps() {
     let base = &steps[3][0].batch.references[0];
     assert_eq!(upper.collocated, Some(upper.lists[1][13].source));
     assert_eq!(upper.collocated.unwrap().id(), Some(steps[3][0].id));
+    let first = usize::from(matches!(case, gpm::MixedGpm::UnscaledLateBase));
+    assert_eq!(upper.lists[1][0].source.id(), Some(steps[3][first].id));
+    assert_eq!(upper.lists[1][14].source.id(), Some(steps[3][1 - first].id));
     assert_eq!(base.lists[0], base.lists[1]);
     assert_eq!(
         base.lists[0][0].source,
@@ -5446,7 +5458,10 @@ fn a_mixed_colpic_keeps_opaque_ids_until_the_last_pu_drains_the_dpb() {
 #[test]
 fn mixed_gpm_scales_only_the_selected_partitions_and_retains_their_motion() {
     for (case, hashes) in gpm::MixedGpm::VTM {
-        let (short_mvp, long_mvp) = if matches!(case, gpm::MixedGpm::UnscaledBaseColPic) {
+        let (short_mvp, long_mvp) = if matches!(
+            case,
+            gpm::MixedGpm::UnscaledBaseColPic | gpm::MixedGpm::UnscaledLateBase
+        ) {
             (-48, 0)
         } else {
             (0, 16)
@@ -5454,7 +5469,7 @@ fn mixed_gpm_scales_only_the_selected_partitions_and_retains_their_motion() {
         let (dx, dy, x, y) = match case {
             gpm::MixedGpm::Native => (16, 0, 16, -10),
             gpm::MixedGpm::UnscaledDirectColPic => (16, -4, 9, -7),
-            gpm::MixedGpm::UnscaledBaseColPic => (0, 0, -7, -10),
+            gpm::MixedGpm::UnscaledBaseColPic | gpm::MixedGpm::UnscaledLateBase => (0, 0, -7, -10),
             _ => (12, -4, 19, -7),
         };
         let aus = without_suffix_sei(&case.chain());
@@ -5580,7 +5595,7 @@ fn mixed_gpm_uses_the_same_layer_colpic_and_exports_the_selected_partition() {
 }
 
 #[test]
-fn mixed_ilrps_reject_a_nonleading_scaled_reference_or_nonleading_base_colpic() {
+fn mixed_ilrps_reject_a_nonleading_base_for_scaling_or_a_dependent_colpic() {
     let cases = gpm::RepeatedIlrp::DIRECT_COLPIC_VTM
         .into_iter()
         .map(|(case, _)| {
@@ -5591,8 +5606,8 @@ fn mixed_ilrps_reject_a_nonleading_scaled_reference_or_nonleading_base_colpic() 
             )
         });
     for (bad, good, reason) in cases.chain([(
+        gpm::MixedGpm::UnscaledMiddleFirst.chain(),
         gpm::MixedGpm::UnscaledLateBase.chain(),
-        gpm::MixedGpm::UnscaledBaseColPic.chain(),
         "inter-layer collocated picture",
     )]) {
         let bad = without_suffix_sei(&bad);
