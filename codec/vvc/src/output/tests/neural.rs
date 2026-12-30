@@ -4,8 +4,9 @@ use super::{drap::prefix, stream_with_updates as stream, *};
 use VvcNeuralFilterState::{Activated, Cancelled, Unknown};
 
 const TIMING: &[u8] = include_bytes!("../../../tests/vtm-shutter-timing.vvc");
-const BASE:&[u8]=b"\xd2\x39\x00\x01\x11\x40tag:example.org,2026:nn\0urn:example:filter\0\xcb\x6a\xd8\x40\x21\x88\xcc\x01\x00\xe0";
-const ACTIVE: &[u8] = &[211, 3, 0x10, 0xc5, 0x10];
+#[path = "../../../tests/support/neural.rs"]
+mod neural_fixture;
+use neural_fixture::{ACTIVE, BASE};
 const CANCEL: &[u8] = &[211, 1, 0x11];
 const UPDATED: &[u8] = &[211, 3, 0x10, 0x85, 0x10];
 const ONCE: &[u8] = &[211, 2, 0x10, 0x78];
@@ -129,6 +130,10 @@ fn neural_superseded_targets_blame_the_original_activation_and_reset() {
     conflict(&stream(TIMING, &[&pair, UPDATED, &change], true), 1);
     // A decoded base or update with a later POC does not yet apply.
     conflict(&stream(TIMING, &[&[], BASE, ACTIVE], true), 2);
+    // A repeated base before the first base in *output* order is not
+    // a new starting point (§8.28.1.2 uses the first in decoding order).
+    let repeat = [BASE, ACTIVE].concat();
+    conflict(&stream(TIMING, &[&[], BASE, &repeat], true), 2);
     conflict(&stream(TIMING, &[BASE, &change, UPDATED], true), 2);
     // A cancellation or replacement at the boundary ends the previous claim.
     for next in [CANCEL, ACTIVE, UPDATED] {
@@ -208,6 +213,101 @@ fn neural_nested_partial_coverage_and_non_output_layers_keep_separate_identity()
     }
 }
 
+fn step(
+    dpb: &mut Dpb<i32>,
+    au: &VvcAccessUnit,
+    poc: i32,
+    show: bool,
+    reorder: usize,
+) -> OutputResult<i32, Vec<VvcNeuralFiltersOutput<i32>>> {
+    let mut pic = picture(poc);
+    pic.limits.capacity = 6;
+    pic.output = show;
+    pic.limits.reorder = reorder;
+    let mut batch = VvcOutputBatch::new(&pic, 1);
+    dpb.store(
+        &pic,
+        poc,
+        &mut batch,
+        Default::default(),
+        au.output_signals(),
+    )?;
+    Ok(batch.neural_filters)
+}
+
+#[test]
+fn neural_hidden_updates_end_the_old_target_at_their_poc_only() {
+    let change = update();
+    let start = [BASE, &change, UPDATED].concat();
+    let aus = stream(TIMING, &[&start, &change, &[]], true);
+    for reorder in [0, 1] {
+        let mut dpb = Dpb::default();
+        let mut out = step(&mut dpb, &aus[0], 0, true, reorder).unwrap();
+        assert!(
+            step(&mut dpb, &aus[1], 2, false, reorder)
+                .unwrap()
+                .is_empty()
+        );
+        out.extend(step(&mut dpb, &aus[2], 1, true, 0).unwrap());
+        assert!(out.iter().map(|v| v.id).eq([0, 1]));
+        assert!(out.iter().all(
+            |v| matches!(v.get(7).unwrap().state, Activated { update: Some(u), .. } if u.id == 0)
+        ));
+        let last = step(&mut dpb, &aus[2], 3, true, 0);
+        assert!(
+            matches!(last, Err(OutputError::Signal { id: 0, .. })),
+            "{reorder} {last:?}"
+        );
+    }
+    // The next activated update can itself have a hidden producer.
+    // Its definition is ordered by POC even without a display record.
+    let next = stream(TIMING, &[&start, &change, UPDATED], true);
+    let mut dpb = Dpb::default();
+    step(&mut dpb, &next[0], 0, true, 0).unwrap();
+    step(&mut dpb, &next[1], 1, false, 0).unwrap();
+    let out = step(&mut dpb, &next[2], 2, true, 0).unwrap();
+    assert!(matches!(
+        out[0].get(7).unwrap().state, Activated {base, update: Some(u), ..} if (base.id, u.id) == (0, 1)
+    ));
+    let aus = stream(TIMING, &[&start, &change, CANCEL], true);
+    let mut dpb = Dpb::default();
+    step(&mut dpb, &aus[0], 0, true, 0).unwrap();
+    step(&mut dpb, &aus[1], 2, false, 0).unwrap();
+    assert_eq!(
+        step(&mut dpb, &aus[2], 1, true, 0).unwrap()[0]
+            .get(7)
+            .unwrap()
+            .state,
+        Cancelled
+    );
+    assert!(
+        step(&mut dpb, &stream(TIMING, &[], true)[0], 3, true, 0)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn neural_partial_update_does_not_cancel_a_whole_picture_activation() {
+    let change = update();
+    let mut units = nals(include_bytes!("../../../tests/vtm-subpic-id31.vvc"));
+    let scoped = [&[133, (change.len() + 2) as u8, 0x5a, 0xe0][..], &change].concat();
+    units.insert(2, prefix(0, [BASE, &scoped].concat()));
+    units.push(nal(VvcNaluType::EobNut, &[]));
+    let partial = assemble(units);
+    assert!(!partial[0].neural_updates().last().unwrap().whole_picture);
+    let start = [BASE, &change, UPDATED].concat();
+    let aus = stream(TIMING, &[&start, &change, &[]], true);
+    let mut dpb = Dpb::default();
+    step(&mut dpb, &aus[0], 0, true, 0).unwrap();
+    let out = step(&mut dpb, &partial[0], 1, true, 0).unwrap();
+    assert_eq!(out[0].get(7).unwrap().state, Unknown);
+    assert!(matches!(
+        step(&mut dpb, &aus[1], 2, true, 0),
+        Err(OutputError::Signal { id: 0, .. })
+    ));
+}
+
 #[test]
 fn neural_no_early_conflict_for_an_activation_that_is_discarded() {
     let change = update();
@@ -270,7 +370,13 @@ fn neural_abandoned_slots_and_hidden_pictures_do_not_leak_activations() {
     }
     assert_eq!(output.neural_filters.len(), 2);
     assert_eq!(output.neural_filters[0].get(7).unwrap().state, Cancelled);
-    assert_eq!(output.neural_filters[1].get(7).unwrap().state, Unknown);
+    // A subsequent displayed picture can still use the hidden picture's
+    // definition. The hidden activation itself never entered the view.
+    assert_eq!(output.neural_filters[1].get(7).unwrap().source.id, 2);
+    assert!(matches!(
+        output.neural_filters[1].get(7).unwrap().state,
+        Activated { base, update: None, .. } if base.id == 0
+    ));
 
     for discard in [false, true] {
         let mut units = reordered();

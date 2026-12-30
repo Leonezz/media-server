@@ -44,14 +44,14 @@ impl<T: Copy> VvcNeuralFiltersOutput<T> {
     }
 
     /// In increasing target ID order. An unchanged view is shared.
-    pub fn entries(&self) -> impl Iterator<Item = VvcNeuralFilterEntry<T>> + '_ {
+    pub fn entries(&self) -> impl Iterator<Item = &VvcNeuralFilterEntry<T>> + '_ {
         self.view
             .pages
             .iter()
-            .flat_map(|p| p.iter().map(|item| item.value))
+            .flat_map(|p| p.iter().map(|item| &item.value))
     }
-    pub fn get(&self, target_id: u32) -> Option<VvcNeuralFilterEntry<T>> {
-        self.view.get(target_id).map(|i| i.value)
+    pub fn get(&self, target_id: u32) -> Option<&VvcNeuralFilterEntry<T>> {
+        self.view.get(target_id).map(|i| &i.value)
     }
 
     /// Retained Arc allocations not shared with the preceding snapshot,
@@ -137,11 +137,11 @@ impl<T: Copy> View<T> {
                 .checked_sub(1)?,
         )
     }
-    pub(super) fn get(&self, id: u32) -> Option<Item<T>> {
+    pub(super) fn get(&self, id: u32) -> Option<&Item<T>> {
         let p = self.page(id)?;
         p.binary_search_by_key(&id, |item| item.value.target_id)
             .ok()
-            .map(|i| p[i])
+            .map(|i| &p[i])
     }
 
     pub(super) fn edit(&self, edits: BTreeMap<u32, Option<Item<T>>>) -> Self {

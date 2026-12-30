@@ -320,7 +320,6 @@ pub(super) struct Queued {
     packed: packed::Queued,
     transforms: Option<TransformGroup>,
     text: Option<crate::access::TextGroup>,
-    neural: Option<u64>,
     grain: Option<(usize, u32, VvcFilmGrainState)>,
     volume_status: VvcColourVolumeStatus,
     volume: Option<(usize, u32, VvcDisplayState<VvcContentColourVolume>)>,
@@ -463,8 +462,8 @@ impl<T: Copy> Histories<T> {
         }
     }
 
-    /// Non-output pictures can carry decoding-order base definitions.
-    /// There is no release timestamp on which to infer their applicability.
+    /// A hidden picture can start a base or supersede an update by POC,
+    /// even though it never triggers its own DPB output.
     pub(super) fn hidden_neural(
         &mut self,
         layer: VvcLayerId,
@@ -489,14 +488,13 @@ impl<T: Copy> Histories<T> {
         self.text.queue(input.text)?;
         let slot = self.slot(layer);
         let clvs = self.slots[slot].as_mut().expect("active CLVS");
-        let neural = self.neural.queue(&mut clvs.neural, input, id, poc, true)?;
+        self.neural.queue(&mut clvs.neural, input, id, poc, true)?;
         clvs.queued += 1;
         Ok(Queued {
             slot,
             signal,
             packing: input.packing,
             text: input.text.cloned(),
-            neural,
             omni: omni::Queued::capture(input.omni, &mut self.omni_ordinal),
             packed: packed::Queued::capture(layer, input),
             transforms: input.transforms.cloned(),
@@ -524,6 +522,7 @@ impl<T: Copy> Histories<T> {
     pub(super) fn release(
         &mut self,
         id: T,
+        poc: i32,
         Queued {
             slot,
             signal,
@@ -532,7 +531,6 @@ impl<T: Copy> Histories<T> {
             packed,
             transforms,
             text,
-            neural,
             grain,
             volume_status,
             volume,
@@ -558,7 +556,7 @@ impl<T: Copy> Histories<T> {
         let clvs = self.slots[slot].as_mut().expect("queued CLVS");
         clvs.previous = clvs.previous.release(id, signal)?;
         self.neural
-            .release(&mut clvs.neural, id, neural, &mut batch.neural_filters)?;
+            .release(&mut clvs.neural, id, poc, &mut batch.neural_filters)?;
         packed.release(
             id,
             group,

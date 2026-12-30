@@ -639,7 +639,7 @@ impl<T: Copy> Dpb<T> {
                 .ok_or_else(|| VvcCodecError::picture("unavailable output picture"))?;
             let signals = entry.signals.take().expect("queued output picture");
             self.histories
-                .release(id, signals, entry.group.take().as_ref(), batch)?;
+                .release(id, poc, signals, entry.group.take().as_ref(), batch)?;
             self.regions.release(
                 entry.layer,
                 id,
