@@ -22,12 +22,12 @@ struct Definition<T> {
     poc: i32,
     // A first observation after selection can be a repeat of an earlier
     // base. Its POC cannot then prove where the applicability began.
-    first: bool,
+    start_known: bool,
 }
 
 #[derive(Clone, Debug)]
 struct Filter<T> {
-    base: Definition<T>,
+    base: Option<Definition<T>>,
     update: Option<Definition<T>>,
     active_end: End,
 }
@@ -65,7 +65,7 @@ impl End {
 
     fn check<T: Copy>(&mut self, poc: i32, item: &mut Item<T>) -> OutputResult<T, ()> {
         if self.whole.is_some_and(|end| end <= poc) {
-            return Err(item.conflict());
+            return Err(conflict(item.value.source));
         }
         if self.partial.is_some_and(|end| end <= poc) {
             // A local 210 cannot cancel a whole-picture 211. The actual
@@ -77,20 +77,16 @@ impl End {
     }
 }
 
-impl<T: Copy> Item<T> {
-    fn conflict(&self) -> OutputError<T> {
-        let source = self.value.source;
-        OutputError::Signal {
-            id: source.id,
-            signal: VvcOrderSignal::NeuralFilter {
-                nal: source.nal,
-                rbsp_offset: source.rbsp_offset,
-            },
-            reason: "NNPFA persists outside its target NNPFC pictures",
-        }
+fn conflict<T>(source: Source<T>) -> OutputError<T> {
+    OutputError::Signal {
+        id: source.id,
+        signal: VvcOrderSignal::NeuralFilter {
+            nal: source.nal,
+            rbsp_offset: source.rbsp_offset,
+        },
+        reason: "NNPFA persists outside its target NNPFC pictures",
     }
 }
-
 fn source<T>(id: T, u: Update) -> Source<T> {
     Source {
         id,
@@ -135,28 +131,31 @@ impl<T: Copy> Activation<T> {
             return current;
         };
         current.persistent = persistent;
-        let Some(filter) = filter.filter(|_| u.target_known) else {
+        let Some(filter) = filter else {
             return current;
         };
-        let target = if base {
-            filter.base
-        } else if let Some(target) = filter.update {
-            target
-        } else {
+        let Some(target) = (if base { filter.base } else { filter.update }) else {
             return current;
         };
+        if !base && !current.partial {
+            // A subpicture-only update cannot identify a whole-picture
+            // source. Even then, a valid target must have begun no later
+            // than the activation, so a later whole update ends every use.
+            current.item.target = Some(if target.start_known { target.poc } else { poc });
+        }
         if target.poc > poc {
-            // Do not fail a picture while it is merely queued. A subsequent
-            // CVSS may discard it without an output decision.
-            current.conflict = target.first;
+            // A subsequent CVSS can still discard the queued activation.
+            current.conflict = target.start_known && !current.partial;
             return current;
         }
+        let Some(anchor) = filter.base.filter(|_| u.target_known) else {
+            return current;
+        };
         current.item.value.state = State::Activated {
             persistent,
-            base: filter.base.source,
+            base: anchor.source,
             update: (!base).then_some(target.source),
         };
-        current.item.target = (!base).then_some(target.poc);
         current
     }
 }
@@ -219,6 +218,8 @@ pub(super) struct History<T> {
     pending: BTreeMap<i32, Changes<T>>,
     // One next boundary per affected active target in this CLVS.
     due: BTreeSet<(i32, u32)>,
+    last_output: Option<i32>,
+    used: BTreeMap<(u32, i32), (i32, Source<T>)>,
     active: View<T>,
 }
 impl<T> Default for History<T> {
@@ -227,6 +228,8 @@ impl<T> Default for History<T> {
             catalog: BTreeMap::new(),
             pending: BTreeMap::new(),
             due: BTreeSet::new(),
+            last_output: None,
+            used: BTreeMap::new(),
             active: View::default(),
         }
     }
@@ -239,6 +242,7 @@ pub(super) struct Budget {
     keys: usize,
     queued: usize,
     active: usize,
+    archived: usize,
 }
 fn checked(value: usize) -> VvcCodecResult<usize> {
     const MAX: usize = VvcSeiMessages::MAX_LAYER_TARGETS;
@@ -256,7 +260,7 @@ impl Budget {
         id: T,
         poc: i32,
         shown: bool,
-    ) -> VvcCodecResult<()> {
+    ) -> OutputResult<T, ()> {
         let grouped = collect(input);
         if grouped.is_empty() {
             return Ok(());
@@ -267,23 +271,26 @@ impl Budget {
             let definition = |u: Update, first| Definition {
                 source: source(id, u),
                 poc,
-                first,
+                start_known: first,
             };
-            if let Some((u, first)) = local.base
+            if (local.base.is_some() || local.early.is_some() || local.late.is_some())
                 && let std::collections::btree_map::Entry::Vacant(e) = h.catalog.entry(key)
             {
                 self.keys = checked(self.keys + 1)?;
                 e.insert(Filter {
-                    base: definition(u, first),
+                    base: None,
                     update: None,
                     active_end: End::default(),
                 });
             }
             let mut filter = h.catalog.get_mut(&key);
-            if let Some(u) = local.early
-                && let Some(f) = &mut filter
-            {
-                f.update = u.whole_picture.then(|| definition(u, true));
+            if let Some(f) = &mut filter {
+                if let Some((u, first)) = local.base {
+                    f.base.get_or_insert_with(|| definition(u, first));
+                }
+                if let Some(u) = local.early {
+                    f.update = Some(definition(u, u.whole_picture));
+                }
             }
             let mut activation = local
                 .activation
@@ -294,9 +301,12 @@ impl Budget {
             if let Some(u) = local.late
                 && let Some(f) = filter
             {
-                f.update = u.whole_picture.then(|| definition(u, true));
+                f.update = Some(definition(u, u.whole_picture));
             }
             if local.early.is_some() || local.late.is_some() {
+                if local.whole_update {
+                    h.check_released(key, poc)?;
+                }
                 h.update(key, poc, local.whole_update, activation.as_mut());
             }
             if let Some(a) = activation {
@@ -305,7 +315,7 @@ impl Budget {
             }
         }
         if !changes.is_empty() && h.pending.insert(poc, changes).is_some() {
-            return Err(VvcCodecError::picture("duplicate pending NNPFA picture"));
+            return Err(VvcCodecError::picture("duplicate pending NNPFA picture").into());
         }
         Ok(())
     }
@@ -314,6 +324,7 @@ impl Budget {
         if let Some(h) = history {
             debug_assert!(h.pending.is_empty());
             self.keys -= h.catalog.len();
+            self.archived -= h.used.len();
             self.active -= h.active.len;
         }
     }
@@ -329,7 +340,9 @@ impl Budget {
         let changes = h.pending.remove(&poc).unwrap_or_default();
         self.queued -= changes.len();
         let other = self.active - h.active.len;
+        let other_uses = self.archived - h.used.len();
         let current = h.apply(poc, changes)?;
+        self.archived = checked(other_uses + h.used.len())?;
         self.active = checked(other + h.active.len)?;
         if current.len != 0 {
             out.push(VvcNeuralFiltersOutput { id, view: current });
@@ -339,6 +352,39 @@ impl Budget {
 }
 
 impl<T: Copy> History<T> {
+    // A non-output picture can arrive after a higher POC has already
+    // been bumped. A later whole-picture update at x invalidates a
+    // released use exactly when target_poc < x <= output_poc. Store
+    // only non-dominated ranges when an activation leaves the view,
+    // so the query needs one predecessor lookup, not a scan per frame.
+    fn remember(&mut self, key: u32, item: &Item<T>, through: i32) -> VvcCodecResult<()> {
+        let Some(start) = item.target.filter(|&start| start < through) else {
+            return Ok(());
+        };
+        while let Some((&older, _)) = self.used.range((key, start)..=(key, i32::MAX)).next_back() {
+            self.used.remove(&older);
+        }
+        checked(self.used.len() + 1)?;
+        self.used.insert((key, start), (through, item.value.source));
+        Ok(())
+    }
+
+    fn check_released(&self, key: u32, poc: i32) -> OutputResult<T, ()> {
+        if let Some(item) = self.active.get(key)
+            && item.target.is_some_and(|start| start < poc)
+            && self.last_output.is_some_and(|through| poc <= through)
+        {
+            return Err(conflict(item.value.source));
+        }
+        if let Some((_, &(through, source))) =
+            self.used.range((key, i32::MIN)..(key, poc)).next_back()
+            && poc <= through
+        {
+            return Err(conflict(source));
+        }
+        Ok(())
+    }
+
     fn schedule(&mut self, key: u32, end: End) {
         let Some(f) = self.catalog.get_mut(&key) else {
             debug_assert_eq!(end, End::default());
@@ -376,6 +422,7 @@ impl<T: Copy> History<T> {
     }
 
     fn apply(&mut self, poc: i32, changes: Changes<T>) -> OutputResult<T, View<T>> {
+        let previous = self.last_output.replace(poc);
         if changes.is_empty() && self.due.first().is_none_or(|&(at, _)| at > poc) {
             return Ok(self.active.clone());
         }
@@ -385,9 +432,14 @@ impl<T: Copy> History<T> {
         // checking coverage of this output. Never diagnose a discarded PU.
         for (key, mut a) in changes {
             if a.conflict {
-                return Err(a.item.conflict());
+                return Err(conflict(a.item.value.source));
             }
             a.end.check(poc, &mut a.item)?;
+            if let Some(through) = previous
+                && let Some(old) = self.active.get(key).copied()
+            {
+                self.remember(key, &old, through)?;
+            }
             self.schedule(key, if a.persistent { a.end } else { End::default() });
             if a.persistent || (a.partial && self.active.get(key).is_some()) {
                 edits.insert(key, Some(a.item));
@@ -395,6 +447,7 @@ impl<T: Copy> History<T> {
                 // An explicit one-picture replacement ends the old
                 // activation even when the new one is not persistent.
                 edits.insert(key, None);
+                self.remember(key, &a.item, poc)?;
                 once.insert(key, Some(a.item));
             }
         }
@@ -470,4 +523,73 @@ fn neural_active_limits_are_per_tracker_and_independent_of_retained_views() {
         .unwrap();
     assert_eq!(snapshots[0].get(7).unwrap().source.id, 1);
     assert_eq!(snapshots[1].get(7).unwrap().source.id, 3);
+}
+
+#[test]
+fn neural_released_ranges_are_bounded_per_tracker_and_retired_with_the_layer() {
+    const MAX: usize = VvcSeiMessages::MAX_LAYER_TARGETS;
+    let mut budget = Budget {
+        archived: MAX - 2,
+        ..Budget::default()
+    };
+    let mut history = Some(Box::new(History::default()));
+    let mut snapshots = Vec::new();
+    for (start, through, retained) in [(1, 3, 1), (4, 6, 2), (2, 9, 2), (0, 10, 1)] {
+        let mut changes = Changes::new();
+        changes.insert(
+            7,
+            Activation {
+                item: Item {
+                    value: VvcNeuralFilterEntry {
+                        target_id: 7,
+                        source: Source {
+                            id: through,
+                            nal: 1,
+                            rbsp_offset: 2,
+                        },
+                        state: State::Unknown,
+                    },
+                    target: Some(start),
+                },
+                partial: false,
+                persistent: false,
+                conflict: false,
+                end: End::default(),
+            },
+        );
+        budget.queued = 1;
+        history.as_mut().unwrap().pending.insert(through, changes);
+        if through == 6 {
+            let mut full = budget.clone();
+            full.archived = MAX;
+            assert!(
+                full.release(&mut history.clone(), through, through, &mut snapshots)
+                    .is_err()
+            );
+        }
+        budget
+            .release(&mut history, through, through, &mut snapshots)
+            .unwrap();
+        let h = history.as_ref().unwrap();
+        assert_eq!(h.used.len(), retained);
+        assert_eq!(budget.archived, MAX - 2 + retained);
+        assert_eq!(budget.active, 0);
+        h.check_released(8, through).unwrap();
+        h.check_released(7, through + 1).unwrap();
+        h.check_released(7, 0).unwrap();
+        assert!(
+            matches!(h.check_released(7, through), Err(OutputError::Signal { id, .. }) if id == through)
+        );
+        if through == 6 {
+            h.check_released(7, 4).unwrap();
+            assert!(matches!(
+                h.check_released(7, 3),
+                Err(OutputError::Signal { id: 3, .. })
+            ));
+        }
+    }
+    budget.retire(history);
+    assert_eq!(budget.archived, MAX - 2);
+    assert_eq!(snapshots.len(), 4);
+    assert_eq!(snapshots[0].get(7).unwrap().source.id, 3);
 }

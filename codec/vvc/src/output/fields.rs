@@ -470,7 +470,7 @@ impl<T: Copy> Histories<T> {
         input: crate::access::OutputSignals<'_>,
         id: T,
         poc: i32,
-    ) -> crate::VvcCodecResult<()> {
+    ) -> OutputResult<T, ()> {
         let slot = self.slot(layer);
         let clvs = self.slots[slot].as_mut().expect("active CLVS");
         self.neural.queue(&mut clvs.neural, input, id, poc, false)?;
@@ -484,7 +484,7 @@ impl<T: Copy> Histories<T> {
         input: crate::access::OutputSignals<'_>,
         id: T,
         poc: i32,
-    ) -> crate::VvcCodecResult<Queued> {
+    ) -> OutputResult<T, Queued> {
         self.text.queue(input.text)?;
         let slot = self.slot(layer);
         let clvs = self.slots[slot].as_mut().expect("active CLVS");

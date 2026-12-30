@@ -236,6 +236,80 @@ fn step(
 }
 
 #[test]
+fn neural_retroactive_hidden_update_checks_emitted_uses() {
+    let change = update();
+    let once = [211, 2, 0x10, 0x38]; // Update target, this picture only.
+    for (first, second, source) in [(UPDATED, &[][..], 0), (&[][..], &once[..], 2)] {
+        let start = [BASE, &change, first].concat();
+        let aus = stream(TIMING, &[&start, second, &change], true);
+        let mut dpb = Dpb::default();
+        step(&mut dpb, &aus[0], 0, true, 0).unwrap();
+        let shown = step(&mut dpb, &aus[1], 2, true, 0).unwrap();
+        assert!(matches!(
+            shown[0].get(7).unwrap().state,
+            Activated {
+                update: Some(_),
+                ..
+            }
+        ));
+        for poc in [-1, 3] {
+            // An earlier update or one after the observed use cannot invalidate it.
+            step(&mut dpb.clone(), &aus[2], poc, false, 0).unwrap();
+        }
+        let last = step(&mut dpb, &aus[2], 1, false, 0);
+        assert!(
+            matches!(last, Err(OutputError::Signal { id, .. }) if id == source),
+            "{last:?}"
+        );
+    }
+}
+
+fn subpicture_update(first: &[u8], second: &[u8]) -> Vec<VvcAccessUnit> {
+    let mut units = nals(include_bytes!("../../../tests/vtm-subpic-id31.vvc"));
+    units.insert(6, prefix(0, second.to_vec()));
+    units.insert(2, prefix(0, first.to_vec()));
+    units.push(nal(VvcNaluType::EobNut, &[]));
+    assemble(units)
+}
+
+#[test]
+fn neural_partial_target_expires_at_a_later_whole_update() {
+    let change = update();
+    let scoped = [&[133, (change.len() + 2) as u8, 0x5a, 0xe0][..], &change].concat();
+    let aus = subpicture_update(&[BASE, &change].concat(), &[&scoped[..], UPDATED].concat());
+    let mut dpb = Dpb::default();
+    step(&mut dpb, &aus[0], 0, true, 0).unwrap();
+    let out = step(&mut dpb, &aus[1], 1, true, 0).unwrap();
+    assert_eq!(out[0].get(7).unwrap().state, Unknown);
+    let later = stream(TIMING, &[BASE, &change], true);
+    let last = step(&mut dpb, &later[1], 2, true, 0);
+    assert!(
+        matches!(last, Err(OutputError::Signal { id: 1, .. })),
+        "{last:?}"
+    );
+}
+
+#[test]
+fn neural_partial_base_does_not_hide_a_future_whole_update() {
+    let change = update();
+    let scoped = [&[133, (BASE.len() + 2) as u8, 0x5a, 0xe0][..], BASE].concat();
+    let aus = subpicture_update(&scoped, &change);
+    let mut dpb = Dpb::default();
+    step(&mut dpb, &aus[0], 0, true, 0).unwrap();
+    step(&mut dpb, &aus[1], 2, true, 1).unwrap();
+    let later = stream(
+        TIMING,
+        &[&[BASE, &change].concat(), &[BASE, UPDATED].concat()],
+        true,
+    );
+    let last = step(&mut dpb, &later[1], 1, true, 0);
+    assert!(
+        matches!(last, Err(OutputError::Signal { id: 1, .. })),
+        "{last:?}"
+    );
+}
+
+#[test]
 fn neural_hidden_updates_end_the_old_target_at_their_poc_only() {
     let change = update();
     let start = [BASE, &change, UPDATED].concat();
