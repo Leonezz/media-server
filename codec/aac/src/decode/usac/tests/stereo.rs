@@ -251,6 +251,24 @@ fn cold_kbd_and_stop_start_select_distinct_filters() {
 }
 
 #[test]
+fn mdst_keeps_the_coded_sequence_when_synthesis_shortens_the_ramp() {
+    let mut d = decoder(&[0x31, 0x10, 0x20]);
+    // Two KBD LONG_START channels followed by a common ONLY_LONG.
+    // Switching the MDST to LONG_STOP as well changes both channels.
+    decode(
+        &mut d,
+        &[
+            0x85, 0x23, 0x04, 0x12, 0x78, 0xdb, 0x52, 0x30, 0x41, 0x27, 0x8d, 0xb0,
+        ],
+    );
+    let pcm = decode(
+        &mut d,
+        &[0x88, 0x07, 0xda, 0x96, 0x00, 0x93, 0xc6, 0xda, 0xc2, 0xb0],
+    );
+    sample(&pcm, 944, [13822, 10876]);
+}
+
+#[test]
 fn complex_prediction_after_a_mixed_pair_keeps_the_left_fd_window() {
     // KBD LONG_START on the left, a full-frame TCX on the right.
     // The common LONG_STOP has no previous downmix, but its MDST

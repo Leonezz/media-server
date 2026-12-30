@@ -23,7 +23,7 @@ use crate::{
 use bytes::Bytes;
 use evidence::Capture;
 pub use evidence::{
-    ChannelEvidence, CoreEvidence, DecodedFrame, FdEvidence, FdInput, LpdBlockEvidence,
+    ChannelEvidence, CoreEvidence, DecodedFrame, FdEvidence, FdInput, FdOverlap, LpdBlockEvidence,
     LpdEvidence, LpdInput, LpdKind,
 };
 use spectrum::{Channel, Noise};
@@ -197,10 +197,17 @@ struct Overlap {
     half: Vec<f32>,
 }
 
-impl Overlap {
-    fn fd_samples(&self) -> impl Iterator<Item = f32> {
-        Windowing::Standard(self.info.window_sequence)
-            .outgoing_samples(&self.half, self.info.window_shape.into())
+#[derive(Clone, Copy)]
+struct SynthesisWindow {
+    sequence: Windowing,
+    left_shape: TransformShape,
+}
+
+impl SynthesisWindow {
+    fn prior_samples(self, previous: &Overlap) -> impl Iterator<Item = f32> {
+        self.sequence
+            .left_slope()
+            .tail_samples(&previous.half, self.left_shape.into())
     }
 }
 
@@ -450,19 +457,14 @@ impl Output {
     ) -> Result<Overlap, DecodeError> {
         let info = channel.info;
         let previous = channel.previous;
-        let windowing = channel.windowing();
-        let shape = match previous {
-            // §7.9.3.2 uses the same shape on both halves at startup.
-            Previous::Fd(fd) => fd.map_or(info.window_shape, |p| p.info.window_shape),
-            Previous::Lpd(_) => TransformShape::Sine,
-        };
+        let window = channel.synthesis_window();
         let (imdct, mut block) = filterbank::symmetric(
             &channel.values,
-            windowing,
-            shape.into(),
+            window.sequence,
+            window.left_shape.into(),
             info.window_shape.into(),
         );
-        let half = windowing.outgoing_half(&imdct, &block);
+        let half = window.sequence.outgoing_half(&imdct, &block);
         let n = channel.values.len();
         if let Previous::Lpd(state) = previous {
             state.window(&imdct, &mut block[..n], info.is_short());
@@ -471,7 +473,7 @@ impl Output {
         block.truncate(n);
         match previous {
             Previous::Fd(Some(p)) => {
-                for (new, old) in block.iter_mut().zip(p.fd_samples()) {
+                for (new, old) in block.iter_mut().zip(window.prior_samples(p)) {
                     *new += old;
                 }
             }
@@ -479,8 +481,8 @@ impl Output {
             Previous::Lpd(state) => state.finish(&mut block, info.is_short(), channel.fac),
         }
         if let Some((capture, windowed)) = measured {
-            let input = capture.fd_input(previous, bits, &block);
-            capture.record_fd(channel, input, bits, windowing, imdct, windowed);
+            let input = capture.fd_input(previous, window, bits, &block);
+            capture.record_fd(channel, input, bits, window.sequence, imdct, windowed);
         }
         let index = self.next;
         if !block.iter().chain(&half).all(|v| v.is_finite()) {

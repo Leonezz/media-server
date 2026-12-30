@@ -5,7 +5,9 @@ use std::ops::Range;
 
 use bytes::Bytes;
 
-use super::{Channel, DecodeError, Decoder, IcsInfo, Previous, lpd};
+use super::{
+    Channel, DecodeError, Decoder, IcsInfo, Previous, SynthesisWindow, TransformShape, lpd,
+};
 use crate::decode::{SbrEvidence, WindowInput, WindowSpan, filterbank::Windowing};
 
 /// One outer access unit. Embedded pre-roll never emits a second frame.
@@ -110,11 +112,19 @@ pub struct FdEvidence {
     pub input: FdInput,
 }
 
+/// Previous FD contribution after matching the two slopes.
+pub struct FdOverlap {
+    /// Shape used on both sides of this overlap.
+    pub left_shape: TransformShape,
+    /// Incoming N-sample tail, including any trailing zero padding.
+    pub samples: Vec<f32>,
+}
+
 /// Only a pair of transform frames admits an ordinary overlap-add plot.
 pub enum FdInput {
     Overlap {
-        /// Incoming N-sample tail. Empty at startup without pre-roll.
-        samples: Vec<f32>,
+        /// Absent at startup without a pre-roll predecessor.
+        prior: Option<FdOverlap>,
         /// Direct owners before any QMF filtering. Noise and prediction
         /// can also depend on earlier inputs.
         windows: Vec<WindowSpan>,
@@ -176,6 +186,7 @@ impl Capture {
     pub(super) fn fd_input(
         &self,
         previous: Previous<'_>,
+        window: SynthesisWindow,
         bits: &Range<usize>,
         block: &[f32],
     ) -> FdInput {
@@ -201,12 +212,8 @@ impl Capture {
         let mut windows = Vec::new();
         let mut start = 0;
         if let Some(prior) = previous {
-            // A short right ramp leaves a zero-padded suffix. Attribute
-            // only the supported part to the preceding transform. Both
-            // forms of LONG_START (including STOP_START) end identically.
-            start = Windowing::Standard(prior.info.window_sequence)
-                .short_tail_len(n)
-                .unwrap_or(n);
+            // Attribute only the non-padded support of the actual join.
+            start = window.sequence.left_slope().support(n);
             windows.push(WindowSpan {
                 samples: 0..start,
                 current: vec![current.clone()],
@@ -221,7 +228,10 @@ impl Capture {
             });
         }
         FdInput::Overlap {
-            samples: previous.map_or_else(Vec::new, |p| p.fd_samples().collect()),
+            prior: previous.map(|p| FdOverlap {
+                left_shape: window.left_shape,
+                samples: window.prior_samples(p).collect(),
+            }),
             windows,
         }
     }

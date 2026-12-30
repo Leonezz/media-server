@@ -2470,6 +2470,57 @@ fn complete_pre_roll_recovers_after_damage_but_never_replaces_continuous_overlap
 }
 
 #[test]
+fn recovered_fd_windows_keep_the_coded_sequence_and_actual_overlap_owners() {
+    let stop_kbd = &[0x94, 0x9c, 0x10, 0x49, 0xe3, 0x6c][..];
+    let start_kbd = &[0x94, 0x8c, 0x10, 0x49, 0xe3, 0x6c][..];
+    for (asc, end) in [(MONO, 576), (MONO_768, 432)] {
+        let s = file(&[(asc, &[FIRST, stop_kbd, start_kbd, FIRST])]);
+        for (id, coded) in [(2, "LongStop"), (4, "OnlyLong")] {
+            let output = UsacDecoder::default()
+                .decode_audio(&s, FrameId(id))
+                .unwrap();
+            let fields = &output.probe.as_ref().unwrap().regions[0].fields;
+            let field = |name| fields.iter().find(|f| f.0 == name).map(|f| f.1.as_str());
+            assert_eq!(field("Window sequence"), Some(coded));
+            assert_eq!(field("Left window shape"), Some("KaiserBessel"));
+            assert_eq!(field("Effective window"), (id == 4).then_some("LongStop"));
+            let analysis = output.analysis();
+            let window = |i| analysis.region_page(Some(0), Some(i), 0, 1).window.unwrap();
+            let before = window(end - 1);
+            let previous = before.previous.unwrap();
+            assert_eq!(previous.sources[0].frame_id, FrameId(id - 1));
+            assert_eq!(
+                previous.value as f32 + before.current.value as f32,
+                output.samples[end - 1]
+            );
+            assert!(window(end).previous.is_none());
+        }
+    }
+}
+
+#[test]
+fn shortened_overlap_in_a_pre_roll_points_to_the_embedded_fd_child() {
+    let mut w = roll_header(&[ROLL_FIRST]);
+    w.write_bits(46, 0x0a4e_0824_f1b6).unwrap(); // LONG_STOP, KBD
+    let s = file(&[(PRE_ROLL, &[&w.into_vec()])]);
+    let id = FrameId(1);
+    let output = UsacDecoder::default().decode_audio(&s, id).unwrap();
+    let base = s.frame(id).unwrap().payload_range.start as u64 * 8;
+    let analysis = output.analysis();
+    let window = |i| analysis.region_page(Some(0), Some(i), 0, 1).window.unwrap();
+    let before = window(575);
+    let prior = before.previous.unwrap();
+    assert_eq!(prior.sources[0].frame_id, id);
+    assert_eq!(prior.sources[0].bits, base + 37..base + 83);
+    assert_eq!(before.current.sources[0].bits, base + 83..base + 129);
+    assert_eq!(
+        prior.value as f32 + before.current.value as f32,
+        output.samples[575]
+    );
+    assert!(window(576).previous.is_none());
+}
+
+#[test]
 fn analysis_shows_stop_start_and_ends_short_overlap_before_zero_padding() {
     let start = &[0x94, 0x8c, 0x10, 0x49, 0xe3, 0x6c][..];
     let short = &[0x94, 0x94, 0x3f, 0x80][..];
