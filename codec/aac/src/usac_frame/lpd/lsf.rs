@@ -1,6 +1,8 @@
 //! Inverse quantization of USAC line spectral frequencies, ISO/IEC
 //! 23003-3:2020 §§7.13.6–7.13.8. No synthesis or output-clock scaling.
 mod book;
+mod prediction;
+pub use prediction::LpCoefficients;
 
 use super::{AvqIndex, LpcFilter, LpcMode, LpcSet};
 

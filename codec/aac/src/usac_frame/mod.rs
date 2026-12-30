@@ -51,8 +51,8 @@ pub use fd::{
 pub use history::{FdHistory, FrameContext, SyntaxHistory};
 pub use lpd::{
     AcelpCoreMode, AcelpFrame, AcelpIndex, AcelpPulse, AcelpSubframe, Division, FdTransition,
-    LineSpectrum, LpcBoundary, LpcData, LpcFilter, LpcMode, LpcSet, LpcSpectra, LpdBlock,
-    LpdCoding, LpdMode, LpdPrefix, LpdTail, PitchIndex, PitchLag, TcxHeader,
+    LineSpectrum, LpCoefficients, LpcBoundary, LpcData, LpcFilter, LpcMode, LpcSet, LpcSpectra,
+    LpdBlock, LpdCoding, LpdMode, LpdPrefix, LpdTail, PitchIndex, PitchLag, TcxHeader,
 };
 pub use mps::{
     Mps212Data, MpsCoding, MpsDifferences, MpsFraming, MpsGroup, MpsHuffman, MpsParameterData,

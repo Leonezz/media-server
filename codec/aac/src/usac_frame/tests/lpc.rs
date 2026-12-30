@@ -233,6 +233,24 @@ fn unfinished_filter_prefixes_report_the_selected_set_at_the_au_boundary() {
         assert_eq!(node.id, tree.diagnostics[0].node_id);
         assert_eq!(node.span.start.to_wire_bits(), start as u64);
         assert_eq!(node.span.end.to_wire_bits(), (start + prefix_bits) as u64);
+        assert!(tree.find_by_path("acelp_prediction[2]").is_none());
+        if set == 3 {
+            span(
+                &tree,
+                "acelp_prediction[1].lp_filter[3].tap[16].lp_coefficient",
+                start,
+                start,
+            );
+            assert_eq!(
+                tree.nodes
+                    .iter()
+                    .filter(|n| n.name() == "lp_coefficient")
+                    .count(),
+                2 * 4 * 17
+            );
+        } else {
+            assert!(tree.find_by_path("acelp_prediction[0]").is_none());
+        }
     }
 }
 
@@ -281,9 +299,19 @@ fn interpolation_orders_the_rounded_mean_as_well_as_each_endpoint() {
     let a = available(&spectra, LpcSet::Lpc0);
     let b = available(&spectra, LpcSet::Lpc2);
     let mean = |i: usize| (a.hz()[i] + b.hz()[i]) * 0.5;
+    assert_ordered(a);
+    assert_ordered(b);
     assert!(mean(10) - mean(9) < 50.0);
     let lines = available(&spectra, LpcSet::Lpc1);
+    assert_ordered(lines);
     assert_eq!(lines.hz()[10] - lines.hz()[9], 50.0);
+    assert!(
+        a.acelp_filters(
+            lines,
+            UsacConfig::decode_exact(MONO).unwrap().frame_length()
+        )
+        .all(|filter| filter.coefficients().iter().all(|v| v.is_finite()))
+    );
 }
 
 #[test]
@@ -412,6 +440,42 @@ fn interpolated_lines(tree: &SyntaxTree) -> Vec<f32> {
 }
 
 #[test]
+fn missing_lpc0_only_suppresses_the_first_filter_interval_when_lpc1_is_known() {
+    for (width, lpc1) in [
+        (20, (2 << 18) | ZERO_PAIR), // absolute address 0
+        (7, 0b011_1100),             // relative to LPC2, both residuals zero
+    ] {
+        let mut w = MsbBitWriter::new();
+        w.write_bits(13, (1 << 11) | 6).unwrap(); // previous LPD
+        acelp_blocks(&mut w);
+        w.write_bits(18, ZERO_PAIR).unwrap(); // LPC4
+        w.write_bits(11, (1 << 10) | ZERO_PAIR).unwrap(); // LPC2
+        w.write_bits(width, lpc1).unwrap();
+        let end = w.bits_written();
+        w.write_bits(3, 0).unwrap(); // LPC3
+        let (_, tree) = checked(MONO, &w.into_vec());
+        span(&tree, "acelp_prediction[0].lp_history_missing", end, end);
+        assert!(
+            tree.find_by_path("acelp_prediction[0].lp_filter[0]")
+                .is_none()
+        );
+        span(
+            &tree,
+            "acelp_prediction[1].lp_filter[3].tap[16].lp_coefficient",
+            end,
+            end,
+        );
+        assert_eq!(
+            tree.nodes
+                .iter()
+                .filter(|n| n.name() == "lp_coefficient")
+                .count(),
+            3 * 4 * 17
+        );
+    }
+}
+
+#[test]
 fn history_is_required_only_for_the_interpolated_lpc1() {
     use LpcSet::*;
     let mut w = MsbBitWriter::new();
@@ -453,6 +517,14 @@ fn history_is_required_only_for_the_interpolated_lpc1() {
     let line = available(&restored, Lpc1).hz()[0];
     assert!((line - 489.4436).abs() < 0.001);
     assert_eq!(interpolated_lines(&tree), [line]);
+    assert!(tree.find_by_path("lp_history_missing").is_none());
+    assert_eq!(
+        tree.nodes
+            .iter()
+            .filter(|n| n.name() == "lp_coefficient")
+            .count(),
+        4 * 4 * 17
+    );
     assert!(tree.find_by_path("previous_lpc4_missing").is_none());
     assert!(tree.find_by_path("lpc_set[0]").is_none());
 
@@ -507,4 +579,16 @@ fn terminal_lpc_is_bound_to_the_channel_and_the_active_pre_roll() {
     let (_, warm) = after(config, &continuous, &bytes);
     assert_eq!(interpolated_lines(&cold), [right]);
     assert_eq!(interpolated_lines(&warm), [left]);
+    let tap = |tree: &SyntaxTree| {
+        tree.find_by_path("acelp_prediction[0].lp_filter[0].tap[1].lp_coefficient")
+            .unwrap()
+            .value
+            .clone()
+    };
+    assert_ne!(tap(&cold), tap(&warm));
+    let last = "acelp_prediction[3].lp_filter[3].tap[1].lp_coefficient";
+    assert_eq!(
+        cold.find_by_path(last).unwrap().value,
+        warm.find_by_path(last).unwrap().value
+    );
 }

@@ -106,6 +106,19 @@ fn division_order_and_spans_cover_the_complete_table_94_code_space() {
                 TcxLong => b'L',
             });
             assert_eq!(modes.as_slice(), row.as_bytes());
+            for (i, &mode) in modes.iter().enumerate() {
+                let path = format!("acelp_prediction[{i}]");
+                assert_eq!(tree.find_by_path(&path).is_some(), mode == b'A');
+                if mode == b'A' {
+                    // This cold fixture omits LPC0 and interpolates LPC1.
+                    let missing = tree.find_by_path(&format!("{path}.lp_history_missing"));
+                    assert_eq!(missing.is_some(), i < 2);
+                    assert_eq!(
+                        tree.find_by_path(&format!("{path}.lp_filter[0]")).is_some(),
+                        i >= 2
+                    );
+                }
+            }
             assert!(data.is_complete());
             let mut k = 0;
             for block in &data.blocks {
@@ -139,6 +152,81 @@ fn division_order_and_spans_cover_the_complete_table_94_code_space() {
             span(&tree, "core_mode_last", 11, 12);
             span(&tree, "fac_data[0].code_book_indices[0].qn", 13, 14);
         }
+    }
+}
+
+#[test]
+fn acelp_filters_use_cosine_midpoints_before_converting_to_lp() {
+    use wire_codec::SyntaxValue;
+    // libxaac 2fbadd5 interpolation_lsp_params, Q0 addresses 1 -> 0.
+    // Four taps sampled at each midpoint on both core grids.
+    let short = [
+        [0.056821, 0.286608, 0.016064, 0.022274],
+        [-0.188768, 0.155857, 0.003296, 0.027163],
+        [-0.434355, 0.078304, -0.006925, 0.032053],
+    ];
+    let long = [
+        [0.087519, 0.307372, 0.017870, 0.021662],
+        [-0.096672, 0.197927, 0.007743, 0.025330],
+        [-0.280863, 0.121319, -0.000748, 0.028997],
+        [-0.465053, 0.071654, -0.008113, 0.032665],
+    ];
+    for (config, reference) in [
+        (&[0x18, 0x08, 0][..], short.as_slice()),
+        (MONO, long.as_slice()),
+    ] {
+        let mut w = MsbBitWriter::new();
+        w.write_bits(13, 0x1800).unwrap();
+        pitch_divisions(&mut w, &[0; 4][..reference.len()]);
+        w.write_bits(18, ZERO_PAIR).unwrap(); // LPC4 address 0
+        w.write_bits(19, (1 << 10) | ZERO_PAIR).unwrap(); // LPC0 address 1
+        w.write_bits(11, (1 << 10) | ZERO_PAIR).unwrap(); // LPC2 relative to LPC4
+        w.write_bits(20, (2 << 18) | ZERO_PAIR).unwrap(); // LPC1 address 0
+        let mid = w.bits_written();
+        w.write_bits(3, 0).unwrap(); // LPC3 relative to LPC2/LPC4
+        let end = w.bits_written();
+        let (frame, tree) = checked(config, &w.into_vec());
+        let LpdTail::Complete { lpc_data, .. } = &lpd(&frame).tail else {
+            panic!()
+        };
+        let filters = lpc_data.line_spectra(None);
+        let line = |set| match filters.get(set) {
+            LpcBoundary::Available(s) => s,
+            _ => panic!("missing {set:?}"),
+        };
+        let clock = UsacConfig::decode_exact(config).unwrap().frame_length();
+        let last = line(LpcSet::Lpc1);
+        let prediction = line(LpcSet::Lpc0).acelp_filters(last, clock);
+        assert_eq!(prediction.len(), reference.len());
+        for (j, (lp, expected)) in prediction.zip(reference).enumerate() {
+            assert_eq!(lp.coefficients()[0], 1.0);
+            for (k, &want) in [1, 6, 11, 16].into_iter().zip(expected) {
+                let actual = lp.coefficients()[k];
+                assert!(
+                    (actual - want).abs() < 0.0002,
+                    "subframe {j} tap {k}: {actual}"
+                );
+                let path = format!("acelp_prediction[0].lp_filter[{j}].tap[{k}].lp_coefficient");
+                span(&tree, &path, mid, mid);
+                assert_eq!(
+                    tree.find_by_path(&path).unwrap().value,
+                    SyntaxValue::Float(actual)
+                );
+            }
+        }
+        let path = "acelp_prediction[3].lp_filter[0].tap[1].lp_coefficient";
+        span(&tree, path, end, end);
+        let SyntaxValue::Float(coefficient) = tree.find_by_path(path).unwrap().value else {
+            panic!()
+        };
+        assert!((coefficient - last.lp_filter().coefficients()[1]).abs() < 1e-12);
+        assert_eq!(
+            tree.nodes
+                .iter()
+                .filter(|n| n.name() == "lp_coefficient")
+                .count(),
+            4 * reference.len() * 17
+        );
     }
 }
 
