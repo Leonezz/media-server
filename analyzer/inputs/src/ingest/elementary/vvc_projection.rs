@@ -421,6 +421,7 @@ impl Layered {
                 pu.colour_transforms(),
                 pu.text_description_updates(),
                 pu.processing_updates(),
+                pu.neural_updates(),
                 origin,
             );
             let selected = super::vvc_metadata::SelectedSequence::new(

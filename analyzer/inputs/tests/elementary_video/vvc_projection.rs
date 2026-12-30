@@ -1303,3 +1303,79 @@ fn processing_orders_retain_original_coordinates_when_promoted_or_excluded() {
         }
     }
 }
+
+#[path = "../../../../codec/vvc/tests/support/neural.rs"]
+mod neural_fixture;
+
+#[test]
+fn vvc_promoted_neural_activation_and_its_base_keep_distinct_physical_offsets() {
+    use analyzer_inputs::ingest::elementary::{
+        VvcNeuralFilterState, VvcNeuralRelease, VvcSeiSource,
+    };
+    use neural_fixture::{ACTIVE, BASE};
+    // C.6 promotes two independent scalable nesting messages into one new NAL.
+    let sei = prefix_sei(&[
+        &[133, (BASE.len() + 1) as u8, 0x30],
+        BASE,
+        &[133, (ACTIVE.len() + 1) as u8, 0x30],
+        ACTIVE,
+    ]);
+    let wire = Bytes::from([&BOTH[..210], &sei, &BOTH[210..], &[0, 0, 0, 1, 0, 0xb1]].concat());
+    let original = |rbsp_byte| {
+        Some(VvcSeiSource {
+            unit: SubUnitId(7),
+            rbsp_byte,
+        })
+    };
+    for point in ["0:0", "1:0"] {
+        let s = selected(point)
+            .open_source(
+                ByteSource::from_bytes("neural.vvc", wire.clone()),
+                formats::VVC_ANNEX_B,
+            )
+            .unwrap();
+        let index = assemblies(&s).unwrap();
+        assert_eq!(index.frames().len(), 3);
+        let first = metadata(&s, 0);
+        let [characteristics, activation] = first.neural_updates() else {
+            panic!()
+        };
+        assert_eq!(characteristics.source, original(5));
+        assert_eq!(activation.source, original(67));
+        if point == "1:0" {
+            assert!(first.selected_neural_updates().is_empty());
+            assert!(first.neural_filters().is_none());
+            continue;
+        }
+        let [base, active] = first.selected_neural_updates() else {
+            panic!()
+        };
+        assert_eq!(
+            (base.declaration.rbsp_offset, active.declaration.rbsp_offset),
+            (2, 61)
+        );
+        assert_eq!((base.source, active.source), (original(5), original(67)));
+        for i in 0..3 {
+            let m = metadata(&s, i);
+            if i > 0 {
+                assert!(m.neural_updates().is_empty());
+                assert!(m.selected_neural_updates().is_empty());
+            }
+            let Some(VvcNeuralRelease::Available(view)) = m.neural_filters() else {
+                panic!()
+            };
+            assert_eq!(view.len(), 1);
+            let event = view.get(7).unwrap();
+            let VvcNeuralFilterState::Activated {
+                persistent: true,
+                base,
+                update: None,
+            } = event.state
+            else {
+                panic!()
+            };
+            assert_eq!(index.vvc_neural_source(event.source), original(67));
+            assert_eq!(index.vvc_neural_source(base), original(5));
+        }
+    }
+}

@@ -1,11 +1,11 @@
 //! Physical SEI evidence for a VVC picture. An OLS extraction can replace a
 //! whole SEI NAL and promote its nested messages, changing all RBSP offsets.
 
-pub(super) mod text;
+pub(super) mod history;
 mod updates;
-pub use text::VvcTextRelease;
+pub use history::{VvcNeuralEntry, VvcNeuralRelease, VvcNeuralSource, VvcTextRelease};
 use updates::Updates;
-pub use updates::{VvcProcessingDeclaration, VvcTextUpdate};
+pub use updates::{VvcNeuralDeclaration, VvcProcessingDeclaration, VvcTextUpdate};
 
 use super::{
     AuxiliaryPlane, FrameAssembly, FrameSyntax, SnapshotVec, SubUnitId, VvcAccessUnit, VvcOrigin,
@@ -290,6 +290,7 @@ pub struct VvcPictureMetadata {
     updates: Option<Arc<Updates>>,
     selected_updates: Option<Arc<Updates>>,
     text: Option<Box<VvcTextRelease>>,
+    neural: Option<Box<VvcNeuralRelease>>,
     pub source_picture_timing:
         Option<Box<VvcPresentation<VvcDisplayState<codec_h26x::VvcSourcePictureTiming>>>>,
     /// Eligibility of the local message, refined when the picture is released.
@@ -710,6 +711,7 @@ impl History {
                     Updates::capture(
                         au.text_description_updates(layer),
                         au.processing_updates(layer),
+                        au.neural_updates(layer),
                         |at| Some(origin(at)),
                     ),
                 )
@@ -792,10 +794,11 @@ pub(super) fn select_updates(
     transforms: impl ExactSizeIterator<Item = codec_vvc::access::VvcColourTransformUpdate>,
     text: impl Iterator<Item = codec_vvc::access::VvcTextDescriptionUpdate>,
     processing: impl Iterator<Item = codec_vvc::access::VvcProcessingUpdate>,
+    neural: impl Iterator<Item = codec_vvc::access::VvcNeuralUpdate>,
     origin: impl Fn((usize, u32)) -> Option<VvcSeiSource>,
 ) {
     TransformGroups::select(metadata, transforms, &origin);
-    Updates::select(metadata, Updates::capture(text, processing, origin));
+    Updates::select(metadata, Updates::capture(text, processing, neural, origin));
 }
 
 impl Sources {
@@ -839,6 +842,7 @@ impl Sources {
                     au.colour_transforms(),
                     au.text_description_updates(),
                     au.processing_updates(),
+                    au.neural_updates(),
                     source,
                 );
                 pending.retire(unit(au.units().len() - 1));
@@ -872,6 +876,7 @@ impl Sources {
                     Updates::capture(
                         au.text_description_updates(),
                         au.processing_updates(),
+                        au.neural_updates(),
                         |at| Some(origin(at)),
                     ),
                 )

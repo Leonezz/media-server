@@ -1590,3 +1590,120 @@ fn vvc_processing_orders_page_by_picture_without_implying_a_selected_chain() {
     assert!(invalid.get("po_id").is_none());
     assert_eq!(invalid["source"], first["source"]);
 }
+
+#[path = "../../../../codec/vvc/tests/support/neural.rs"]
+mod neural_fixture;
+
+// Keep the VTM slices and decoded picture hashes. Change only the filter
+// declarations on POC 0, 2 and 1 and append an explicit end of bitstream.
+fn neural_stream(base: &[u8], activations: [&[u8]; 3], replacement: &[u8]) -> Vec<u8> {
+    let stream = include_bytes!("../../../../codec/vvc/tests/vtm-shutter-timing.vvc");
+    let mut wire = Vec::new();
+    let mut cursor = 0;
+    for (at, kind, msg) in [
+        (341, 0xb9, base),
+        (457, 0xc1, activations[0]),
+        (549, 0xc5, activations[1]),
+        (607, 0xbe, replacement),
+        (627, 0xc6, activations[2]),
+    ] {
+        wire.extend_from_slice(&stream[cursor..at]);
+        if !msg.is_empty() {
+            wire.extend_from_slice(&[0, 0, 0, 1, 0, kind]);
+            wire.extend_from_slice(msg);
+            wire.push(0x80);
+        }
+        cursor = at;
+    }
+    wire.extend_from_slice(&stream[cursor..]);
+    wire.extend_from_slice(&[0, 0, 0, 1, 0, 0xb1]);
+    wire
+}
+
+#[test]
+fn vvc_neural_filters_page_original_sources_and_follow_display_order() {
+    use neural_fixture::{ACTIVE, BASE};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("filters.vvc");
+    let path = file.to_str().unwrap();
+    let write =
+        |last: &[u8]| std::fs::write(&file, neural_stream(BASE, [ACTIVE, &[], last], &[])).unwrap();
+    write(&[]);
+    let query = ["query", "neural-filters", path];
+    let all = report(&query);
+    let rows = all["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[0]["kind"], "characteristics");
+    assert_eq!(rows[0]["id"], 7);
+    assert_eq!(rows[1]["kind"], "activation");
+    assert_eq!(rows[1]["before_first_vcl"], false);
+    assert_eq!(rows[1]["target_known"], true);
+    assert_eq!(rows[1]["view"], "both");
+    assert_eq!(
+        rows[1]["source"],
+        json!({"unit_id":8,"record":8,"rbsp_byte":2})
+    );
+    assert_eq!(
+        rows[0]["source"],
+        json!({"unit_id":4,"record":4,"rbsp_byte":2})
+    );
+    assert!(!all.to_string().contains("example"));
+    for (picture, row) in rows[2..].iter().enumerate() {
+        assert_eq!(row["picture"], picture);
+        assert_eq!(row["state"], "activated");
+        assert_eq!(row["source"], rows[1]["source"]);
+        assert_eq!(row["base_source"], rows[0]["source"]);
+        assert!(row["update_source"].is_null());
+    }
+    let page = report(&[&query[..], &["--limit", "1", "--cursor", "3"]].concat());
+    assert_eq!(page["data"]["rows"], json!([rows[3]]));
+    assert_eq!(page["data"]["next_cursor"], 4);
+    let request = json!({"id":"nn","command":"query.neural-filters","record":rows[3]["record"]});
+    let out = super::plan::from_stdin(&["run", path, "--stdio"], format!("{request}\n"), 0);
+    let response: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(response["result"]["data"]["rows"], json!([rows[3]]));
+    write(&[211, 1, 0x11]);
+    let cancelled = report(&query);
+    let rows = &cancelled["data"]["rows"];
+    assert_eq!(rows[3]["kind"], "cancel");
+    assert_eq!(rows[4]["state"], "cancelled");
+    assert_eq!(rows[4]["source"], rows[3]["source"]);
+    assert_eq!(rows[4]["picture"], 2);
+    assert_eq!(rows[4]["source"]["record"], 13);
+    let releases = report(&["query", "displays", path]);
+    let views = &releases["data"]["rows"];
+    assert_eq!(views[1]["picture"], 2);
+    assert_eq!(
+        views[1]["vvc_neural_filters"],
+        json!({"count":1,"omitted":false})
+    );
+    assert_eq!(views[2]["picture"], 1);
+    assert!(views[2].get("vvc_neural_filters").is_none());
+}
+
+#[test]
+fn vvc_neural_expired_filter_attributes_the_original_or_queued_activation() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("superseded.vvc");
+    let path = file.to_str().unwrap();
+    let mut update = neural_fixture::BASE.to_vec();
+    update[4] &= !1; // nnpfc_base_flag
+    let pair = [neural_fixture::BASE, &update].concat();
+    let target = &[211, 3, 0x10, 0x85, 0x10][..];
+    for (signals, record) in [
+        ([target, &[][..], &[][..]], 8),
+        ([&[][..], target, &[][..]], 10),
+    ] {
+        std::fs::write(&file, neural_stream(&pair, signals, &update)).unwrap();
+        let issues = report(&["query", "issues", path]);
+        let rows = issues["data"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["code"], "VVC_ASSEMBLY_INVALID");
+        assert_eq!(rows[0]["record"], record);
+        let report = report(&["query", "neural-filters", path]);
+        let rows = report["data"]["rows"].as_array().unwrap();
+        assert_eq!(rows[1]["source"]["rbsp_byte"], 61);
+        assert_eq!(rows[2]["source"]["record"], record);
+        assert!(rows.iter().all(|r| r["kind"] != "effective"));
+    }
+}

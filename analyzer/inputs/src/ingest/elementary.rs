@@ -34,14 +34,15 @@ mod vvc_metadata;
 mod vvc_projection;
 pub use av2_metadata::{Av2FrameMetadata, Av2MetadataOrigin};
 pub use codec_h26x::{VvcConstituentFrame, VvcTextOperation, VvcTextPurpose};
-pub use codec_vvc::access::VvcProcessingUpdateKind;
 pub use codec_vvc::access::{VvcColourTransformState, VvcColourVolumeStatus};
+pub use codec_vvc::access::{VvcNeuralUpdateKind, VvcProcessingUpdateKind};
 pub use codec_vvc::output::{
     VvcAlphaSampleEnd, VvcAlphaState, VvcDisplayState, VvcFilmGrainState, VvcMaskState,
-    VvcRegionsState, VvcTextDescriptionState,
+    VvcNeuralFilterState, VvcRegionsState, VvcTextDescriptionState,
 };
 pub use vvc_metadata::{
     VvcAlphaLifetime, VvcAnnotation, VvcAnnotationSources, VvcColourTransform, VvcDepth,
+    VvcNeuralDeclaration, VvcNeuralEntry, VvcNeuralRelease, VvcNeuralSource,
     VvcOmnidirectionalPresentation, VvcOptimization, VvcPacking, VvcPictureMetadata,
     VvcPresentation, VvcProcessingDeclaration, VvcSeiSource, VvcSequenceMetadata, VvcTextRelease,
     VvcTextUpdate, VvcVuiAspectRatio,
@@ -211,7 +212,7 @@ pub struct AssemblyIndex {
     // An earlier POC arriving later may change a pending reconstruction's
     // colour conversion without adding a link to any published packet.
     first_vvc_colour_change: Option<FrameId>,
-    vvc_text: Option<Box<vvc_metadata::text::TextHistory>>,
+    vvc_history: Option<Box<vvc_metadata::history::ReleaseHistory>>,
     // Physical VCL/PH-shaped NALs discarded by §7.4.2.2 are still inspectable.
     vvc_discarded: imbl::HashSet<SubUnitId>,
     // Only changed or excluded physical units need a selection decision.
@@ -746,7 +747,6 @@ impl AssemblyIndex {
             record,
             group,
             coded,
-            reconstruction_supported,
             syntax:
                 FrameSyntax::Vvc {
                     parameters,
@@ -808,25 +808,32 @@ impl AssemblyIndex {
         // A valid SDP base alone cannot recover an APS delivered outside
         // the recording. Require a complete binding at the first VCL.
         let has_parameters = parameters.is_some() || self.declared_vvc_slots.contains_key(&id.unit);
-        let batch =
-            origins
-                .references
-                .observe(&mut self.vvc_references, au, id, has_parameters, &origin);
-        let start = self.vvc_references.replay_start(*record);
-        if start == Some(*record)
+        let group_start = group.start;
+        let index = self.frames.len() - 1;
+        let batch = origins.references.observe(
+            &mut self.vvc_references,
+            au,
+            id,
+            has_parameters,
+            &origin,
+            |source| vvc_metadata::history::neural_source(&self.frames, source),
+        );
+        let start = self.vvc_references.replay_start(id.frame);
+        if start == Some(id.frame)
             && origins.positions.values().any(|origin| match origin {
-                VvcOrigin::Unit(id) => (id.0 as usize) < group.start,
+                VvcOrigin::Unit(id) => (id.0 as usize) < group_start,
                 VvcOrigin::Declared(_) => true,
             })
         {
-            self.vvc_restarts.insert(*record, origins.positions.clone());
+            self.vvc_restarts
+                .insert(id.frame, origins.positions.clone());
         }
         // A suffix APS can only supply a later picture.
         origins.observe(rest, |index| origin(slice + index));
         if let Ok(batch) = &batch {
-            *reconstruction_supported = start.is_some() && batch.output != VvcPictureOutput::Hidden;
+            self.frames[index].reconstruction_supported =
+                start.is_some() && batch.output != VvcPictureOutput::Hidden;
         }
-        let index = self.frames.len() - 1;
         origins
             .sequence
             .attach(au.layer_id(), &mut self.frames, index, selected);
@@ -877,7 +884,9 @@ impl AssemblyIndex {
         if let Some((_, last)) = au.units().last() {
             pending.retire(*last);
         }
-        let observation = tracker.observe(&mut self.vvc_references, au, &ids)?;
+        let observation = tracker.observe(&mut self.vvc_references, au, &ids, |source| {
+            vvc_metadata::history::neural_source(&self.frames, source)
+        })?;
         for (index, result) in frames.zip(observation.batches) {
             self.frames[index].reconstruction_supported =
                 self.vvc_references.replay_start(result.id.frame).is_some()
@@ -986,6 +995,9 @@ impl AssemblyIndex {
         }
         for view in batch.text_descriptions {
             self.release_text(view);
+        }
+        for view in batch.neural_filters {
+            self.release_neural(view);
         }
         for change in batch.vui_colour_changes {
             self.update_vvc_modality(change.id, |m| m.pending_ignore_vui_colour = change.ignore);

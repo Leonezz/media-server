@@ -544,6 +544,14 @@ configuration. A citation alone says nothing about which checks ran.
   even if a later unit or end-of-stream triggered output. The paginated
   `query annotations` view follows separate origins for a label definition,
   an object's label assignment and its bounding box.
+- **VVC neural post-filters.** `query neural-filters` links physical and
+  selected 210 and 211 messages to each picture's effective declarations.
+  Decoding order selects the first base and the most recent pre-VCL update.
+  Output order determines when an activation takes effect or expires. Each
+  target keeps the earliest partial and whole-picture boundaries, including
+  those from hidden pictures. A DPB bump reports a proven conflict at the
+  original activation. Discarding a picture emits no activation. The analyzer
+  never fetches a model or runs inference.
 - **VVC processing orders.** `query processing-orders` compares physical
   and extracted SPO and PON declarations at each producer. Both views
   share the same index until C.6 changes a declaration or its coordinates.
@@ -557,7 +565,8 @@ configuration. A citation alone says nothing about which checks ran.
   updates and effective (purpose, ID) pairs by producer. The selected
   declaration resolves back to its original NAL and RBSP offset, including
   nested messages promoted by C.6. Release snapshots share unchanged pages
-  per layer. The index caps distinct snapshot storage at 64 MiB and emits
+  per layer. Text and neural filters share a 64 MiB budget for distinct
+  snapshot pages. The index emits
   an omission marker with the count when a new view does not fit. Text and
   translations remain in the original syntax. The same output order governs
   image format metadata and AI usage restriction requests. The analyzer

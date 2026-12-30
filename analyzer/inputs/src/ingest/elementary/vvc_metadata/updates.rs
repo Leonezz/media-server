@@ -2,7 +2,7 @@
 //! message. In both views the source points back into the original input.
 
 use super::{VvcPictureMetadata, VvcSeiSource};
-use codec_vvc::access::{VvcProcessingUpdate, VvcTextDescriptionUpdate};
+use codec_vvc::access::{VvcNeuralUpdate, VvcProcessingUpdate, VvcTextDescriptionUpdate};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,39 +15,46 @@ pub struct VvcSeiUpdate<T> {
 
 pub type VvcTextUpdate = VvcSeiUpdate<VvcTextDescriptionUpdate>;
 pub type VvcProcessingDeclaration = VvcSeiUpdate<VvcProcessingUpdate>;
+pub type VvcNeuralDeclaration = VvcSeiUpdate<VvcNeuralUpdate>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Updates {
     text: Box<[VvcTextUpdate]>,
     processing: Box<[VvcProcessingDeclaration]>,
+    neural: Box<[VvcNeuralDeclaration]>,
 }
 
 impl Updates {
     pub(super) fn capture(
         text: impl Iterator<Item = VvcTextDescriptionUpdate>,
         processing: impl Iterator<Item = VvcProcessingUpdate>,
+        neural: impl Iterator<Item = VvcNeuralUpdate>,
         origin: impl Fn((usize, u32)) -> Option<VvcSeiSource>,
     ) -> Option<Arc<Self>> {
-        let mut text: Vec<_> = text
-            .map(|d| VvcSeiUpdate {
-                declaration: d,
-                source: origin((d.nal, d.rbsp_offset)),
-            })
-            .collect();
-        let mut processing: Vec<_> = processing
-            .map(|d| VvcSeiUpdate {
-                declaration: d,
-                source: origin((d.nal, d.rbsp_offset)),
-            })
-            .collect();
-        if text.is_empty() && processing.is_empty() {
+        fn annotated<T>(
+            declarations: impl Iterator<Item = T>,
+            origin: &impl Fn((usize, u32)) -> Option<VvcSeiSource>,
+            position: impl Fn(&T) -> (usize, u32),
+        ) -> Box<[VvcSeiUpdate<T>]> {
+            let mut records = declarations
+                .map(|declaration| VvcSeiUpdate {
+                    source: origin(position(&declaration)),
+                    declaration,
+                })
+                .collect::<Vec<_>>();
+            records.sort_unstable_by_key(|u| position(&u.declaration));
+            records.into_boxed_slice()
+        }
+        let text = annotated(text, &origin, |d| (d.nal, d.rbsp_offset));
+        let processing = annotated(processing, &origin, |d| (d.nal, d.rbsp_offset));
+        let neural = annotated(neural, &origin, |d| (d.nal, d.rbsp_offset));
+        if text.is_empty() && processing.is_empty() && neural.is_empty() {
             return None;
         }
-        text.sort_unstable_by_key(VvcTextUpdate::position);
-        processing.sort_unstable_by_key(|u| (u.declaration.nal, u.declaration.rbsp_offset));
         Some(Arc::new(Self {
-            text: text.into_boxed_slice(),
-            processing: processing.into_boxed_slice(),
+            text,
+            processing,
+            neural,
         }))
     }
 
@@ -82,6 +89,16 @@ impl VvcPictureMetadata {
     /// choice of post-processing chain or proof of association.
     pub fn processing_updates(&self) -> &[VvcProcessingDeclaration] {
         self.updates.as_ref().map_or(&[], |g| &g.processing)
+    }
+
+    /// Filter characteristics, activations and cancellations in physical NAL order.
+    pub fn neural_updates(&self) -> &[VvcNeuralDeclaration] {
+        self.updates.as_ref().map_or(&[], |g| &g.neural)
+    }
+
+    /// Declarations remaining after selection. The source is in original coordinates.
+    pub fn selected_neural_updates(&self) -> &[VvcNeuralDeclaration] {
+        self.selected_updates.as_ref().map_or(&[], |g| &g.neural)
     }
 
     pub fn selected_processing_updates(&self) -> &[VvcProcessingDeclaration] {

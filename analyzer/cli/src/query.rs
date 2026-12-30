@@ -9,7 +9,8 @@ use analyzer_core::{
 use analyzer_inputs::ingest::elementary::{
     FrameSyntax, VvcAlphaSampleEnd, VvcAlphaState, VvcAnnotation, VvcColourTransform,
     VvcColourTransformState, VvcColourVolumeStatus, VvcConstituentFrame, VvcDisplayState,
-    VvcFilmGrainState, VvcMaskState, VvcOrigin, VvcPictureMetadata, VvcPresentation,
+    VvcFilmGrainState, VvcMaskState, VvcNeuralDeclaration, VvcNeuralEntry, VvcNeuralFilterState,
+    VvcNeuralRelease, VvcNeuralUpdateKind, VvcOrigin, VvcPictureMetadata, VvcPresentation,
     VvcProcessingDeclaration, VvcProcessingUpdateKind, VvcProjection, VvcRegionsState,
     VvcSeiSource, VvcSequenceMetadata, VvcTextDescriptionState, VvcTextOperation, VvcTextPurpose,
     VvcTextRelease, VvcTextUpdate, assemblies,
@@ -46,6 +47,8 @@ pub enum Entity {
     TextDescriptions,
     /// VVC processing orders and containers in the physical and selected AU.
     ProcessingOrders,
+    /// VVC neural post-filter declarations and effective target IDs. No model execution.
+    NeuralFilters,
     Gops,
     Timing,
     Issues,
@@ -204,6 +207,7 @@ impl Plan<'_> {
                     | Entity::Annotations
                     | Entity::TextDescriptions
                     | Entity::ProcessingOrders
+                    | Entity::NeuralFilters
             ) {
                 let track = q.selection.track.or_else(|| {
                     q.selection
@@ -345,7 +349,7 @@ impl Plan<'_> {
                 let raw = f.kind == FrameKind::Config && updates.peek().is_none();
                 updates.chain(raw.then(|| json!({"record":f.id,"track":f.track_id,"unit_ids":f.sub_units})))
             })),
-            Entity::Annotations | Entity::TextDescriptions | Entity::ProcessingOrders => {
+            Entity::Annotations | Entity::TextDescriptions | Entity::ProcessingOrders | Entity::NeuralFilters => {
                 let index = assemblies(s);
                 // Filter by the producer, even for an implicit release. Only
                 // expand the selected page into owned JSON values.
@@ -365,9 +369,15 @@ impl Plan<'_> {
                 if q.entity == Entity::Annotations {
                     let items = rows.flat_map(|(p,a,m)| m.annotations().map(move |item| (p,a,item)));
                     page.collect_with(items, |(p,a,item)| identify(annotation_row(s,item), p, a))
+                } else if q.entity == Entity::NeuralFilters {
+                    let groups = rows.map(|(p,a,m)| {
+                        let (count, items) = neural_rows(m);
+                        (count, items.map(move |item|(p,a,item)))
+                    });
+                    page.collect_grouped(groups, |(p,a,item)| identify(neural_row(s,item), p, a))
                 } else if q.entity == Entity::ProcessingOrders {
                     let groups = rows.map(|(p,a,m)| {
-                        let (count, items) = processing_rows(m);
+                        let (count, items) = declaration_rows(m.processing_updates(), m.selected_processing_updates());
                         (count, items.map(move |(view, item)|(p,a,view,item)))
                     });
                     page.collect_grouped(groups, |(p,a,view,item)| identify(processing_row(s,view,item), p, a))
@@ -878,16 +888,10 @@ fn vvc_transform_rows(s: &AnalysisSession, updates: &[VvcColourTransform]) -> Va
     )
 }
 
-// H.274 §8.35. One picture can inherit thousands of text IDs. Expand only
-// the requested page, never the Cartesian product of IDs and display events.
-fn processing_rows(
-    m: &VvcPictureMetadata,
-) -> (
-    usize,
-    impl Iterator<Item = (&'static str, &VvcProcessingDeclaration)>,
-) {
-    let physical = m.processing_updates();
-    let selected = m.selected_processing_updates();
+fn declaration_rows<'a, T: Eq>(
+    physical: &'a [T],
+    selected: &'a [T],
+) -> (usize, impl Iterator<Item = (&'static str, &'a T)>) {
     let same = physical == selected;
     let view = if same { "both" } else { "physical" };
     let projected = if same { &[][..] } else { selected };
@@ -915,6 +919,94 @@ fn processing_row(s: &AnalysisSession, view: &str, update: &VvcProcessingDeclara
     row
 }
 
+// H.274 §8.28. A declaration can precede the released picture or
+// arrive in a later AU. Resolve its original source only for the requested page.
+enum NeuralRow<'a> {
+    Local(&'static str, &'a VvcNeuralDeclaration),
+    Effective(&'a VvcNeuralEntry),
+    Omitted(usize),
+}
+
+fn neural_rows(m: &VvcPictureMetadata) -> (usize, impl Iterator<Item = NeuralRow<'_>>) {
+    let (count, local) = declaration_rows(m.neural_updates(), m.selected_neural_updates());
+    let (view, omitted) = match m.neural_filters() {
+        Some(VvcNeuralRelease::Available(view)) => (Some(view), None),
+        Some(VvcNeuralRelease::Omitted { count }) => (None, Some(NeuralRow::Omitted(*count))),
+        None => (None, None),
+    };
+    let len = count + view.map_or(usize::from(omitted.is_some()), |v| v.len());
+    let rows = local
+        .map(|(view, item)| NeuralRow::Local(view, item))
+        .chain(
+            view.into_iter()
+                .flat_map(|v| v.entries())
+                .map(NeuralRow::Effective),
+        )
+        .chain(omitted);
+    (len, rows)
+}
+
+fn neural_row(s: &AnalysisSession, item: NeuralRow<'_>) -> Value {
+    match item {
+        NeuralRow::Local(view, update) => {
+            let d = update.declaration;
+            let mut row = match d.kind {
+                VvcNeuralUpdateKind::Characteristics { id, base, ignored } => {
+                    json!({"kind":"characteristics","id":id,"base":base,"ignored":ignored})
+                }
+                VvcNeuralUpdateKind::Activation {
+                    target_id,
+                    base,
+                    persistent,
+                } => {
+                    json!({"kind":"activation","target_id":target_id,"base":base,"persistent":persistent})
+                }
+                VvcNeuralUpdateKind::Cancel { target_id } => {
+                    json!({"kind":"cancel","target_id":target_id})
+                }
+                VvcNeuralUpdateKind::InvalidCharacteristics => {
+                    json!({"kind":"invalid_characteristics"})
+                }
+                VvcNeuralUpdateKind::InvalidActivation => json!({"kind":"invalid_activation"}),
+            };
+            row["view"] = view.into();
+            row["whole_picture"] = d.whole_picture.into();
+            row["before_first_vcl"] = d.before_first_vcl.into();
+            row["target_known"] = d.target_known.into();
+            row["nal_index"] = d.nal.into();
+            row["rbsp_byte"] = d.rbsp_offset.into();
+            row["source"] = json!(update.source.map(|src| vvc_sei_source(s, src)));
+            row
+        }
+        NeuralRow::Effective(entry) => {
+            let source = |src| {
+                assemblies(s)
+                    .and_then(|index| index.vvc_neural_source(src))
+                    .map(|src| vvc_sei_source(s, src))
+            };
+            let mut row = match entry.state {
+                VvcNeuralFilterState::Activated {
+                    persistent,
+                    base,
+                    update,
+                } => json!({
+                    "state":"activated","persistent":persistent,
+                    "base_source":source(base),"update_source":update.and_then(source)
+                }),
+                VvcNeuralFilterState::Cancelled => json!({"state":"cancelled"}),
+                VvcNeuralFilterState::Unknown => json!({"state":"unknown"}),
+            };
+            row["kind"] = "effective".into();
+            row["target_id"] = entry.target_id.into();
+            row["source"] = json!(source(entry.source));
+            row
+        }
+        NeuralRow::Omitted(count) => json!({"kind":"history","state":"omitted","count":count}),
+    }
+}
+
+// H.274 §8.35. One picture can inherit thousands of text IDs. Expand only
+// the requested page, never the Cartesian product of IDs and display events.
 enum TextRow<'a> {
     Update(&'a VvcTextUpdate),
     Effective(VvcTextPurpose, u16),
@@ -1023,6 +1115,9 @@ fn vvc_imaging_fields(
             row[name] = vvc_sei_source(s, source);
         }
     }
+    if !metadata.neural_updates().is_empty() {
+        row["vvc_neural_updates"] = metadata.neural_updates().len().into();
+    }
     let processing = metadata.processing_updates();
     if !processing.is_empty() {
         row["vvc_processing_updates"] = processing.len().into();
@@ -1037,6 +1132,12 @@ fn vvc_imaging_fields(
     }
     if !released {
         return;
+    }
+    if let Some(filters) = metadata.neural_filters() {
+        row["vvc_neural_filters"] = match filters {
+            VvcNeuralRelease::Available(view) => json!({"count":view.len(),"omitted":false}),
+            VvcNeuralRelease::Omitted { count } => json!({"count":count,"omitted":true}),
+        };
     }
     if let Some(text) = metadata.text_descriptions() {
         row["vvc_text_descriptions"] = match text {
