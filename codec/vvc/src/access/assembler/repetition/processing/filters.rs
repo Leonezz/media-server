@@ -1,17 +1,107 @@
 //! H.274 §§8.30.1.2 and 8.30.2.2. Match the current PU's actual filters
 //! to candidate chains. This is distinct from checking that a PON and an
 //! SPO share at least one stage. No chain is selected or evaluated.
-use super::{super::neural::layers as bits, ChainBudget, History, Pending, Source};
+use super::{super::neural::layers as bits, Chain, ChainBudget, History, Pending, Source};
 use crate::VvcCodecError;
 use bytes::Bytes;
 use codec_h26x::{
     VvcProcessingEntry as Entry, VvcProcessingNeural as Filter, VvcProcessingSuitability,
     VvcProcessingType as Kind, VvcSeiProcessingOrder as Order,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    hash::BuildHasher,
+    sync::Arc,
+};
 
 type Suitability = [VvcProcessingSuitability; 2];
 type Result<T> = std::result::Result<T, (usize, VvcCodecError)>;
+
+// Base and latest update are distinct targets (§8.28.2.2). Only
+// explicitly signalled suitability survives the PU, never model bytes.
+type Key = (u32, bool);
+type Targets<'a> = BTreeMap<Key, Option<&'a Fact>>;
+
+pub(super) type Catalogue = BTreeMap<u8, Arc<BTreeMap<Key, Suitability>>>;
+
+impl Chain {
+    fn previous(&self, key: Key) -> Option<Suitability> {
+        let index = self.routing.hash_one(key) as u8;
+        self.filters.get(&index)?.get(&key).copied()
+    }
+
+    fn remove_use(&mut self, key: Key) -> bool {
+        let index = self.routing.hash_one(key) as u8;
+        let Some(page) = self.filters.get_mut(&index) else {
+            return false;
+        };
+        if !page.contains_key(&key) {
+            return false;
+        }
+        let page = Arc::make_mut(page);
+        page.remove(&key);
+        if page.is_empty() {
+            self.filters.remove(&index);
+        }
+        true
+    }
+}
+
+impl History {
+    fn forget_filters(&mut self, l: u8, id: u8, partial: bool) {
+        let Some(layers) = self.layers.as_mut() else {
+            return;
+        };
+        let Some(chain) = layers.get(&l).and_then(|layer| layer.chains.get(&id)) else {
+            return;
+        };
+        if chain.filters.is_empty() || (!partial && chain.orders.len() == 1) {
+            return;
+        }
+        let layer = Arc::make_mut(Arc::make_mut(layers).get_mut(&l).expect("observed layer"));
+        let chain = Arc::make_mut(layer.chains.get_mut(&id).expect("observed order"));
+        let count: usize = chain.filters.values().map(|page| page.len()).sum();
+        chain.filters.clear();
+        layer.retained -= count;
+        self.retained.0 -= count;
+    }
+
+    fn apply_filters(&mut self, l: u8, id: u8, updates: Targets<'_>) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let layers = Arc::make_mut(self.layers.as_mut().expect("observed orders"));
+        let layer = Arc::make_mut(layers.get_mut(&l).expect("observed layer"));
+        let chain = Arc::make_mut(layer.chains.get_mut(&id).expect("observed order"));
+        // Reclaim superseded entries before adding new keys, independently
+        // of numerical ID order. An unavailable value leaves no tombstone.
+        for (&key, &target) in &updates {
+            if target.and_then(Fact::suitability).is_none() && chain.remove_use(key) {
+                self.retained.0 -= 1;
+                layer.retained -= 1;
+            }
+        }
+        for (key, target) in updates {
+            let Some(target) = target else { continue };
+            let Some(value) = target.suitability() else {
+                continue;
+            };
+            let old = chain.previous(key);
+            if old == Some(value) {
+                continue;
+            }
+            if old.is_none() {
+                self.retained
+                    .charge(1)
+                    .map_err(|e| (target.source.raw, e))?;
+                layer.retained += 1;
+            }
+            let index = chain.routing.hash_one(key) as u8;
+            Arc::make_mut(chain.filters.entry(index).or_default()).insert(key, value);
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Scope {
@@ -51,6 +141,13 @@ impl Fact {
         }
     }
 
+    fn suitability(&self) -> Option<Suitability> {
+        match self.filter {
+            Filter::Characteristics { suitability, .. } => suitability,
+            Filter::Activation { .. } => None,
+        }
+    }
+
     fn stage(&self) -> Option<u8> {
         match self.scope {
             Scope::Direct(_) => None,
@@ -83,7 +180,17 @@ impl Pending {
         });
     }
 
-    pub(super) fn check_filters(&self, actual: u64, history: &History) -> Result<()> {
+    pub(super) fn check_filters(&self, actual: u64, history: &mut History) -> Result<()> {
+        for (&id, &mask) in &self.partial_filters {
+            for l in bits(mask & actual) {
+                history.forget_filters(l, id, true);
+            }
+        }
+        for &(_, mask, ref order) in &self.orders {
+            for l in bits(mask & actual) {
+                history.forget_filters(l, order.po_id, false);
+            }
+        }
         if self.filters.is_empty() {
             return Ok(());
         }
@@ -141,15 +248,24 @@ impl Pending {
                 {
                     work.charge(items.len() + order.entries.len())
                         .map_err(|e| (raw, e))?;
-                    check(order, items, l)?;
+                    check(order, items, l, None)?;
                 }
             }
         }
         for ((l, id), items) in groups {
-            if let [order] = layers[&l].chains[&id].orders.as_slice() {
+            let chain = &history.layers.as_ref().expect("observed orders")[&l].chains[&id];
+            if let [order] = chain.orders.as_slice() {
                 work.charge(order.entries.len())
                     .map_err(|e| (items[0].source.raw, e))?;
-                check(order, &items, l)?;
+                // A projected AU can omit an intervening carrier. Only the
+                // physical sequence can prove an earlier update is still last.
+                let complete = !self.projected
+                    && self
+                        .partial_filters
+                        .get(&id)
+                        .is_none_or(|mask| mask & (1 << l) == 0);
+                let updates = check(order, &items, l, complete.then_some(chain))?;
+                history.apply_filters(l, id, updates)?;
             }
         }
         Ok(())
@@ -181,7 +297,12 @@ impl<'a> Pool<'a> {
     }
 }
 
-fn check(order: &Order, items: &[&Fact], layer: u8) -> Result<()> {
+fn check<'a>(
+    order: &Order,
+    items: &[&'a Fact],
+    layer: u8,
+    history: Option<&Chain>,
+) -> Result<Targets<'a>> {
     let mut characteristics = Pool::default();
     let mut activations = Pool::default();
     for (i, &item) in items.iter().enumerate() {
@@ -199,7 +320,20 @@ fn check(order: &Order, items: &[&Fact], layer: u8) -> Result<()> {
         .map(|e| e.po_sei_processing_order);
     let mut any = None;
     let mut targets = BTreeMap::new();
-    let mut definitions = BTreeMap::<(u32, bool), Option<&Fact>>::new();
+    // Do not mix a direct catalogue and a PON catalogue across PUs.
+    // A final wrapped 211 can use earlier chain-local evidence only if
+    // every possible 210 in this chain is itself wrapped.
+    let history = history.filter(|_| {
+        order.entries.iter().any(|e| {
+            e.po_sei_payload_type == Kind::NeuralFilterActivation
+                && e.po_sei_wrapping_flag
+                && Some(e.po_sei_processing_order) == last
+        }) && !order.entries.iter().any(|e| {
+            e.po_sei_payload_type == Kind::NeuralFilterCharacteristics && !e.po_sei_wrapping_flag
+        })
+    });
+    let mut definitions = Targets::new();
+    let mut updates = Targets::new();
     let mut final_activations = Vec::new();
     for e in order.entries.iter().rev() {
         let stage = e.po_sei_processing_order;
@@ -230,6 +364,14 @@ fn check(order: &Order, items: &[&Fact], layer: u8) -> Result<()> {
                             VvcCodecError::picture("SPO has no later stage for this NNPFC ID"),
                         ));
                     }
+                    if history.is_some() {
+                        // A suffix 210 may update the next picture even
+                        // though the current 211 must use the pre-VCL one.
+                        updates
+                            .entry((id, base))
+                            .and_modify(|v| *v = None)
+                            .or_insert(Some(item));
+                    }
                     if base || item.before & (1u64 << layer) != 0 {
                         // No unique local binding if several candidates
                         // could supply the same target in this chain.
@@ -254,18 +396,16 @@ fn check(order: &Order, items: &[&Fact], layer: u8) -> Result<()> {
         let values = match item.scope {
             Scope::Direct(known) => known,
             Scope::Wrapped { .. } => {
-                // Do not invent PON history from an unrelated container or
-                // an unassociated declaration. A proven target precedes 211.
-                let Some(Some(target)) = definitions.get(&(target_id, base)) else {
-                    continue;
-                };
-                if target.source.location(true) >= item.source.location(true) {
-                    continue;
+                let key = (target_id, base);
+                match definitions.get(&key) {
+                    None => history.and_then(|chain| chain.previous(key)),
+                    Some(Some(target))
+                        if target.source.location(true) < item.source.location(true) =>
+                    {
+                        target.suitability()
+                    }
+                    _ => None,
                 }
-                let Filter::Characteristics { suitability, .. } = target.filter else {
-                    unreachable!()
-                };
-                suitability
             }
         };
         if values.is_some_and(|v| v != expected) {
@@ -277,5 +417,5 @@ fn check(order: &Order, items: &[&Fact], layer: u8) -> Result<()> {
             ));
         }
     }
-    Ok(())
+    Ok(updates)
 }

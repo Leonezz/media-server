@@ -653,3 +653,191 @@ fn neural_spo_full_product_and_limit_share_only_prefix_evidence() {
     direct.extend(inline_metadata(514, true, None, 15, None, None));
     assert!(physical(picture(0, &[&orders, &container, &direct])).is_err());
 }
+
+#[test]
+fn neural_pon_uses_a_unique_prior_definition_only_within_its_layer_and_chain() {
+    let order = chain(7, 8, &[(210, 0, true, &[]), (211, 1, true, ID7)]);
+    let base = inline_metadata(7, true, None, 15, None, Some(14));
+    let a = pon(&[(1, ACTIVE)]);
+    let c = pon(&[(0, &base)]);
+    for skip in [0, 4096] {
+        let mut payload = [42, 1, 1].repeat(skip);
+        payload.extend(nested(&c));
+        let mut reader = VvcAccessUnitAssembler::default();
+        single(&mut reader, &picture(0, &[&payload, &order])).unwrap();
+        let mut alt = a.clone();
+        alt[3] = 8;
+        single(&mut reader.clone(), &picture(1, &[&alt])).unwrap();
+        single(&mut reader.clone(), &picture(1, &[])).unwrap();
+        let mut failed = reader.clone();
+        assert_eq!(single(&mut failed, &picture(1, &[&a])), Err(1));
+        single(&mut failed, &picture(0, &[&order, &a])).unwrap();
+
+        // An observed change of prefix leaves the chain shape intact, but
+        // does not prove the previous variant still supplies a target.
+        let variant = chain(7, 8, &[(210, 0, true, &[]), (211, 1, true, &[7, 0x10])]);
+        single(&mut reader.clone(), &picture(1, &[&variant, &a])).unwrap();
+        single(&mut reader, &picture(0, &[&order, &a])).unwrap();
+    }
+}
+
+#[test]
+fn neural_pon_preserves_the_last_pre_vcl_selection_and_releases_unavailable_usage() {
+    let base = inline_metadata(7, true, None, 15, None, Some(14));
+    let change = |usage| inline_metadata(7, false, None, 15, None, usage);
+    let order = chain(7, 14, &[(210, 0, true, &[]), (211, 1, true, ID7)]);
+    let active = pon(&[(1, UPDATED)]);
+    for (first, next, valid) in [(14, 8, true), (8, 14, false)] {
+        let mut reader = VvcAccessUnitAssembler::default();
+        let c = pon(&[(0, &base), (0, &change(Some(first)))]);
+        single(&mut reader, &picture(0, &[&order, &c])).unwrap();
+        let mut units = picture(1, &[]);
+        let suffix = pon(&[(0, &change(Some(next))), (1, UPDATED)]);
+        let payload = prefix(0, suffix);
+        units.insert(
+            2,
+            VvcNalUnit::try_new(
+                VvcNaluHeader::new(VvcNaluType::SuffixSeiNut),
+                payload.payload().clone(),
+            )
+            .unwrap(),
+        );
+        let mut with_suffix = reader.clone();
+        let result = single(&mut with_suffix, &units);
+        if valid {
+            result.unwrap();
+            assert_eq!(
+                single(&mut with_suffix.clone(), &picture(2, &[&active])),
+                Err(1)
+            );
+            single(&mut with_suffix, &picture(2, &[&pon(&[(1, ACTIVE)])])).unwrap();
+        } else {
+            assert_eq!(result, Err(2));
+        }
+        single(&mut reader, &picture(1, &[&pon(&[(0, &change(None))])])).unwrap();
+        single(&mut reader, &picture(2, &[&active])).unwrap();
+    }
+}
+
+#[test]
+fn neural_pon_history_is_layer_scoped_and_a_removed_carrier_cannot_restore_old_usage() {
+    let order = chain(7, 14, &[(210, 0, true, &[]), (211, 1, true, ID7)]);
+    let base = inline_metadata(7, true, None, 15, None, Some(14));
+    let change = |usage| pon(&[(0, &inline_metadata(7, false, None, 15, None, Some(usage)))]);
+    let carrier = [order, pon(&[(0, &base)]), change(8)];
+    let first = carrier.concat();
+    let active = pon(&[(1, UPDATED)]);
+    let stream =
+        VvcAnnexB::decode_exact(include_bytes!("../../../../tests/vtm-ols.vvc").as_slice())
+            .unwrap();
+    let units: Vec<_> = stream.units().iter().map(|u| u.nal.clone()).collect();
+    for shared in [false, true] {
+        let mut case = units[..20].to_vec();
+        case.insert(18, prefix(3, active.clone()));
+        case.insert(
+            7,
+            prefix(
+                0,
+                if shared {
+                    carrier.iter().flat_map(|message| nested(message)).collect()
+                } else {
+                    first.clone()
+                },
+            ),
+        );
+        let mut reader = VvcAccessUnitSplitter::default();
+        for (i, n) in case.into_iter().enumerate() {
+            reader.push(n, i).unwrap();
+        }
+        let mut at = None;
+        let result = reader.finish_tracked(|&i| at = Some(i), Err, |_| {});
+        assert_eq!(result.is_err(), shared);
+        if shared {
+            assert_eq!(at, Some(19));
+        }
+    }
+    // The second PU updates ID 7 for both layers, carried by layer zero.
+    // C.6 removes that carrier when only layer three is extracted.
+    let mut units = units;
+    units.insert(23, prefix(3, active));
+    units.insert(16, prefix(0, nested(&change(14))));
+    units.insert(13, prefix(3, first));
+    let survey: VvcLayerSurvey = units.iter().map(VvcNalUnit::header).collect();
+    let mut source = VvcAccessUnitSplitter::default();
+    let mut groups = vec![];
+    for (i, n) in units.into_iter().enumerate() {
+        groups.extend(source.push(n, i).unwrap());
+    }
+    groups.extend(source.finish().unwrap());
+    assert_eq!(groups.len(), 3);
+    let plan = survey
+        .select(
+            &groups[0],
+            Some(VvcOperatingPoint::try_new(1, 0).unwrap()),
+            None,
+        )
+        .unwrap();
+    let mut reader = plan.assembler().unwrap();
+    for (i, au) in groups.into_iter().enumerate() {
+        for (nal, tag) in plan.extract_au(au.into_units()).unwrap() {
+            assert!(reader.push(nal, tag).unwrap().is_none());
+        }
+        let chosen = reader.finish_access_unit().unwrap().unwrap();
+        assert_eq!(chosen.processing_updates().count(), [3, 0, 1][i]);
+        assert_eq!(chosen.neural_updates().count(), 0);
+    }
+}
+
+#[test]
+fn neural_pon_omits_a_partial_update_without_reusing_stale_whole_picture_evidence() {
+    let order = chain(7, 14, &[(210, 0, true, &[]), (211, 1, true, ID7)]);
+    let base = inline_metadata(7, true, None, 15, None, Some(14));
+    let previous = inline_metadata(7, false, None, 15, None, Some(8));
+    let next = pon(&[(0, &inline_metadata(7, false, None, 15, None, Some(14)))]);
+    let partial = [&[133, (next.len() + 2) as u8, 0x5a, 0xe0][..], &next].concat();
+    let stream =
+        VvcAnnexB::decode_exact(include_bytes!("../../../../tests/vtm-subpic-id31.vvc").as_slice())
+            .unwrap();
+    let mut units: Vec<_> = stream.units().iter().map(|u| u.nal.clone()).collect();
+    units.insert(6, prefix(0, pon(&[(1, UPDATED)])));
+    let mut reader = VvcAccessUnitAssembler::default();
+    let mut head = units[..6].to_vec();
+    head.insert(
+        2,
+        prefix(0, [order, pon(&[(0, &base), (0, &previous)])].concat()),
+    );
+    single(&mut reader, &head).unwrap();
+    assert_eq!(single(&mut reader.clone(), &units[6..]), Err(0));
+    units.insert(6, prefix(0, partial));
+    single(&mut reader, &units[6..]).unwrap();
+}
+
+#[test]
+fn neural_pon_catalogue_charges_distinct_live_slots_and_reclaims_them() {
+    let mut steps = vec![(210, 0, true, &[][..]); 127];
+    steps.push((211, 1, true, &[]));
+    let orders: Vec<_> = (0..=u8::MAX).flat_map(|id| chain(id, 8, &steps)).collect();
+    let container = |first, last, base, usage| {
+        let mut body = vec![u8::MAX];
+        body.extend(0..=u8::MAX);
+        body.push((last - first) as u8);
+        for id in first..=last {
+            body.push(0);
+            body.extend(inline_metadata(id, base, None, 15, None, usage));
+        }
+        message(214, body)
+    };
+    // Exhaust the 256 × (129 order entries + 257 retained facts)
+    // budget across two AUs while keeping each AU's work below its cap.
+    let first = container(0, 255, true, Some(8));
+    let mut reader = VvcAccessUnitAssembler::default();
+    single(&mut reader, &picture(0, &[&orders, &first])).unwrap();
+    let one = container(8, 8, false, Some(8));
+    single(&mut reader, &picture(1, &[&one])).unwrap();
+    let two = container(7, 7, false, Some(8));
+    assert_eq!(single(&mut reader.clone(), &picture(2, &[&two])), Err(1));
+    single(&mut reader.clone(), &picture(2, &[&one])).unwrap();
+    let remove = container(8, 8, false, None);
+    single(&mut reader.clone(), &picture(2, &[&remove, &two])).unwrap();
+    single(&mut reader, &picture(0, &[&orders, &first])).unwrap();
+}

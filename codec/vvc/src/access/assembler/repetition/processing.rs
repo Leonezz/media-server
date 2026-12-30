@@ -172,6 +172,8 @@ struct Chain {
     // signature does not copy the entire CLVS. Hashing only selects a page.
     routing: RandomState,
     containers: BTreeMap<u8, Arc<BTreeSet<Children>>>,
+    // Chain-local 210 evidence, independent of ordinary NNPF activations.
+    filters: filters::Catalogue,
 }
 
 impl Chain {
@@ -351,6 +353,9 @@ pub(super) struct Pending {
     orders: Vec<(usize, u64, Arc<VvcSeiProcessingOrder>)>,
     containers: Vec<Container>,
     filters: Vec<filters::Fact>,
+    // Chains for which a subpicture-only change prevents a whole-picture
+    // conclusion. One layer mask per possible po_id, never one per payload.
+    partial_filters: BTreeMap<u8, u64>,
 }
 
 impl Pending {
@@ -455,6 +460,10 @@ impl AuSei<'_> {
                     self.content
                         .charge(order.entries.len() * (whole.count_ones() as usize).max(1))?;
                     if !ignored {
+                        if whole != layers {
+                            *self.processing.partial_filters.entry(po_id).or_default() |=
+                                layers & !whole;
+                        }
                         self.nesting.processing.change(
                             (layers & !whole) & starts,
                             |layer, _| {
@@ -473,6 +482,19 @@ impl AuSei<'_> {
                         pon.entries.len()
                             + pon.pon_target_po_id.len() * (whole.count_ones() as usize).max(1),
                     )?;
+                    if whole != layers
+                        && pon.entries.iter().any(|entry| {
+                            matches!(
+                                entry.message.neural(),
+                                Some(codec_h26x::VvcProcessingNeural::Characteristics { .. })
+                            )
+                        })
+                    {
+                        for &id in &pon.pon_target_po_id {
+                            *self.processing.partial_filters.entry(id).or_default() |=
+                                layers & !whole;
+                        }
+                    }
                     if whole != 0 {
                         let mut ids = pon.pon_target_po_id.to_vec();
                         ids.sort_unstable();
