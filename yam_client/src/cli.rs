@@ -270,6 +270,34 @@ pub enum ProtocolChoice {
     Onvif,
 }
 
+/// One access unit (VVC) or temporal unit (AV2) per rational interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameRate {
+    pub numerator: NonZeroU32,
+    pub denominator: NonZeroU32,
+}
+
+impl std::str::FromStr for FrameRate {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let part = |s: &str| {
+            s.bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| s.parse::<NonZeroU32>().ok())
+                .flatten()
+                .ok_or("expected positive integer NUM or NUM/DEN")
+        };
+        let (num, den) = value.split_once('/').unwrap_or((value, "1"));
+        Ok(Self {
+            numerator: part(num)?,
+            denominator: part(den)?,
+        })
+    }
+}
+
+const INPUT_RATE_HELP: &str = "Required for regular VVC Annex B and AV2 OBU files. Supply the exact constant picture rate (for example 25 or 30000/1001). DTS follows decode order, PTS follows display order. Incompatible timing or output counts are rejected.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum PushSourceKind {
     Synthetic,
@@ -277,6 +305,8 @@ pub enum PushSourceKind {
     Mp4,
     Ts,
     Ivf,
+    Vvc,
+    Av2,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -285,6 +315,8 @@ pub enum FileInputFormat {
     Mp4,
     Ts,
     Ivf,
+    Vvc,
+    Av2,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -493,15 +525,20 @@ pub struct PushArgs {
     #[arg(long, value_enum, default_value_t = PushSourceKind::Synthetic)]
     pub source: PushSourceKind,
 
-    /// File path (FLV, MP4, fMP4, MPEG-TS, or AV02 IVF), or `-` for stdin (FLV, sequential fast-start MP4, streaming fMP4, or MPEG-TS).
+    /// File path (FLV, MP4, fMP4, MPEG-TS, AV02 IVF, VVC Annex B or AV2 OBUs), or `-` for stdin (FLV, sequential fast-start MP4, streaming fMP4, or MPEG-TS).
     /// For VVC in MPEG-TS use `--source ts --input sample.ts` with RTSP, SRT, or RIST.
     /// For experimental AV2 with one texture stream use `--protocol cmaf` with `--source mp4` or `--source ivf --ivf-pts-as-dts N`.
-    /// IVF requires a regular file and is checked in full before publishing.
+    /// For VVC Annex B use `--source vvc --input-rate NUM[/DEN]` with RTSP, SRT or RIST.
+    /// For AV2 OBUs use `--source av2 --input-rate NUM[/DEN]` with CMAF.
+    /// IVF, VVC and AV2 require regular files, checked in full before publishing.
     #[arg(short, long, value_name = "PATH_OR_-")]
     pub input: Option<String>,
 
     #[arg(long, value_name = "LAST_DURATION_TICKS", help = IVF_CLOCK_HELP)]
     pub ivf_pts_as_dts: Option<NonZeroU64>,
+
+    #[arg(long, value_name = "NUM[/DEN]", help = INPUT_RATE_HELP, value_parser = RedactedValue(str::parse::<FrameRate>))]
+    pub input_rate: Option<FrameRate>,
 
     /// Loop local file input
     #[arg(long = "loop")]
@@ -700,7 +737,9 @@ pub struct PipeArgs {
     /// or `--in-format mp4 -i -` for sequential fast-start MP4 or streaming fMP4.
     /// AV02 IVF requires `--in-format ivf --ivf-pts-as-dts N` and a regular
     /// file. The full file is checked before any output is opened.
-    /// Valid IVF outputs are MP4, fMP4, CMAF, stats and discard.
+    /// Raw VVC Annex B and AV2 OBU files require `--in-format vvc` or `--in-format av2`
+    /// and `--input-rate NUM[/DEN]`. VVC accepts TS, RTSP, SRT, RIST, stats and discard.
+    /// AV2 and AV02 IVF accept MP4, fMP4, CMAF, stats and discard.
     #[arg(long, value_enum)]
     pub in_format: Option<FileInputFormat>,
 
@@ -718,6 +757,9 @@ pub struct PipeArgs {
 
     #[arg(long, value_name = "LAST_DURATION_TICKS", help = IVF_CLOCK_HELP)]
     pub ivf_pts_as_dts: Option<NonZeroU64>,
+
+    #[arg(long, value_name = "NUM[/DEN]", help = INPUT_RATE_HELP, value_parser = RedactedValue(str::parse::<FrameRate>))]
+    pub input_rate: Option<FrameRate>,
 
     /// Loop local file input
     #[arg(long = "loop")]
@@ -1506,8 +1548,41 @@ mod tests {
     }
 
     #[test]
+    fn elementary_video_rate_requires_two_positive_exact_integers() {
+        let rate = "30000/1001".parse::<FrameRate>().unwrap();
+        assert_eq!(
+            (rate.numerator.get(), rate.denominator.get()),
+            (30_000, 1001)
+        );
+        assert_eq!("25".parse::<FrameRate>().unwrap().denominator.get(), 1);
+        for raw in [
+            "",
+            "0",
+            "0/1",
+            "1/0",
+            "25/",
+            "/2",
+            "25/1/1",
+            "+30",
+            "-4",
+            "3.14",
+            " 10",
+            "4294967296",
+            "1/4294967296",
+        ] {
+            assert!(raw.parse::<FrameRate>().is_err(), "{raw:?}");
+        }
+    }
+
+    #[test]
     fn clap_value_errors_keep_labels_exit_status_and_sources_without_echoing_input() {
         for (command, flag, value, reason) in [
+            (
+                "push",
+                "--input-rate",
+                "PRIVATE_FPS",
+                "expected positive integer",
+            ),
             (
                 "push",
                 "--connect-timeout",

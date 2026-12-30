@@ -3,7 +3,7 @@ use std::path::Path;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    cli::{FileInputFormat, FileOutputFormat, GlobalOpts, PipeArgs},
+    cli::{FileInputFormat, GlobalOpts, PipeArgs},
     commands::with_ctrl_c,
     errors::{ClientError, ClientResult},
     pipeline::{
@@ -14,14 +14,14 @@ use crate::{
             stats::spawn_stats_sink,
         },
         sources::{
-            FileSource, IvfInput,
+            Destination, FileInput, FileSource,
             mp4::is_mp4_file_path,
             protocol::{ProtocolPullConfig, PullPurpose, spawn_pull_with_selection},
             synthetic::spawn_synthetic_source,
         },
         validate_timeout,
     },
-    target::{Direction, Endpoint, PreparedTarget},
+    target::{Direction, PreparedTarget},
 };
 
 fn is_url(s: &str) -> bool {
@@ -43,20 +43,22 @@ async fn execute_inner(
         Push(PreparedTarget),
         Recording(FileOutput),
     }
-    if args.in_format.is_none() && !is_url(&args.input) && IvfInput::has_extension(&args.input) {
+    let local_path =
+        (!is_url(&args.input) && args.input != "synthetic").then_some(args.input.as_str());
+    FileInput::check_options(
+        "--in-format",
+        args.in_format,
+        local_path,
+        args.input_rate,
+        args.ivf_pts_as_dts,
+    )?;
+    if matches!(
+        args.in_format,
+        Some(FileInputFormat::Ivf | FileInputFormat::Vvc | FileInputFormat::Av2)
+    ) && (args.in_protocol.is_some() || local_path.is_none() || args.input == "-")
+    {
         return Err(ClientError::InvalidArgument(
-            "IVF files require --in-format ivf --ivf-pts-as-dts <LAST_DURATION_TICKS>".into(),
-        ));
-    }
-    if args.in_format == Some(FileInputFormat::Ivf) {
-        if args.in_protocol.is_some() || is_url(&args.input) || args.input == "synthetic" {
-            return Err(ClientError::InvalidArgument(
-                "--in-format ivf requires a local regular file".into(),
-            ));
-        }
-    } else if args.ivf_pts_as_dts.is_some() {
-        return Err(ClientError::InvalidArgument(
-            "--ivf-pts-as-dts requires --in-format ivf".into(),
+            "IVF, VVC and AV2 inputs require a local regular file".into(),
         ));
     }
     let pull_target = is_url(&args.input)
@@ -91,40 +93,7 @@ async fn execute_inner(
             })
         })
         .collect::<ClientResult<Vec<_>>>()?;
-    let ivf = args
-        .ivf_pts_as_dts
-        .map(|ticks| {
-            let mut recording = None;
-            let mut cmaf = false;
-            for output in &outputs {
-                match output {
-                    Output::Stats(_) => {}
-                    Output::Recording(file) if file.format() == FileOutputFormat::Mp4 => {
-                        recording.get_or_insert(IvfInput::File(ticks));
-                    }
-                    Output::Recording(file) if file.format() == FileOutputFormat::Fmp4 => {
-                        recording = Some(IvfInput::Fragmented(ticks));
-                    }
-                    Output::Push(target) if matches!(target.endpoint, Endpoint::Cmaf(_)) => {
-                        cmaf = true;
-                    }
-                    _ => {
-                        return Err(ClientError::InvalidArgument(
-                            "AV2 IVF output requires MP4, fMP4, CMAF, stats or discard".into(),
-                        ));
-                    }
-                }
-            }
-            Ok(if cmaf {
-                IvfInput::Cmaf {
-                    ticks,
-                    recording: recording.is_some(),
-                }
-            } else {
-                recording.unwrap_or(IvfInput::Inspect(ticks))
-            })
-        })
-        .transpose()?;
+
     validate_timeout("connect_timeout", global.connect_timeout)?;
     validate_timeout("idle_timeout", global.idle_timeout)?;
     if let Some(d) = args.duration {
@@ -151,6 +120,16 @@ async fn execute_inner(
                 .into(),
         ));
     }
+    let plan = FileInput::plan(
+        format,
+        args.input_rate,
+        args.ivf_pts_as_dts,
+        outputs.iter().filter_map(|output| match output {
+            Output::Stats(_) => None,
+            Output::Recording(file) => Some(Destination::File(file.format())),
+            Output::Push(t) => Some(Destination::Push(&t.endpoint)),
+        }),
+    )?;
     let tap = prepare_outputs(
         input,
         outputs.iter().filter_map(|output| match output {
@@ -196,9 +175,8 @@ async fn execute_inner(
         spawn_pull_with_selection(cfg, tap.producer(), cancel.clone(), purpose)?
     } else {
         FileSource {
-            format,
+            plan,
             input: args.input,
-            ivf,
             loop_input: args.loop_input,
             pace: args.pace,
             video_track: args.video_track,
@@ -291,6 +269,7 @@ mod tests {
                 in_protocol: None,
                 out_protocol: None,
                 ivf_pts_as_dts: None,
+                input_rate: None,
                 loop_input: false,
                 pace: PaceMode::Asap,
                 video_track: None,

@@ -700,6 +700,7 @@ fn default_pipe_args(input: String, outputs: Vec<String>) -> PipeArgs {
         in_protocol: None,
         out_protocol: None,
         ivf_pts_as_dts: None,
+        input_rate: None,
         loop_input: false,
         pace: PaceMode::Asap,
         video_track: None,

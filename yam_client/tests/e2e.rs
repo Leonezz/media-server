@@ -448,6 +448,7 @@ async fn push_and_pull_with_assertions_and_flv_capture() {
             source: PushSourceKind::Synthetic,
             input: None,
             ivf_pts_as_dts: None,
+            input_rate: None,
             loop_input: false,
             pace: PaceMode::Realtime,
             video_track: None,
@@ -561,6 +562,7 @@ async fn pipe_relays_live_stream_to_multiple_sinks() {
             source: PushSourceKind::Synthetic,
             input: None,
             ivf_pts_as_dts: None,
+            input_rate: None,
             loop_input: false,
             pace: PaceMode::Realtime,
             video_track: None,
@@ -590,6 +592,7 @@ async fn pipe_relays_live_stream_to_multiple_sinks() {
             in_protocol: None,
             out_protocol: None,
             ivf_pts_as_dts: None,
+            input_rate: None,
             loop_input: false,
             pace: PaceMode::Realtime,
             video_track: None,
@@ -1391,6 +1394,7 @@ async fn e2e_mp4_input_push_and_pipe() {
             in_protocol: None,
             out_protocol: None,
             ivf_pts_as_dts: None,
+            input_rate: None,
             loop_input: false,
             pace: PaceMode::Asap,
             video_track: None,
@@ -1424,6 +1428,7 @@ async fn e2e_mp4_input_push_and_pipe() {
             source: PushSourceKind::Mp4,
             input: Some(mp4_path.display().to_string()),
             ivf_pts_as_dts: None,
+            input_rate: None,
             loop_input: true,
             pace: PaceMode::Realtime,
             video_track: None,
@@ -1865,6 +1870,7 @@ async fn e2e_fmp4_input_push_and_pipe() {
             in_protocol: None,
             out_protocol: None,
             ivf_pts_as_dts: None,
+            input_rate: None,
             loop_input: false,
             pace: PaceMode::Asap,
             video_track: None,
@@ -1902,6 +1908,7 @@ async fn e2e_fmp4_input_push_and_pipe() {
             source: PushSourceKind::Mp4,
             input: Some(fmp4_path.display().to_string()),
             ivf_pts_as_dts: None,
+            input_rate: None,
             loop_input: true,
             pace: PaceMode::Realtime,
             video_track: None,
@@ -1998,6 +2005,7 @@ async fn e2e_pull_and_pipe_output_mp4_and_fmp4() {
             in_protocol: None,
             out_protocol: None,
             ivf_pts_as_dts: None,
+            input_rate: None,
             loop_input: false,
             pace: PaceMode::Realtime,
             video_track: None,
@@ -2052,6 +2060,7 @@ async fn e2e_pull_and_pipe_output_mp4_and_fmp4() {
             source: PushSourceKind::Synthetic,
             input: None,
             ivf_pts_as_dts: None,
+            input_rate: None,
             loop_input: false,
             pace: PaceMode::Realtime,
             video_track: None,
@@ -2308,6 +2317,7 @@ async fn e2e_cmaf_ingest_and_httpfmp4_pull_cross_protocol() {
             source: PushSourceKind::Synthetic,
             input: None,
             ivf_pts_as_dts: None,
+            input_rate: None,
             loop_input: false,
             pace: PaceMode::Realtime,
             video_track: None,
@@ -2419,6 +2429,7 @@ async fn e2e_cmaf_ingest_and_httpfmp4_pull_cross_protocol() {
             source: PushSourceKind::Synthetic,
             input: None,
             ivf_pts_as_dts: None,
+            input_rate: None,
             loop_input: false,
             pace: PaceMode::Realtime,
             video_track: None,
@@ -2514,6 +2525,7 @@ async fn e2e_hls_pull_and_cross_protocol() {
             source: PushSourceKind::Synthetic,
             input: None,
             ivf_pts_as_dts: None,
+            input_rate: None,
             loop_input: false,
             pace: PaceMode::Realtime,
             video_track: None,
@@ -2626,6 +2638,7 @@ async fn e2e_dash_pull_and_cross_protocol() {
             source: PushSourceKind::Synthetic,
             input: None,
             ivf_pts_as_dts: None,
+            input_rate: None,
             loop_input: false,
             pace: PaceMode::Realtime,
             video_track: None,
@@ -2885,6 +2898,7 @@ async fn webrtc_and_moq_reports_cover_bounded_runs_user_cancellation_and_empty_i
                     source: PushSourceKind::Flv,
                     input: Some(empty_flv.display().to_string()),
                     ivf_pts_as_dts: None,
+                    input_rate: None,
                     loop_input: false,
                     pace: PaceMode::Asap,
                     video_track: None,
@@ -2953,6 +2967,7 @@ async fn webrtc_and_moq_reports_cover_bounded_runs_user_cancellation_and_empty_i
                     source: PushSourceKind::Synthetic,
                     input: None,
                     ivf_pts_as_dts: None,
+                    input_rate: None,
                     loop_input: false,
                     pace: PaceMode::Realtime,
                     video_track: None,
@@ -3240,6 +3255,7 @@ async fn synthetic_gb28181_push_defaults_to_pcmu_and_explicit_opus_fails_closed(
         source: PushSourceKind::Synthetic,
         input: None,
         ivf_pts_as_dts: None,
+        input_rate: None,
         loop_input: false,
         pace: PaceMode::Realtime,
         video_track: None,
@@ -3286,8 +3302,12 @@ async fn synthetic_gb28181_push_defaults_to_pcmu_and_explicit_opus_fails_closed(
     tasks.shutdown().await;
 }
 
+#[path = "e2e/local_av2.rs"]
+mod local_av2;
 #[path = "e2e/local_ivf.rs"]
 mod local_ivf;
+#[path = "e2e/local_vvc.rs"]
+mod local_vvc;
 
 #[path = "e2e/local_ts.rs"]
 mod local_ts;

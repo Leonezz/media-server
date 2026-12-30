@@ -187,20 +187,28 @@ async fn vtm_file_push_reaches_an_rtsp_player() {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("video.bin");
     fs::write(&input, vtm_transport(&[0, 40, 80, 120]).0).unwrap();
+    verify_rtsp_push(&input, "ts", &[]).await;
+}
+
+pub(super) async fn verify_rtsp_push(input: &Path, source: &str, clock: &[&str]) {
     let srv = TestServer::start().await;
     let url = format!("rtsp://127.0.0.1:{}/live/local", srv.rtsp_port);
-    let cli = ClientCli::try_parse_from([
-        "yam_client",
-        "push",
-        &url,
-        "--source",
-        "ts",
-        "--input",
-        input.to_str().unwrap(),
-        "--loop",
-        "--duration",
-        "3s",
-    ])
+    let cli = ClientCli::try_parse_from(
+        [
+            "yam_client",
+            "push",
+            &url,
+            "--source",
+            source,
+            "--input",
+            input.to_str().unwrap(),
+            "--loop",
+            "--duration",
+            "3s",
+        ]
+        .into_iter()
+        .chain(clock.iter().copied()),
+    )
     .unwrap();
     let Command::Push(push) = cli.command else {
         unreachable!()
@@ -233,7 +241,7 @@ async fn vtm_file_push_reaches_an_rtsp_player() {
     .unwrap();
     srv.shutdown().await;
     let sent = sent.unwrap();
-    assert_eq!(sent.source.kind, "ts");
+    assert_eq!(sent.source.kind, source);
     assert_eq!(sent.sinks[0].kind, "rtsp-push");
     assert!(sent.sinks[0].frames_consumed > 4);
 }

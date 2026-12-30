@@ -12,7 +12,7 @@ use crate::{
             protocol::{ProtocolPushConfig, spawn_protocol_push_sink},
             recording::prepare_outputs,
         },
-        sources::{FileSource, IvfInput, synthetic::spawn_synthetic_source},
+        sources::{Destination, FileInput, FileSource, synthetic::spawn_synthetic_source},
         validate_timeout,
     },
     target::{Direction, Endpoint, PreparedTarget},
@@ -51,36 +51,37 @@ async fn execute_inner(
         PushSourceKind::Mp4 => Some(FileInputFormat::Mp4),
         PushSourceKind::Ts => Some(FileInputFormat::Ts),
         PushSourceKind::Ivf => Some(FileInputFormat::Ivf),
+        PushSourceKind::Vvc => Some(FileInputFormat::Vvc),
+        PushSourceKind::Av2 => Some(FileInputFormat::Av2),
     };
-    if format.is_none() && args.input.as_deref().is_some_and(IvfInput::has_extension) {
-        return Err(ClientError::InvalidArgument(
-            "IVF files require --source ivf --ivf-pts-as-dts <LAST_DURATION_TICKS>".into(),
-        ));
-    }
-    if args.ivf_pts_as_dts.is_some() && format != Some(FileInputFormat::Ivf) {
-        return Err(ClientError::InvalidArgument(
-            "--ivf-pts-as-dts requires --source ivf".into(),
-        ));
-    }
-    if format == Some(FileInputFormat::Ivf) && !matches!(target.endpoint, Endpoint::Cmaf(_)) {
-        return Err(ClientError::InvalidArgument(
-            "AV2 IVF publishing requires --protocol cmaf".into(),
-        ));
-    }
+    FileInput::check_options(
+        "--source",
+        format,
+        args.input.as_deref(),
+        args.input_rate,
+        args.ivf_pts_as_dts,
+    )?;
+    let plan = format
+        .map(|format| {
+            FileInput::plan(
+                format,
+                args.input_rate,
+                args.ivf_pts_as_dts,
+                std::iter::once(Destination::Push(&target.endpoint)),
+            )
+        })
+        .transpose()?;
     let input = format.and(args.input.as_deref()).map(Path::new);
     let tap = prepare_outputs(input, [], global.tap_out.as_deref())?;
     let setup_guard = cancel.clone().drop_guard();
 
-    let source = if let Some(format) = format {
+    let source = if let Some(plan) = plan {
         FileSource {
-            format,
+            plan,
             input: args.input.ok_or_else(|| {
                 ClientError::InvalidArgument("file sources require --input <PATH_OR_->".into())
             })?,
-            ivf: args.ivf_pts_as_dts.map(|ticks| IvfInput::Cmaf {
-                ticks,
-                recording: false,
-            }),
+
             loop_input: args.loop_input,
             pace: args.pace,
             video_track: args.video_track,

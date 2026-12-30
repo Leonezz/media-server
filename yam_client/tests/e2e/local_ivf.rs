@@ -84,7 +84,11 @@ pub(super) fn fractional_keys(count: u32) -> Vec<u8> {
     pack(&header, &keys)
 }
 
-async fn pipe(input: &Path, output: &Path, options: &[&str]) -> ClientResult<PipelineReport> {
+pub(super) async fn pipe(
+    input: &Path,
+    output: &Path,
+    options: &[&str],
+) -> ClientResult<PipelineReport> {
     let cli = ClientCli::try_parse_from(
         [
             "yam_client",
@@ -199,6 +203,16 @@ async fn layered_ivf_published_as_cmaf_reaches_all_three_mp4_playback_routes() {
         })
         .collect::<Vec<_>>();
     fs::write(&input, pack(&header, &records)).unwrap();
+    verify_cmaf_routes(&input, "ivf", ["--ivf-pts-as-dts", "1"], units).await;
+}
+
+pub(super) async fn verify_cmaf_routes(
+    input: &Path,
+    source: &str,
+    clock: [&str; 2],
+    units: [&[u8]; 3],
+) {
+    let dir = tempfile::tempdir().unwrap();
     let server = super::TestServer::start().await;
     let base = server.http_base();
     let ingest = format!("{base}/cmaf/v1/live/layers");
@@ -209,11 +223,11 @@ async fn layered_ivf_published_as_cmaf_reaches_all_three_mp4_playback_routes() {
         "--protocol",
         "cmaf",
         "--source",
-        "ivf",
+        source,
         "--input",
         input.to_str().unwrap(),
-        "--ivf-pts-as-dts",
-        "1",
+        clock[0],
+        clock[1],
     ])
     .unwrap();
     let Command::Push(push) = cli.command else {

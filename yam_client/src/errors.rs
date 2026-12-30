@@ -193,6 +193,10 @@ pub enum ClientError {
     IvfInput,
 
     #[context]
+    #[error("local elementary video input failed")]
+    RawInput,
+
+    #[context]
     #[error("local MP4 input failed")]
     Mp4Input,
 
@@ -405,6 +409,7 @@ impl ClientError {
             Self::HttpFlv(error) => error.diagnostic_or("client.httpflv"),
             Self::HttpFmp4(error) => error.diagnostic_or("client.httpfmp4"),
             Self::IvfInput(error) => error.diagnostic_or("ivf.input"),
+            Self::RawInput(error) => error.diagnostic_or("raw.input"),
             Self::TsInput(error) => error.diagnostic_or("mpegts.input"),
             Self::MpegTs(error) => error.diagnostic_or("client.mpegts"),
             Self::MpegTsAdapter(error) => error.diagnostic_or("client.mpegts_adapter"),
