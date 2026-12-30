@@ -1,13 +1,15 @@
 //! CLI capture. The supervisor owns completion and publication. Protocol
-//! workers can only enqueue fixed-size summaries and never touch the file.
+//! workers can only enqueue bounded summaries and never touch the file.
 
 mod summary;
 
 use std::{
     io::{self, Write},
+    num::NonZeroU64,
     path::Path,
     sync::{
         Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender, TrySendError},
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -15,12 +17,12 @@ use std::{
 
 use bytes::Bytes;
 use client_utils::tap::{ManifestKind, NoopTap, TapEvent, WireTap};
-use serde::Serialize;
-use tokio::sync::oneshot;
+use stream_types::tap_archive::{SessionRole, TAP_VERSION, TapRecord, TapSummary as Summary};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio_util::sync::CancellationToken;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
-use self::summary::Summary;
+use self::summary::summarize;
 use crate::{
     errors::{ClientError, ClientResult},
     pipeline::sinks::recording::{PreparedRecording, StagedRecording},
@@ -28,25 +30,32 @@ use crate::{
 
 const QUEUE_RECORDS: usize = 4096;
 
-#[derive(Debug, Serialize)]
-struct TapRecord {
-    unix_ms: u64,
-    elapsed_ms: u64,
-    #[serde(flatten)]
-    summary: Summary,
+// The record bound covers inline metadata. Charge the only variable-length
+// field separately, including the row currently being serialized (1 MiB).
+const QUEUE_UNIT_IDS: usize = 128 * 1024;
+
+struct QueuedRecord {
+    record: TapRecord,
+    _units: Option<OwnedSemaphorePermit>,
 }
 
 // A single sender shared by all producers lets the supervisor close the queue
 // without waiting for the last clone. The lock covers only a nonblocking send
 // or a state transition. File I/O and serialization are exclusively off-thread.
 enum State {
-    Open(SyncSender<TapRecord>),
+    Open {
+        tx: SyncSender<QueuedRecord>,
+        events: u64,
+    },
     Draining,
     Failed(ClientError),
     Abandoned,
 }
 
 struct Queue {
+    start: Instant,
+    sessions: AtomicU64,
+    unit_budget: Arc<Semaphore>,
     state: Mutex<State>,
     failed: CancellationToken,
 }
@@ -56,22 +65,35 @@ impl Queue {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn send_locked(&self, mut state: std::sync::MutexGuard<'_, State>, record: TapRecord) {
-        let State::Open(tx) = &*state else { return };
-        let error = match tx.try_send(record) {
-            Ok(()) => return,
-            Err(TrySendError::Full(_)) => ClientError::TapOverflow,
-            Err(TrySendError::Disconnected(_)) => ClientError::TapWriterStopped,
-        };
-        // Seal before releasing the lock so no later event can cross a gap.
-        *state = State::Failed(error);
-        drop(state);
-        self.failed.cancel();
+    fn new(capacity: usize) -> (Arc<Self>, Receiver<QueuedRecord>) {
+        let (tx, rx) = mpsc::sync_channel(capacity);
+        let queue = Arc::new(Self {
+            start: Instant::now(),
+            sessions: AtomicU64::new(0),
+            unit_budget: Arc::new(Semaphore::new(QUEUE_UNIT_IDS)),
+            state: Mutex::new(State::Open { tx, events: 0 }),
+            failed: CancellationToken::new(),
+        });
+        (queue, rx)
+    }
+
+    // Allocate exactly once when dispatching a protocol client. Each clone
+    // used by its handshake, traffic and delivery driver keeps this scope.
+    fn bind(self: &Arc<Self>, session_role: SessionRole) -> ClientResult<JsonlTap> {
+        let previous = self
+            .sessions
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| ClientError::TapSequenceExhausted)?;
+        Ok(JsonlTap {
+            session_id: NonZeroU64::new(previous + 1).expect("checked session increment"),
+            session_role,
+            queue: self.clone(),
+        })
     }
 
     fn fail(&self, error: ClientError) {
         let mut state = self.lock();
-        if matches!(*state, State::Open(_) | State::Draining) {
+        if matches!(*state, State::Open { .. } | State::Draining) {
             *state = State::Failed(error);
         }
         drop(state);
@@ -92,24 +114,80 @@ impl Queue {
 
 #[derive(Clone)]
 pub struct JsonlTap {
-    start: Instant,
+    session_id: NonZeroU64,
+    session_role: SessionRole,
     queue: Arc<Queue>,
 }
 
 impl JsonlTap {
-    fn record(&self, now: Instant, summary: Summary) -> TapRecord {
-        TapRecord {
+    fn enqueue(
+        &self,
+        tx: &SyncSender<QueuedRecord>,
+        events: &mut u64,
+        now: Instant,
+        summary: Summary,
+    ) -> ClientResult<()> {
+        let event_seq = events
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(ClientError::TapSequenceExhausted)?;
+        let units = match &summary {
+            Summary::FrameLineage { unit_ids, .. } if !unit_ids.is_empty() => {
+                let permits = self
+                    .queue
+                    .unit_budget
+                    .clone()
+                    .try_acquire_many_owned(unit_ids.len() as u32)
+                    .map_err(|_| ClientError::TapUnitOverflow {
+                        queued_limit: QUEUE_UNIT_IDS,
+                        requested: unit_ids.len(),
+                    })?;
+                Some(permits)
+            }
+            _ => None,
+        };
+        let record = TapRecord {
+            tap_version: TAP_VERSION,
+            event_seq,
+            session_id: self.session_id,
+            session_role: self.session_role,
             unix_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis() as u64),
-            elapsed_ms: now.saturating_duration_since(self.start).as_millis() as u64,
+            elapsed_ms: now.saturating_duration_since(self.queue.start).as_millis() as u64,
             summary,
+        };
+        tx.try_send(QueuedRecord {
+            record,
+            _units: units,
+        })
+        .map_err(|error| match error {
+            TrySendError::Full(_) => ClientError::TapOverflow,
+            TrySendError::Disconnected(_) => ClientError::TapWriterStopped,
+        })?;
+        *events = event_seq.get();
+        Ok(())
+    }
+
+    fn send_locked(
+        &self,
+        mut state: std::sync::MutexGuard<'_, State>,
+        now: Instant,
+        summary: Summary,
+    ) {
+        let State::Open { tx, events } = &mut *state else {
+            return;
+        };
+        if let Err(error) = self.enqueue(tx, events, now, summary) {
+            // Seal before releasing the lock so no later event can cross a gap.
+            *state = State::Failed(error);
+            drop(state);
+            self.queue.failed.cancel();
         }
     }
 
     fn send(&self, now: Instant, summary: Summary) {
-        let record = self.record(now, summary);
-        self.queue.send_locked(self.queue.lock(), record);
+        self.send_locked(self.queue.lock(), now, summary);
     }
 }
 
@@ -117,19 +195,18 @@ impl WireTap for JsonlTap {
     const ENABLED: bool = true;
 
     fn on_event(&mut self, now: Instant, event: TapEvent) {
-        self.send(now, event.into());
+        self.send(now, summarize(event));
     }
 
     fn try_on_flush_cancelled(&mut self, now: Instant, frame_seq: u64, submission: u64) {
         if let Ok(state) = self.queue.state.try_lock() {
             let event = TapEvent::flush_cancelled(frame_seq, submission);
-            self.queue
-                .send_locked(state, self.record(now, event.into()));
+            self.send_locked(state, now, summarize(event));
         }
     }
 
     fn on_manifest(&mut self, now: Instant, kind: ManifestKind, body: Bytes) {
-        self.send(now, Summary::manifest(kind, body.len()));
+        self.send(now, summary::manifest(kind, body.len()));
     }
 }
 
@@ -147,7 +224,7 @@ impl Default for ClientTap {
 }
 
 struct Writer {
-    tap: JsonlTap,
+    queue: Arc<Queue>,
     done: oneshot::Receiver<Option<PreparedRecording>>,
 }
 
@@ -155,8 +232,8 @@ impl Drop for Writer {
     fn drop(&mut self) {
         // Cancelling setup or a pending finish must revoke all outstanding
         // producers. Only the supervisor can install the staged file.
-        *self.tap.queue.lock() = State::Abandoned;
-        self.tap.queue.failed.cancel();
+        *self.queue.lock() = State::Abandoned;
+        self.queue.failed.cancel();
     }
 }
 
@@ -166,8 +243,8 @@ pub(crate) struct TapRecording(Option<Writer>);
 // Keep the temporary file here while source and sink construction can
 // still fail. A CLI returning an error may exit without waiting for threads.
 struct PendingWriter {
-    tap: JsonlTap,
-    records: Receiver<TapRecord>,
+    queue: Arc<Queue>,
+    records: Receiver<QueuedRecord>,
     file: StagedRecording,
 }
 
@@ -187,30 +264,32 @@ impl PreparedTap {
     }
 
     fn with_file(file: StagedRecording) -> Self {
-        let (tx, records) = mpsc::sync_channel(QUEUE_RECORDS);
-        let tap = JsonlTap {
-            start: Instant::now(),
-            queue: Arc::new(Queue {
-                state: Mutex::new(State::Open(tx)),
-                failed: CancellationToken::new(),
-            }),
-        };
-        Self(Some(PendingWriter { tap, records, file }))
+        let (queue, records) = Queue::new(QUEUE_RECORDS);
+        Self(Some(PendingWriter {
+            queue,
+            records,
+            file,
+        }))
     }
 
-    pub(crate) fn producer(&self) -> ClientTap {
-        self.0
-            .as_ref()
-            .map(|writer| ClientTap::Jsonl(writer.tap.clone()))
-            .unwrap_or_default()
+    pub(crate) fn producer(&self, role: SessionRole) -> ClientResult<ClientTap> {
+        match &self.0 {
+            Some(writer) => Ok(ClientTap::Jsonl(writer.queue.bind(role)?)),
+            None => Ok(ClientTap::default()),
+        }
     }
 
     pub(crate) fn start(self) -> ClientResult<TapRecording> {
-        let Some(PendingWriter { tap, records, file }) = self.0 else {
+        let Some(PendingWriter {
+            queue,
+            records,
+            file,
+        }) = self.0
+        else {
             return Ok(TapRecording::default());
         };
         let (finished, done) = oneshot::channel();
-        let queue = tap.queue.clone();
+        let owner = queue.clone();
         // A permanent blocking_recv task would occupy the only blocking
         // thread on small runtimes, preventing file sinks from completing.
         std::thread::Builder::new()
@@ -230,7 +309,7 @@ impl PreparedTap {
             .ctx(ClientError::TapOpen, |e| {
                 frame!("tap.spawn").with_reason(e.diagnostic())
             })?;
-        Ok(TapRecording(Some(Writer { tap, done })))
+        Ok(TapRecording(Some(Writer { queue: owner, done })))
     }
 }
 
@@ -238,7 +317,7 @@ impl TapRecording {
     #[cfg(test)]
     pub(crate) fn producer(&self) -> ClientTap {
         match &self.0 {
-            Some(writer) => ClientTap::Jsonl(writer.tap.clone()),
+            Some(writer) => ClientTap::Jsonl(writer.queue.bind(SessionRole::Pull).unwrap()),
             None => ClientTap::default(),
         }
     }
@@ -254,7 +333,7 @@ impl TapRecording {
         let Some(writer) = &self.0 else {
             return std::future::pending().await;
         };
-        let queue = &writer.tap.queue;
+        let queue = &writer.queue;
         queue.failed.cancelled().await;
         // The wake guard also fires if the writer unwinds without setting
         // a failure. Seal the queue before handing the error to the driver.
@@ -268,10 +347,10 @@ impl TapRecording {
         let Some(mut writer) = self.0 else {
             return Ok(None);
         };
-        let queue = &writer.tap.queue;
+        let queue = &writer.queue;
         {
             let mut state = queue.lock();
-            if matches!(*state, State::Open(_)) {
+            if matches!(*state, State::Open { .. }) {
                 *state = State::Draining;
             }
         }
@@ -296,18 +375,18 @@ fn write_record(mut writer: impl Write, record: &TapRecord) -> io::Result<()> {
 
 fn write_records(
     mut file: StagedRecording,
-    records: &Receiver<TapRecord>,
+    records: &Receiver<QueuedRecord>,
     abort: &CancellationToken,
 ) -> ClientResult<Option<PreparedRecording>> {
     let mut written = 0u64;
-    for record in records {
+    for queued in records {
         if abort.is_cancelled() {
             file.discard();
             return Ok(None);
         }
         // Recover the original OS error from serde_json before attaching
         // context. Do not retry a failed buffered write on Drop.
-        if let Err(error) = write_record(&mut file.writer, &record)
+        if let Err(error) = write_record(&mut file.writer, &queued.record)
             .ctx(ClientError::TapWrite, |e| {
                 frame!("tap.write", records_completed = written).with_reason(e.diagnostic())
             })
@@ -335,9 +414,213 @@ mod tests {
     use super::*;
     use crate::pipeline::sinks::recording::publish_recordings;
     use client_utils::tap::{
-        TapDir, TapHandshakeEvent, TapMoqDelivery, TapQosEvent, TapSignalingEvent as Signal,
-        TapTransportKind, TapUnitId,
+        TapDeliveryStep, TapDir, TapHandshakeEvent, TapMoqDelivery, TapQosEvent,
+        TapSignalingEvent as Signal, TapTransportKind, TapUnitId,
     };
+    use stream_types::tap_archive::{DeliveryStep, MAX_LINE_BYTES, MAX_UNIT_IDS, UnitStatus};
+
+    fn lineage(ids: impl IntoIterator<Item = u64>, missing_fragments: u16) -> TapEvent {
+        TapEvent::Qos(TapQosEvent::FrameLineage {
+            frame_seq: 0,
+            units: ids.into_iter().map(TapUnitId).collect(),
+            source: None,
+            missing_fragments,
+            is_keyframe: true,
+        })
+    }
+
+    fn row(summary: Summary) -> TapRecord {
+        TapRecord {
+            tap_version: TAP_VERSION,
+            event_seq: NonZeroU64::MIN,
+            session_id: NonZeroU64::MIN,
+            session_role: SessionRole::Pull,
+            unix_ms: 1,
+            elapsed_ms: 2,
+            summary,
+        }
+    }
+
+    #[tokio::test]
+    async fn interleaved_clients_keep_their_scope_across_clones_and_header_replay() {
+        use media_core::delivery::{
+            LiveQueueDecision, QueueEffect, QueueFrameAction, QueueTrigger,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pipe.jsonl");
+        let setup = PreparedTap::stage(Some(&path)).unwrap();
+        let bind = |role| match setup.producer(role).unwrap() {
+            ClientTap::Jsonl(tap) => tap,
+            ClientTap::Noop(_) => panic!("tap not enabled"),
+        };
+        let mut pull = bind(SessionRole::Pull);
+        let mut first = bind(SessionRole::Push);
+        let mut second = bind(SessionRole::Push);
+        let mut driver = pull.clone();
+        let now = Instant::now();
+        // Reverse dispatch order, identical times and identical frame numbers.
+        second.on_event(now, lineage([7], 0));
+        first.on_event(now, lineage([0, 3], 0));
+        pull.on_event(now, lineage([0, 9, 0, u64::MAX], 0));
+        for submission in [1, 2] {
+            if submission == 2 {
+                driver.on_event(
+                    now,
+                    TapEvent::Qos(TapQosEvent::LiveQueue(LiveQueueDecision {
+                        trigger: QueueTrigger::Offer { frame_seq: 13 },
+                        effect: QueueEffect::Frame {
+                            frame: 0,
+                            action: QueueFrameAction::HeaderScheduled,
+                        },
+                    })),
+                );
+            }
+            for step in [TapDeliveryStep::Submitted, TapDeliveryStep::Flushed] {
+                driver.on_event(
+                    now,
+                    TapEvent::Qos(TapQosEvent::FrameDelivery {
+                        frame_seq: 0,
+                        submission: Some(submission),
+                        step,
+                    }),
+                );
+            }
+        }
+        // Only the supervisor can publish. All producers remain live here.
+        let recording = setup.start().unwrap();
+        let output = recording.finish().await.unwrap().unwrap();
+        publish_recordings(vec![output], &CancellationToken::new()).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.ends_with('\n'));
+        let rows = text
+            .lines()
+            .map(|line| serde_json::from_str::<TapRecord>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 8);
+        for (index, record) in rows.iter().enumerate() {
+            assert_eq!(record.tap_version, 1);
+            assert_eq!(record.event_seq.get(), index as u64 + 1);
+            assert_eq!(record.elapsed_ms, rows[0].elapsed_ms);
+            assert_eq!(record.session_id.get(), [3, 2, 1, 1, 1, 1, 1, 1][index]);
+            assert_eq!(
+                record.session_role,
+                if index < 2 {
+                    SessionRole::Push
+                } else {
+                    SessionRole::Pull
+                }
+            );
+        }
+        for (record, expected) in rows
+            .iter()
+            .zip([vec![7], vec![0, 3], vec![0, 9, 0, u64::MAX]])
+        {
+            let Summary::FrameLineage {
+                frame_seq: 0,
+                units,
+                unit_ids,
+                unit_status: UnitStatus::Recorded,
+                ..
+            } = &record.summary
+            else {
+                panic!("missing contributions")
+            };
+            assert_eq!(*units, expected.len());
+            assert_eq!(&**unit_ids, expected.as_slice());
+        }
+        let Summary::LiveQueue(queue) = rows[5].summary else {
+            panic!("missing replay")
+        };
+        assert_eq!(queue.related_frames().collect::<Vec<_>>(), vec![13, 0]);
+        for (index, submission, step) in [
+            (3, 1, DeliveryStep::Submitted),
+            (4, 1, DeliveryStep::Flushed),
+            (6, 2, DeliveryStep::Submitted),
+            (7, 2, DeliveryStep::Flushed),
+        ] {
+            assert_eq!(
+                rows[index].summary,
+                Summary::FrameDelivery {
+                    frame_seq: 0,
+                    submission: Some(submission),
+                    step
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn unit_budget_keeps_the_original_count_and_only_the_observed_prefix() {
+        for (count, missing, status) in [
+            (0, 0, UnitStatus::Unknown),
+            (2, 1, UnitStatus::Partial),
+            (MAX_UNIT_IDS, 0, UnitStatus::Recorded),
+            (MAX_UNIT_IDS + 1, 0, UnitStatus::BudgetExceeded),
+        ] {
+            let ids = (0..count).map(|i| u64::MAX - i as u64).collect::<Vec<_>>();
+            let record = row(summarize(lineage(ids.iter().copied(), missing)));
+            let mut bytes = Vec::new();
+            write_record(&mut bytes, &record).unwrap();
+            assert!(bytes.len() <= MAX_LINE_BYTES);
+            assert_eq!(serde_json::from_slice::<TapRecord>(&bytes).unwrap(), record);
+            let Summary::FrameLineage {
+                unit_ids,
+                units,
+                unit_status,
+                missing_fragments,
+                ..
+            } = record.summary
+            else {
+                unreachable!()
+            };
+            assert_eq!(units, count);
+            assert_eq!(unit_status, status);
+            assert_eq!(missing_fragments, missing);
+            assert_eq!(&*unit_ids, &ids[..count.min(MAX_UNIT_IDS)]);
+        }
+    }
+
+    #[test]
+    fn pending_unit_budget_is_released_by_the_writer_and_overflow_seals_capture() {
+        let (queue, records) = Queue::new(QUEUE_RECORDS);
+        let mut tap = queue.bind(SessionRole::Pull).unwrap();
+        let now = Instant::now();
+        let full = || lineage(0..MAX_UNIT_IDS as u64, 0);
+        for _ in 0..QUEUE_UNIT_IDS / MAX_UNIT_IDS {
+            tap.on_event(now, full());
+        }
+        assert_eq!(queue.unit_budget.available_permits(), 0);
+        let writing = records.try_recv().unwrap();
+        assert_eq!(queue.unit_budget.available_permits(), 0);
+        drop(writing);
+        assert_eq!(queue.unit_budget.available_permits(), MAX_UNIT_IDS);
+        tap.on_event(now, full());
+        assert!(!queue.failed.is_cancelled());
+        tap.on_event(now, lineage([0], 0));
+        assert!(queue.failed.is_cancelled());
+        assert!(matches!(
+            queue.take_failure(),
+            Some(ClientError::TapUnitOverflow {
+                queued_limit: QUEUE_UNIT_IDS,
+                requested: 1
+            })
+        ));
+        tap.on_event(now, lineage([], 0));
+        assert_eq!(records.into_iter().count(), QUEUE_UNIT_IDS / MAX_UNIT_IDS);
+        assert_eq!(queue.unit_budget.available_permits(), QUEUE_UNIT_IDS);
+    }
+
+    #[test]
+    fn disabled_tap_never_creates_a_recording_or_producer_queue() {
+        let setup = PreparedTap::stage(None).unwrap();
+        for role in [SessionRole::Pull, SessionRole::Push, SessionRole::Push] {
+            let ClientTap::Noop(_) = setup.producer(role).unwrap() else {
+                panic!("capture unexpectedly enabled")
+            };
+        }
+        assert!(setup.start().unwrap().0.is_none());
+    }
 
     #[test]
     fn live_queue_json_preserves_the_trigger_and_removed_frame() {
@@ -353,7 +636,7 @@ mod tests {
                 },
             },
         }));
-        let row = serde_json::to_value(Summary::from(event)).unwrap();
+        let row = serde_json::to_value(summarize(event)).unwrap();
         assert_eq!(row["event"], "LiveQueue");
         assert_eq!(row["trigger"]["frame_seq"], 22);
         assert_eq!(row["effect"]["frame"], 11);
@@ -382,7 +665,7 @@ mod tests {
                 seq: 15,
                 decision,
             });
-            let row = serde_json::to_value(Summary::from(event)).unwrap();
+            let row = serde_json::to_value(summarize(event)).unwrap();
             assert_eq!(row["event"], "RtpAdmission");
             assert_eq!(row["unit"], 41);
             assert_eq!(row["media_ssrc"], 123);
@@ -397,7 +680,7 @@ mod tests {
         let path = dir.path().join("capture.jsonl");
         fs::write(&path, b"prior capture").unwrap();
         let setup = PreparedTap::stage(Some(&path)).unwrap();
-        let producer = setup.producer();
+        let producer = setup.producer(SessionRole::Pull).unwrap();
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
         drop(setup);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
@@ -534,17 +817,10 @@ mod tests {
     #[tokio::test]
     async fn disconnected_writer_is_reported_once_even_when_idle() {
         for consume in [true, false] {
-            let (sender, _rx) = mpsc::sync_channel(1);
-            let queue = Arc::new(Queue {
-                state: Mutex::new(State::Open(sender)),
-                failed: CancellationToken::new(),
-            });
+            let (queue, _rx) = Queue::new(1);
             let (finished, done) = oneshot::channel();
             let recording = TapRecording(Some(Writer {
-                tap: JsonlTap {
-                    start: Instant::now(),
-                    queue: queue.clone(),
-                },
+                queue: queue.clone(),
                 done,
             }));
             drop(finished);
@@ -567,16 +843,9 @@ mod tests {
 
     #[test]
     fn cancellation_skips_a_borrowed_writer_and_records_only_the_available_receipt() {
-        let (tx, rx) = mpsc::sync_channel(1);
-        let queue = Arc::new(Queue {
-            state: Mutex::new(State::Open(tx)),
-            failed: CancellationToken::new(),
-        });
+        let (queue, rx) = Queue::new(1);
         let now = Instant::now();
-        let mut tap = JsonlTap {
-            start: now,
-            queue: queue.clone(),
-        };
+        let mut tap = queue.bind(SessionRole::Pull).unwrap();
         let held = queue.lock();
         let (done, ready) = mpsc::channel();
         let worker = std::thread::spawn(move || {
@@ -589,11 +858,11 @@ mod tests {
         let mut tap = result.expect("cancellation waited for the writer queue");
         tap.try_on_flush_cancelled(now, 9, 2);
         assert!(matches!(
-            rx.try_recv().unwrap().summary,
+            rx.try_recv().unwrap().record.summary,
             Summary::FrameDelivery {
                 frame_seq: 9,
                 submission: Some(2),
-                step: "flush_cancelled",
+                step: DeliveryStep::FlushCancelled,
             }
         ));
         assert!(!queue.failed.is_cancelled());
@@ -607,19 +876,12 @@ mod tests {
             fs::write(&path, b"old").unwrap();
             let file = StagedRecording::open(path.clone()).unwrap();
             // Park the receiver until both producers have attempted a send.
-            let (sender, receiver) = mpsc::sync_channel(1);
-            let queue = Arc::new(Queue {
-                state: Mutex::new(State::Open(sender)),
-                failed: CancellationToken::new(),
-            });
-            let mut a = JsonlTap {
-                start: Instant::now(),
-                queue: queue.clone(),
-            };
+            let (queue, receiver) = Queue::new(1);
+            let mut a = queue.bind(SessionRole::Pull).unwrap();
             let mut b = a.clone();
             let (finished, done) = oneshot::channel();
             let recording = TapRecording(Some(Writer {
-                tap: a.clone(),
+                queue: queue.clone(),
                 done,
             }));
             let now = Instant::now();
@@ -711,14 +973,7 @@ mod tests {
                 raw_bytes: Bytes::from_static(&[2, 2, 6, 0]),
             }),
         ];
-        let records = events.map(|event| {
-            serde_json::to_value(TapRecord {
-                unix_ms: 1,
-                elapsed_ms: 2,
-                summary: event.into(),
-            })
-            .unwrap()
-        });
+        let records = events.map(|event| serde_json::to_value(summarize(event)).unwrap());
         assert!(!serde_json::to_string(&records).unwrap().contains("PRIVATE"));
         assert_eq!(records[0]["moq"]["wire_bytes"], 16);
         assert_eq!(records[1]["moq"]["direction"], "rx");
@@ -772,7 +1027,7 @@ mod tests {
                 },
                 payload: Bytes::new(),
             };
-            let row = serde_json::to_value(Summary::from(event)).unwrap();
+            let row = serde_json::to_value(summarize(event)).unwrap();
             assert_eq!(row["event"], "MoqObject");
             let record = &row["moq"];
             assert_eq!(record["delivery"], route);

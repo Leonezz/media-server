@@ -272,6 +272,35 @@ configuration. A citation alone says nothing about which checks ran.
   only when the reader identified the exact input field for that record.
   Neither check diagnoses network loss.
 
+### Reading a WireTap archive
+
+[`yam_client --tap-out`](../yam_client/src/tap.rs) records a bounded set of
+[typed summaries](../stream-types/src/tap_archive.rs) as JSONL. Each protocol
+client has one session ID and role. A pipe can have a pull session and several
+push sessions, each with its own counters. The writer assigns `event_seq` in
+enqueue order across all sessions. Timestamps and adjacent rows establish no
+causal links.
+
+[`TapArchive`](core/src/tap_archive.rs) owns the immutable records and indexes.
+It bounds each line before decoding, checks the version and continuous sequence
+from one, and requires a newline to commit even the last row. Limits on bytes,
+rows, sessions and links apply to the entire input before any page is returned.
+Failures report positions without quoting decoder input. The SHA-256 digest
+identifies the exact file. A tap session ID is scoped to that file and separate
+from a workspace tab. The archive contains no payload from which to construct
+an `AnalysisSession`, `MediaFrame` or `PacketId`.
+
+[`yams-probe tap`](cli/src/tap.rs) filters by session and optionally by the
+original frame sequence, unit or event before pagination. The index preserves
+the order and multiplicity of contributing units while listing a referencing
+event once per unit. Queue links use the driver's trigger and subject roles.
+A replay retains the frame sequence and receives a new submission number.
+The reader pairs each submission with at most one outcome in that session,
+then resolves lineage across the whole archive, including late observations.
+Missing or ambiguous lineage stays explicit even after a successful flush.
+The report distinguishes producer coverage from missing references and scopes
+`--require-complete` to the requested page.
+
 ### Identity, byte ranges and time
 
 - **Identity.** Each builder assigns one `SourceId` to all its snapshots. A revision

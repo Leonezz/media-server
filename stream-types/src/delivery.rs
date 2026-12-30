@@ -1,10 +1,10 @@
 //! Payload-free live queue facts. Frame identities are scoped to one driver.
 //! A cached header can occupy a new queue slot after its old slot was removed.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// The operation which made the decision. A timer has no input frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum QueueTrigger {
     Offer { frame_seq: u64 },
@@ -17,7 +17,7 @@ pub enum QueueTrigger {
 
 /// Why the queue rebuilt its readable prefix. This describes the triggering
 /// condition, not an assertion that each individual removed frame was old.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecoveryCause {
     FrameLimit,
@@ -29,7 +29,7 @@ pub enum RecoveryCause {
     MissingDependency,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VideoConfigChange {
     Restart,
@@ -38,7 +38,7 @@ pub enum VideoConfigChange {
 
 /// Effects on an individual frame. Removing a queue slot does not discard
 /// the corresponding cached header. A skipped input never occupied a slot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum QueueFrameAction {
     SkippedWaitingForKeyframe,
@@ -64,7 +64,7 @@ pub enum QueueFrameAction {
 
 /// The producer may borrow a frame while deciding. Only the projected
 /// session-local sequence number crosses the observation boundary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum QueueEffect<F> {
     Frame { frame: F, action: QueueFrameAction },
@@ -89,14 +89,14 @@ impl<F> QueueEffect<F> {
 
 /// One committed queue effect. Neither queue admission nor recovery proves
 /// a sink submission or flush. An operation can affect several older inputs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveQueueDecision {
     pub trigger: QueueTrigger,
     pub effect: QueueEffect<u64>,
 }
 
 /// Which part of one queue decision refers to a particular driver input.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QueueFrameRole {
     Trigger,

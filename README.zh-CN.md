@@ -78,6 +78,8 @@ MoQ 推流端、服务端和播放端请一起升级。Rust 与 Studio 改用 MS
 
 HTTP 和 HTTPS 地址需要显式指定协议。拉流时还可按实际情况选用 `httpfmp4`、`hls`、`dash`、`whep` 或 `moq-wt`。
 
+要追查一帧来自哪些传输单元，可在上面的拉流命令中加 `--tap-out trace.jsonl`，选一个新文件名。拉流结束后运行 `./yams-probe tap trace.jsonl --session 1 --frame-seq 0 --format json` 查看[脱敏的客户端事件](docs/reference.md#反查客户端交付事件)。归档不含媒体载荷。
+
 </details>
 
 #### 用实拍样片推流和录制

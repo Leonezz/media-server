@@ -53,7 +53,10 @@ pub(crate) async fn pull_ws<S: FrameSink, T: WireTap>(
 
     let read_body = async {
         loop {
-            while let Some(chunk) = ws.poll_buffered_binary(&mut tap).await? {
+            while let Some(chunk) = ws
+                .poll_buffered_binary(&mut tap, demux.sequencer_mut())
+                .await?
+            {
                 let awaiting_header = demux.flv_header().is_none();
                 let decoded = demux.push_bytes(&chunk, Instant::now(), &mut tap, &mut batch);
                 if awaiting_header && demux.flv_header().is_some_and(|h| h.has_video()) {

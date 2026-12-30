@@ -75,6 +75,13 @@ pub enum ClientError {
     TapWrite,
     #[error("packet capture queue full, recording abandoned")]
     TapOverflow,
+    #[error("packet capture identity space exhausted, recording abandoned")]
+    TapSequenceExhausted,
+    #[error("packet capture queued unit limit exceeded, recording abandoned")]
+    TapUnitOverflow {
+        queued_limit: usize,
+        requested: usize,
+    },
     #[error("packet capture writer stopped unexpectedly")]
     TapWriterStopped,
     #[context]
@@ -390,6 +397,15 @@ impl ClientError {
         }
         match self {
             Self::TapOverflow => reason!("client.tap_overflow"),
+            Self::TapSequenceExhausted => reason!("client.tap_sequence_exhausted"),
+            Self::TapUnitOverflow {
+                queued_limit,
+                requested,
+            } => reason!(
+                "client.tap_unit_overflow",
+                queued_limit = *queued_limit,
+                requested = *requested
+            ),
             Self::TapWriterStopped => reason!("client.tap_writer_stopped"),
             Self::Rtmp(rtmp_client::errors::RtmpClientError::ReadIdleTimeout(_)) => {
                 reason!("client.read_timeout")

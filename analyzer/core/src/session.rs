@@ -13,6 +13,7 @@ pub use stream_types::delivery::{
     LiveQueueDecision, QueueEffect, QueueFrameAction, QueueTrigger, RecoveryCause,
     VideoConfigChange,
 };
+pub use stream_types::tap_archive::{DeliveryStep, RtpAdmission, RtxSkip};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionOrigin {
@@ -105,26 +106,6 @@ pub enum RtpDecision {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RtpAdmission {
-    Accepted,
-    Resynchronized,
-    AlreadyBuffered,
-    BehindWindow,
-    RetiredSource,
-    AuxiliaryRejected,
-    UnexpectedPayloadType,
-    IngestFailed,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RtxSkip {
-    PaddingProbe,
-    Malformed,
-}
-
 /// A sink operation in one capture. A replay can have the same frame sequence
 /// and a different submission. Only a successful local flush confirms delivery.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -144,19 +125,6 @@ pub struct DeliveryEvidence {
 pub struct DeliverySource {
     pub units: Vec<u64>,
     pub missing_fragments: u16,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DeliveryStep {
-    Offered,
-    OfferRejected,
-    SubmitFailed,
-    Submitted,
-    Flushed,
-    FlushFailed,
-    FlushTimedOut,
-    FlushCancelled,
 }
 
 /// Immutable queries belonging to exactly one published revision. Readers

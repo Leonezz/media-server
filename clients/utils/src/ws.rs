@@ -197,7 +197,6 @@ pub struct WsClientConnection {
     read_buf: Vec<u8>,
     read_idle_timeout: Duration,
     idle_deadline: TokioInstant,
-    tap_seq: TapSequencer,
     eof: bool,
 }
 
@@ -345,7 +344,6 @@ impl WsClientConnection {
             read_buf: vec![0u8; 16 * 1024],
             read_idle_timeout,
             idle_deadline: TokioInstant::now() + read_idle_timeout,
-            tap_seq: TapSequencer::new(),
             eof: false,
         })
     }
@@ -359,10 +357,13 @@ impl WsClientConnection {
     }
 
     /// Pop an already-buffered non-empty binary media payload, handling Ping/Close frames.
+    /// Use the same sequencer as the container demuxer. Both layers emit
+    /// transport units into the same capture, even when their boundaries differ.
     /// Returns `Ok(None)` when more network bytes are needed (check `is_eof()`).
     pub async fn poll_buffered_binary<T: WireTap>(
         &mut self,
         tap: &mut T,
+        sequencer: &mut TapSequencer,
     ) -> ClientUtilsResult<Option<Bytes>> {
         if self.eof {
             return Ok(None);
@@ -386,7 +387,7 @@ impl WsClientConnection {
                         tap.on_event(
                             Instant::now(),
                             TapEvent::TransportUnit {
-                                id: self.tap_seq.next_unit_id(),
+                                id: sequencer.next_unit_id(),
                                 direction: TapDir::Rx,
                                 kind: TapTransportKind::WebSocketFrame {
                                     opcode: WsOpcode::Binary as u8,

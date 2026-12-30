@@ -1,0 +1,551 @@
+//! Read-only navigation of a single, committed JSONL archive. The archive
+//! digest scopes all event and session IDs. No media records or packet
+//! identities can be reconstructed from these redacted observations.
+
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    fs::File,
+    io::{self, BufRead, BufReader, Read},
+    num::NonZeroU64,
+    path::Path,
+    slice,
+};
+
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+use stream_types::delivery::QueueFrameRole;
+use stream_types::tap_archive::MAX_LINE_BYTES;
+pub use stream_types::tap_archive::{
+    DeliveryStep, SessionRole, TAP_VERSION, TapRecord, TapSummary, UnitStatus,
+};
+
+use crate::CaptureLimits;
+
+#[derive(Debug, Clone, Copy)]
+pub struct TapLimits {
+    /// Includes the line delimiters.
+    pub max_bytes: usize,
+    pub max_records: usize,
+    pub max_sessions: usize,
+    /// Frame, submission and unit links. Repeated contributions cost one
+    /// each even when they share a single reverse lookup.
+    pub max_links: usize,
+}
+
+impl Default for TapLimits {
+    fn default() -> Self {
+        let limits = CaptureLimits::default();
+        Self {
+            max_bytes: limits.max_bytes,
+            max_records: limits.max_records,
+            max_sessions: 4096,
+            max_links: 1_000_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TapLimit {
+    Bytes,
+    LineBytes,
+    Records,
+    Sessions,
+    Links,
+}
+
+/// A decoder can include untrusted keys, values and even credentials in
+/// its error text. Retain only its position, including in Debug and sources.
+#[derive(Debug, Error)]
+pub enum TapArchiveError {
+    #[error("could not read tap archive at line {line}")]
+    Read {
+        line: usize,
+        #[source]
+        source: io::Error,
+    },
+    #[error("empty tap archive")]
+    Empty,
+    #[error("tap archive {limit:?} budget exceeded at line {line}")]
+    Limit { line: usize, limit: TapLimit },
+    #[error("uncommitted tap archive row at line {line} (missing newline)")]
+    Truncated { line: usize },
+    #[error("invalid or unsupported tap record at line {line}, column {column}")]
+    Invalid { line: usize, column: usize },
+    #[error("non-contiguous tap event sequence at line {line}")]
+    Sequence { line: usize },
+    #[error("tap session changed role at line {line}")]
+    Role { line: usize },
+    #[error("duplicate tap unit in the same session at line {line}")]
+    DuplicateUnit { line: usize },
+    #[error("conflicting tap submission in the same session at line {line}")]
+    Submission { line: usize },
+}
+
+/// Each lookup beyond the archive timeline requires an explicit session.
+/// A zero frame or unit is a real identity.
+#[derive(Debug, Clone, Copy)]
+pub enum TapSelection {
+    Archive,
+    Session(NonZeroU64, TapFocus),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum TapFocus {
+    Timeline,
+    Frame(u64),
+    Unit(u64),
+    Event(NonZeroU64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnitRole {
+    Transport,
+    Contribution,
+    Input,
+    Generation,
+    InputAndGeneration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DeliveryPeer {
+    Recorded { event_seq: NonZeroU64 },
+    MissingSubmission,
+    MissingOutcome,
+}
+
+/// The lineage observation for a delivery or queue input. Successful
+/// submission and flush never establish a frame's origin.
+#[derive(Debug, Default, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum FrameOrigin {
+    #[default]
+    Unknown,
+    Observed {
+        event_seq: NonZeroU64,
+        unit_status: UnitStatus,
+        missing_unit_refs: usize,
+    },
+    Ambiguous,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct FrameSource {
+    pub frame_seq: u64,
+    #[serde(flatten)]
+    pub origin: FrameOrigin,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TapEventRef<'a> {
+    #[serde(flatten)]
+    pub record: &'a TapRecord,
+    /// Available only for a queue event selected by a particular frame.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue_frame_role: Option<QueueFrameRole>,
+    /// The role of the selected unit, independent of admission or delivery.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit_role: Option<UnitRole>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery_peer: Option<DeliveryPeer>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub frame_sources: Vec<FrameSource>,
+    /// Missing physical observations in reference order. The producer's
+    /// list and unit_status stay intact even when no matching event exists.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_unit_ids: Vec<u64>,
+}
+
+impl TapEventRef<'_> {
+    /// Explicitly recorded coverage, including references off this page.
+    pub fn unit_statuses(&self) -> impl Iterator<Item = UnitStatus> {
+        let direct = match &self.record.summary {
+            TapSummary::FrameLineage { unit_status, .. } => Some(*unit_status),
+            _ => None,
+        };
+        direct
+            .into_iter()
+            .chain(self.frame_sources.iter().map(|frame| match frame.origin {
+                FrameOrigin::Observed { unit_status, .. } => unit_status,
+                FrameOrigin::Unknown | FrameOrigin::Ambiguous => UnitStatus::Unknown,
+            }))
+    }
+
+    pub fn missing_event(&self) -> bool {
+        !self.missing_unit_ids.is_empty()
+            || self.frame_sources.iter().any(|frame| {
+                matches!(
+                    frame.origin,
+                    FrameOrigin::Unknown
+                        | FrameOrigin::Observed {
+                            missing_unit_refs: 1..,
+                            ..
+                        }
+                )
+            })
+            || matches!(
+                self.delivery_peer,
+                Some(DeliveryPeer::MissingSubmission | DeliveryPeer::MissingOutcome)
+            )
+    }
+}
+
+pub struct TapArchive {
+    records: Vec<TapRecord>,
+    sessions: HashMap<NonZeroU64, SessionIndex>,
+    sha256: String,
+}
+
+struct SessionIndex {
+    role: SessionRole,
+    timeline: Vec<usize>,
+    frames: HashMap<u64, FrameIndex>,
+    units: HashMap<u64, UnitIndex>,
+    submissions: HashMap<u64, Submission>,
+}
+
+#[derive(Default)]
+struct FrameIndex {
+    events: Vec<usize>,
+    origin: FrameOrigin,
+}
+
+#[derive(Default)]
+struct UnitIndex {
+    observed: bool,
+    events: Vec<usize>,
+}
+
+struct Submission {
+    frame_seq: u64,
+    submitted: Option<NonZeroU64>,
+    outcome: Option<NonZeroU64>,
+}
+
+impl TapArchive {
+    pub fn open(path: &Path) -> Result<Self, TapArchiveError> {
+        let file = File::open(path).map_err(|source| TapArchiveError::Read { line: 1, source })?;
+        Self::read(BufReader::new(file), TapLimits::default())
+    }
+
+    /// Import atomically. LF commits a row, even when the final JSON value
+    /// would already parse without it. Raw input is buffered one row at a time.
+    pub fn read(mut input: impl BufRead, limits: TapLimits) -> Result<Self, TapArchiveError> {
+        let mut records = Vec::new();
+        let mut sessions = HashMap::new();
+        let mut bytes_left = limits.max_bytes;
+        let mut links_left = limits.max_links;
+        let mut digest = Sha256::new();
+        let mut buf = Vec::new();
+        loop {
+            let line = records.len() + 1;
+            let exceeded = |limit| TapArchiveError::Limit { line, limit };
+            // One byte beyond a budget distinguishes exact EOF from overflow.
+            // The line bound leaves room for CRLF.
+            let cap = if records.len() == limits.max_records {
+                1
+            } else {
+                (MAX_LINE_BYTES + 2).min(bytes_left.saturating_add(1))
+            };
+            buf.clear();
+            let len = Read::by_ref(&mut input)
+                .take(cap as u64)
+                .read_until(b'\n', &mut buf)
+                .map_err(|source| TapArchiveError::Read { line, source })?;
+            if len == 0 {
+                break;
+            }
+            bytes_left = bytes_left
+                .checked_sub(len)
+                .ok_or_else(|| exceeded(TapLimit::Bytes))?;
+            if records.len() == limits.max_records {
+                return Err(exceeded(TapLimit::Records));
+            }
+            let row = buf.strip_suffix(b"\n").unwrap_or(&buf);
+            let row = row.strip_suffix(b"\r").unwrap_or(row);
+            if row.len() > MAX_LINE_BYTES {
+                return Err(exceeded(TapLimit::LineBytes));
+            }
+            if !buf.ends_with(b"\n") {
+                return Err(TapArchiveError::Truncated { line });
+            }
+            let record: TapRecord =
+                serde_json::from_slice(row).map_err(|error| TapArchiveError::Invalid {
+                    line,
+                    column: error.column(),
+                })?;
+            if record.event_seq.get() != line as u64 {
+                return Err(TapArchiveError::Sequence { line });
+            }
+            let full = sessions.len() == limits.max_sessions;
+            let index = match sessions.entry(record.session_id) {
+                Entry::Vacant(_) if full => return Err(exceeded(TapLimit::Sessions)),
+                Entry::Vacant(slot) => slot.insert(SessionIndex::new(record.session_role)),
+                Entry::Occupied(slot) => slot.into_mut(),
+            };
+            index.insert(&record, records.len(), &mut links_left)?;
+            records.push(record);
+            digest.update(&buf);
+        }
+        if records.is_empty() {
+            return Err(TapArchiveError::Empty);
+        }
+        // A tap may report the source after the sink. Resolve once per
+        // lineage, without copying its unit list on every header replay.
+        for session in sessions.values_mut() {
+            session.resolve_origins(&records);
+        }
+        Ok(Self {
+            records,
+            sessions,
+            sha256: format!("{:x}", digest.finalize()),
+        })
+    }
+
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    pub fn session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    /// Results are in archive order, independent of wall time and the
+    /// relative order in which a contribution and its observation arrived.
+    pub fn select(
+        &self,
+        selection: TapSelection,
+    ) -> impl ExactSizeIterator<Item = TapEventRef<'_>> {
+        let (positions, focus) = match selection {
+            TapSelection::Archive => (None, TapFocus::Timeline),
+            TapSelection::Session(id, focus) => (
+                Some(
+                    self.sessions
+                        .get(&id)
+                        .map_or(&[][..], |index| index.positions(focus)),
+                ),
+                focus,
+            ),
+        };
+        let len = positions.map_or(self.records.len(), <[_]>::len);
+        (0..len).map(move |i| {
+            let record = &self.records[positions.map_or(i, |rows| rows[i])];
+            self.sessions[&record.session_id].view(record, focus)
+        })
+    }
+}
+
+impl SessionIndex {
+    fn new(role: SessionRole) -> Self {
+        Self {
+            role,
+            timeline: Vec::new(),
+            frames: HashMap::new(),
+            units: HashMap::new(),
+            submissions: HashMap::new(),
+        }
+    }
+
+    fn insert(
+        &mut self,
+        row: &TapRecord,
+        pos: usize,
+        left: &mut usize,
+    ) -> Result<(), TapArchiveError> {
+        let line = pos + 1;
+        if row.session_role != self.role {
+            return Err(TapArchiveError::Role { line });
+        }
+        let mut charge = || {
+            *left = left.checked_sub(1).ok_or(TapArchiveError::Limit {
+                line,
+                limit: TapLimit::Links,
+            })?;
+            Ok::<_, TapArchiveError>(())
+        };
+        self.timeline.push(pos);
+        for (id, role) in unit_links(&row.summary) {
+            charge()?;
+            let unit = self.units.entry(id).or_default();
+            if role == UnitRole::Transport && std::mem::replace(&mut unit.observed, true) {
+                return Err(TapArchiveError::DuplicateUnit { line });
+            }
+            // Each append sees the current row last, even for [1, 2, 1].
+            if unit.events.last() != Some(&pos) {
+                unit.events.push(pos);
+            }
+        }
+        let lineage = match &row.summary {
+            TapSummary::FrameLineage { frame_seq, .. } => Some(*frame_seq),
+            _ => None,
+        };
+        for seq in lineage.into_iter().chain(referenced_frames(&row.summary)) {
+            charge()?;
+            self.frames.entry(seq).or_default().events.push(pos);
+        }
+        if let TapSummary::FrameDelivery {
+            frame_seq,
+            submission: Some(number),
+            step,
+        } = &row.summary
+        {
+            charge()?;
+            let starts = *step == DeliveryStep::Submitted;
+            match self.submissions.entry(*number) {
+                Entry::Vacant(slot) => {
+                    slot.insert(Submission {
+                        frame_seq: *frame_seq,
+                        submitted: starts.then_some(row.event_seq),
+                        outcome: (!starts).then_some(row.event_seq),
+                    });
+                }
+                Entry::Occupied(mut slot) => {
+                    let prior = slot.get_mut();
+                    if starts || prior.frame_seq != *frame_seq || prior.outcome.is_some() {
+                        return Err(TapArchiveError::Submission { line });
+                    }
+                    prior.outcome = Some(row.event_seq);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_origins(&mut self, records: &[TapRecord]) {
+        for frame in self.frames.values_mut() {
+            for &pos in &frame.events {
+                let row = &records[pos];
+                if let TapSummary::FrameLineage {
+                    unit_status,
+                    unit_ids,
+                    ..
+                } = &row.summary
+                {
+                    if frame.origin != FrameOrigin::Unknown {
+                        frame.origin = FrameOrigin::Ambiguous;
+                        break;
+                    }
+                    frame.origin = FrameOrigin::Observed {
+                        event_seq: row.event_seq,
+                        unit_status: *unit_status,
+                        missing_unit_refs: unit_ids
+                            .iter()
+                            .filter(|id| !self.units[id].observed)
+                            .count(),
+                    };
+                }
+            }
+        }
+    }
+
+    fn positions(&self, focus: TapFocus) -> &[usize] {
+        match focus {
+            TapFocus::Timeline => &self.timeline,
+            TapFocus::Frame(seq) => self
+                .frames
+                .get(&seq)
+                .map_or(&[], |frame| frame.events.as_slice()),
+            TapFocus::Unit(id) => self
+                .units
+                .get(&id)
+                .map_or(&[], |unit| unit.events.as_slice()),
+            TapFocus::Event(seq) => usize::try_from(seq.get() - 1)
+                .ok()
+                .and_then(|pos| self.timeline.binary_search(&pos).ok())
+                .map_or(&[], |i| slice::from_ref(&self.timeline[i])),
+        }
+    }
+
+    fn view<'a>(&self, record: &'a TapRecord, focus: TapFocus) -> TapEventRef<'a> {
+        let queue_frame_role = match (&record.summary, focus) {
+            (TapSummary::LiveQueue(decision), TapFocus::Frame(seq)) => decision
+                .related_frames_with_roles()
+                .find_map(|(frame, role)| (frame == seq).then_some(role)),
+            _ => None,
+        };
+        let mut missing_unit_ids = Vec::new();
+        let mut unit_role = None;
+        for (id, role) in unit_links(&record.summary) {
+            if matches!(focus, TapFocus::Unit(selected) if id == selected) {
+                unit_role = Some(role);
+            }
+            if !self.units[&id].observed {
+                missing_unit_ids.push(id);
+            }
+        }
+        let delivery_peer = match &record.summary {
+            TapSummary::FrameDelivery {
+                submission: Some(number),
+                step,
+                ..
+            } => {
+                let peer = &self.submissions[number];
+                let (other, missing) = if *step == DeliveryStep::Submitted {
+                    (peer.outcome, DeliveryPeer::MissingOutcome)
+                } else {
+                    (peer.submitted, DeliveryPeer::MissingSubmission)
+                };
+                Some(other.map_or(missing, |event_seq| DeliveryPeer::Recorded { event_seq }))
+            }
+            _ => None,
+        };
+        TapEventRef {
+            record,
+            queue_frame_role,
+            unit_role,
+            delivery_peer,
+            frame_sources: referenced_frames(&record.summary)
+                .map(|frame_seq| FrameSource {
+                    frame_seq,
+                    origin: self.frames[&frame_seq].origin,
+                })
+                .collect(),
+            missing_unit_ids,
+        }
+    }
+}
+
+fn referenced_frames(summary: &TapSummary) -> impl Iterator<Item = u64> {
+    let (delivery, queue) = match summary {
+        TapSummary::FrameDelivery { frame_seq, .. } => (Some(*frame_seq), None),
+        TapSummary::LiveQueue(decision) => (None, Some(*decision)),
+        _ => (None, None),
+    };
+    delivery.into_iter().chain(
+        queue
+            .into_iter()
+            .flat_map(|decision| decision.related_frames()),
+    )
+}
+
+// Keep generation references distinct from actual RTP inputs and from
+// contributions asserted by the producer. Both directions use this projection.
+fn unit_links(summary: &TapSummary) -> impl Iterator<Item = (u64, UnitRole)> + '_ {
+    let (ids, role, generation): (&[u64], _, _) = match summary {
+        TapSummary::TransportUnit { id, .. } => (slice::from_ref(id), UnitRole::Transport, None),
+        TapSummary::MoqObject { moq } => (slice::from_ref(&moq.unit_id), UnitRole::Transport, None),
+        TapSummary::FrameLineage { unit_ids, .. } => (unit_ids, UnitRole::Contribution, None),
+        TapSummary::SequenceGap { source, .. }
+        | TapSummary::RtpAdmission { source, .. }
+        | TapSummary::RtxRecovered { source, .. }
+        | TapSummary::RtxSkipped { source, .. } => {
+            let role = if source.generation == Some(source.unit) {
+                UnitRole::InputAndGeneration
+            } else {
+                UnitRole::Input
+            };
+            (
+                slice::from_ref(&source.unit),
+                role,
+                source.generation.filter(|&id| id != source.unit),
+            )
+        }
+        _ => (&[], UnitRole::Transport, None),
+    };
+    ids.iter()
+        .map(move |&id| (id, role))
+        .chain(generation.map(|id| (id, UnitRole::Generation)))
+}

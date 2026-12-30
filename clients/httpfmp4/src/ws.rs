@@ -68,7 +68,7 @@ pub(crate) async fn pull_ws<S: FrameSink, T: WireTap>(
             if session.cancellation.is_cancelled() {
                 return Err(ClientUtilsError::Cancelled.into());
             }
-            while let Some(chunk) = ws.poll_buffered_binary(&mut tap).await? {
+            while let Some(chunk) = ws.poll_buffered_binary(&mut tap, demux.sequencer_mut()).await? {
                 for piece in chunk.chunks(DEMUX_CHUNK_STEP_BYTES) {
                     batch.clear();
                     let had_info = demux.file_info().is_some();

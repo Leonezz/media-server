@@ -101,5 +101,6 @@ mod inspect;
 mod mpegts;
 mod plan;
 mod query;
+mod tap;
 mod video;
 mod whep_mkv_ogg;
