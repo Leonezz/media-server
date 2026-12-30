@@ -544,11 +544,58 @@ impl SpatialProf {
         data
     }
 
-    // Select the dependent layer at the same POC and list index.
-    // Its field references the base as an ILRP instead of an STRP.
-    pub fn dependent_colpic_chain(self) -> Vec<u8> {
+    // DecoderApp 24.0, OLS 2. With each base window, compare the
+    // upper POC 1 PH PROF switch off/on and count changed luma samples
+    // through the two following pictures. Both AMVP slots are native.
+    pub const DEPENDENT_AMVP_VTM: [(Self, bool, [&str; 2], [usize; 4]); 4] = [
+        (
+            Self::L0,
+            false,
+            [
+                "d4ed140ba1ee6c9ddad3f3d5cebb850b0031b493500079e6c94ff1f2b91aabf4",
+                "acce554077dda36731f0d4613d70471d113f8e9c4cd0c1beee6c5a9ba384c418",
+            ],
+            [0, 515, 584, 449],
+        ),
+        (
+            Self::L1,
+            false,
+            [
+                "93caa73a7bd352e70a3c7e38c9a6c2adc7dce80ab806831a8d852c88767b96c1",
+                "1b3ec8238b273b775cf23de8ab9572b6cf986dc2295ee7b551eb712e09757cf7",
+            ],
+            [0, 466, 499, 481],
+        ),
+        (
+            Self::L0,
+            true,
+            [
+                "500cf6f240fc4af1e998413b6c9b8c3f3c2d0536651eb89bf653093128f722da",
+                "475109bb3c6c9e0f76e6cd7804b61c844503c9b27ae319b361bfc1767feb72c4",
+            ],
+            [0, 566, 594, 453],
+        ),
+        (
+            Self::L1,
+            true,
+            [
+                "8fbe60bcc61eced2f331e8c5b629bdb013b574d357a10e668b795e2c13714199",
+                "1c4a1304502d1286fb17b86a6009b1bd43425de8be22d07898a69cd8004d7d04",
+            ],
+            [0, 509, 558, 514],
+        ),
+    ];
+
+    pub fn dependent_amvp_chain(self, scaled_base: bool, disable_prof: bool) -> Vec<u8> {
         let mut data = self.native_mixed_chain(false);
+        if scaled_base {
+            data[152..161].copy_from_slice(&LEFT_WINDOW);
+        }
+        // Select layer 2 instead of layer 0 at the same POC and slot.
         self.dependent_colpic_header(&mut data[884..901]);
+        if disable_prof {
+            data[885] |= 0x80; // ph_prof_disabled_flag
+        }
         data
     }
 
@@ -657,8 +704,11 @@ impl SpatialProf {
         data
     }
 
-    pub fn translated_dependent_merge_chain(self) -> Vec<u8> {
+    pub fn translated_dependent_merge_chain(self, disable_prof: bool) -> Vec<u8> {
         let mut data = self.dependent_merge_chain(true);
+        if !disable_prof {
+            data[1483] &= !0x80; // ph_prof_disabled_flag at POC 3
+        }
         // Layer 0 keeps a 64×64 window with offsets (+1, −1).
         // POCs 0 and 4 bind only layer 2 as a direct source so that
         // the shifted base is used only by the ColPic producer.

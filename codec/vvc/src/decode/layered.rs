@@ -658,11 +658,13 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                     // unscaled field with only real long-term references.
                     // The walker checks each selected list's marking during
                     // temporal and subblock candidate derivation.
+                    // §8.5.5.9 derives PROF from each current reference.
+                    // The mixed-tool check below applies the picture's
+                    // constraints after the ColPic field has been bound.
                     let sole = local
                         && !multiple
                         && decode.mixed_prediction_lists
-                        && decode.sampling.unshifted()
-                        && super::wraparound_and_prof_disabled(&pu.coded_picture());
+                        && decode.sampling.unshifted();
                     if (native || resampled || mixed || sole)
                         && lower.len() == 1
                         && picture.config().picture().tile_count() == 1

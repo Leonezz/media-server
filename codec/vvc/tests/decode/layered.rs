@@ -4022,11 +4022,11 @@ fn check_const4_grid(top: &BlockMap) {
     }
 }
 
-fn check_prof_pair(
+fn check_prof_pair<const N: usize>(
     upper: impl Fn(bool) -> Vec<u8>,
     prof_poc: usize,
     expected: [&str; 2],
-    changed: [usize; 3],
+    changed: [usize; N],
     explicit: bool,
     tmvp: Option<bool>,
 ) -> Vec<Picture> {
@@ -5351,8 +5351,8 @@ fn a_sole_dependent_colpic_can_use_zero_padding_after_the_last_affine_candidate(
 #[test]
 fn a_translated_colpic_base_still_requires_the_projection_path() {
     use gpm::SpatialProf;
-    let bad = without_suffix_sei(&SpatialProf::L0.translated_dependent_merge_chain());
-    let good = without_suffix_sei(&SpatialProf::L1.translated_dependent_merge_chain());
+    let bad = without_suffix_sei(&SpatialProf::L0.translated_dependent_merge_chain(true));
+    let good = without_suffix_sei(&SpatialProf::L1.translated_dependent_merge_chain(true));
     let steps = preflight_three_layers(&bad);
     let base = &steps[3][1].batch.references[0].lists[0][0];
     assert_eq!(base.source, VvcReferenceSource::Picture { id: 9, poc: 3 });
@@ -5987,24 +5987,69 @@ fn a_nonleading_scaled_ilrp_without_tmvp_keeps_its_motion_and_layer() {
 }
 
 #[test]
-fn a_dependent_colpic_cannot_replace_the_independent_strp_field() {
+fn dependent_amvp_refines_both_native_lists_with_either_base_window() {
+    for (case, scaled, hashes, changed) in gpm::SpatialProf::DEPENDENT_AMVP_VTM {
+        let build = |disabled| case.dependent_amvp_chain(scaled, disabled);
+        let aus = without_suffix_sei(&build(false));
+        let steps = preflight_three_layers(&aus);
+        let [local, direct] = case.pair(0, 1);
+        let refs = &steps[1][2].batch.references[0];
+        assert_eq!(refs.lists[local][0].source.id(), Some(2));
+        assert_eq!(refs.lists[direct][0].source.id(), Some(4));
+        assert_eq!(refs.collocated, Some(refs.lists[direct][0].source));
+        for list in &refs.lists {
+            assert!(!list[0].scale.unwrap().constraints_active);
+        }
+        for list in &steps[1][1].batch.references[0].lists {
+            assert_eq!(list[0].source.id(), Some(3));
+            assert_eq!(list[0].scale.unwrap().constraints_active, scaled);
+        }
+        let pics = check_prof_pair(build, 1, hashes, changed, true, Some(true));
+        // The (32,32) LT motion (+16,0) is available only to the
+        // direct list. L0 selects the temporal predictor in that order.
+        let [p0, p1] = case.pair(0, 1);
+        let dx = if direct == 0 { 16 } else { 0 };
+        let amvp = pics[1].block_map().unwrap();
+        for y in (0..32).step_by(4) {
+            for x in (0..32).step_by(4) {
+                assert_eq!(
+                    amvp.subblock_at(x as u32, y as u32),
+                    Some([
+                        direct_vector(p0)(dx + y - 2, -x - 2),
+                        direct_vector(p1)(2 - y, x + 2),
+                    ])
+                );
+            }
+        }
+        let first = case.pair(direct_vector(1)(-2, -2), direct_vector(1)(2, 2))[0];
+        assert_eq!(
+            pics[2].block_map().unwrap().subblock_at(0, 0),
+            Some(case.pair(first, None))
+        );
+    }
+}
+
+#[test]
+fn a_translated_colpic_still_declines_prof_and_recovers_at_a_fresh_cvss() {
     for (case, _, _) in gpm::SpatialProf::NATIVE_MIXED_VTM {
-        let bad = without_suffix_sei(&case.dependent_colpic_chain());
+        let bad = without_suffix_sei(&case.translated_dependent_merge_chain(false));
         let good = without_suffix_sei(&case.native_mixed_chain(true));
         let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
         let mut support = LayeredDecodeSupport::default();
-        preflight(&mut support, &bad[0], &[0, 1, 2]);
-        decoder.decode_without_block_maps(&bad[0]).unwrap();
+        for (i, au) in bad[..3].iter().enumerate() {
+            preflight(&mut support, au, &[3 * i, 3 * i + 1, 3 * i + 2]);
+            decoder.decode_without_block_maps(au).unwrap();
+        }
         let status = support
-            .advance(&bad[1], &[3, 4, 5], |_, _| unreachable!())
+            .advance(&bad[3], &[9, 10, 11], |_, _| unreachable!())
             .unwrap();
         assert_eq!(
             status.batches[2].batch.references[0].collocated,
-            Some(VvcReferenceSource::Picture { id: 4, poc: 1 })
+            Some(VvcReferenceSource::Picture { id: 10, poc: 3 })
         );
         for error in [
             failure(status.support, Some(2)),
-            failure(decoder.decode(&bad[1]), Some(2)),
+            failure(decoder.decode(&bad[3]), Some(2)),
         ] {
             assert!(matches!(
                 error,
@@ -6012,11 +6057,11 @@ fn a_dependent_colpic_cannot_replace_the_independent_strp_field() {
             ));
         }
         let next = support
-            .advance(&bad[2], &[6, 7, 8], |_, _| unreachable!())
+            .advance(&bad[4], &[12, 13, 14], |_, _| unreachable!())
             .unwrap();
         for error in [
             failure(next.support, None),
-            failure(decoder.decode(&bad[2]), None),
+            failure(decoder.decode(&bad[4]), None),
         ] {
             assert!(matches!(error, DecodeError::MissingReference));
         }
