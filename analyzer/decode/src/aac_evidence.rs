@@ -5,7 +5,9 @@ use analyzer_playback::{
     AudioChannels, AudioOrigin, AudioRegion, AudioSeries, AudioSharing, AudioTerm, AudioWindow,
     AudioWindowKind, AudioWindowValues, ChannelLayout,
 };
-use codec_aac::decode::{EnvelopeSource, SbrEvidence, SbrHeaderSource, WindowInput, WindowSpan};
+use codec_aac::decode::{
+    EnvelopeSource, PvcSignal, SbrEvidence, SbrHeaderSource, WindowInput, WindowSpan,
+};
 
 use crate::{audio::Access, errors::AudioIssue};
 
@@ -242,25 +244,43 @@ impl<'a> RenderedPcm<'a> {
             let channel = usize::from(ext.channel);
             let speaker = core.label(channel);
             let extension_sources = current(ext.bits)?;
-            // An overlap combines this frame's ID and energy with the
-            // preceding frame's last noise floor, tone flags and grid.
             let previous = if let Some(o) = &ext.pvc_overlap {
                 let sources = origins(o.input.clone())?;
+                let (fields, series, grid) = match &o.signal {
+                    PvcSignal::Predicted {
+                        high_bands,
+                        low_bands,
+                        noise_bands,
+                        harmonic,
+                    } => (
+                        vec![("Controls", "Previous SBR frame".into())],
+                        vec![
+                            edges("High-resolution grid", "High band edge", high_bands),
+                            edges("Low-resolution grid", "Low band edge", low_bands),
+                            edges("Noise grid", "Noise band edge", noise_bands),
+                            harmonic_flags(harmonic),
+                        ],
+                        Some(high_bands),
+                    ),
+                    PvcSignal::LowOnly { kx } => (
+                        vec![
+                            ("QMF input", "Low bands only".into()),
+                            ("Crossover band", kx.to_string()),
+                        ],
+                        Vec::new(),
+                        None,
+                    ),
+                };
                 regions.push(AudioRegion {
                     sample_codes: None,
                     channels: output(channel),
                     label: format!("SBR PVC overlap · {speaker}"),
                     samples: 0..o.slots * slot,
                     sources: sources.clone(),
-                    fields: vec![("Controls", "Previous SBR frame".into())],
-                    series: vec![
-                        edges("High-resolution grid", "High band edge", &o.high_bands),
-                        edges("Low-resolution grid", "Low band edge", &o.low_bands),
-                        edges("Noise grid", "Noise band edge", &o.noise_bands),
-                        harmonic_flags(&o.harmonic),
-                    ],
+                    fields,
+                    series,
                 });
-                Some((o, sources))
+                grid.map(|high| (o.slots, high, sources))
             } else {
                 None
             };
@@ -309,10 +329,10 @@ impl<'a> RenderedPcm<'a> {
                             ("Smoothing slots", smoothing_slots.to_string()),
                         ]);
                         let grid = match &previous {
-                            Some((o, prior)) if e.slots.start < o.slots => {
+                            Some((slots, high, prior)) if e.slots.start < *slots => {
                                 fields.push(("Noise and tones", "Previous SBR frame".into()));
                                 sources.extend_from_slice(prior);
-                                &o.high_bands
+                                *high
                             }
                             _ => &ext.high_bands,
                         };

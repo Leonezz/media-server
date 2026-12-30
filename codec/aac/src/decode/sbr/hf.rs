@@ -143,6 +143,9 @@ struct Level {
     sine: f64,
 }
 
+// ISO/IEC 23003-3 §7.5.1.5 uses m relative to kx in G_Temp.
+// Keep the smoothing history in that domain across a PVC overhang,
+// where the crossover can move inside a single prediction frame.
 type Curve = [Level; 64];
 
 #[derive(Default, Clone)]
@@ -218,11 +221,18 @@ impl Adjustment {
         self.prepare(slots, packet, previous, frame_index);
         let mut rows = self.generate(low, bank, packet);
         let generated = packet.grid.generation();
-        // A PVC tail was transposed but has not been adjusted. Restore
-        // the leading rows before using this frame's predictions.
+        // A PVC tail has been transposed but has no gain yet. Only
+        // another PVC frame supplies predictions before the grid starts.
         let overlap = pvc::Overlap::new(&packet.grid, previous);
         if let Some(lead) = overlap {
-            rows[..lead.slots].copy_from_slice(&self.tail);
+            let prefix = &mut rows[..lead.slots];
+            prefix.copy_from_slice(&self.tail);
+            if packet.grid.pvc().is_none() {
+                let kx = lead.packet.bands.range().start;
+                for row in prefix {
+                    row[kx..].fill(C::default());
+                }
+            }
         }
         let (onset, previous_attack) = match &packet.grid.coding {
             EnvelopeCoding::Bands(_) => {
@@ -270,7 +280,7 @@ impl Adjustment {
             }
             self.add_tones(interval, &levels, bands);
         }
-        // Conventional grids do not adjust the preceding rows again.
+        // A conventional predecessor already adjusted its trailing rows.
         if overlap.is_none() {
             rows[..self.tail.len()].copy_from_slice(&self.tail);
         }
@@ -330,18 +340,18 @@ impl Adjustment {
             self.curves.resize(4, *levels);
         }
         for row in rows {
-            for k in bands.clone() {
+            for (m, k) in bands.clone().enumerate() {
                 let Level {
                     mut gain,
                     mut noise,
                     sine,
-                } = levels[k];
+                } = levels[m];
                 if smooth && !attack {
                     gain *= WEIGHTS[0];
                     noise *= WEIGHTS[0];
                     for (prev, &weight) in self.curves.iter().zip(&WEIGHTS[1..]) {
-                        gain += weight * prev[k].gain;
-                        noise += weight * prev[k].noise;
+                        gain += weight * prev[m].gain;
+                        noise += weight * prev[m].noise;
                     }
                 }
                 row[k] *= gain;
@@ -357,8 +367,8 @@ impl Adjustment {
     }
 
     fn add_tones(&mut self, rows: &mut [Row], levels: &Curve, bands: Range<usize>) {
-        for k in bands {
-            let sine = levels[k].sine;
+        for (m, k) in bands.enumerate() {
+            let sine = levels[m].sine;
             if sine == 0. {
                 continue;
             }
@@ -466,6 +476,7 @@ fn levels(rows: &[Row], p: &Packet, i: usize, energy: &[f64], tones: u64, attack
     let mut target = [0.; 64];
     let mut measured = [0.; 64];
     let mut result = [Level::default(); 64];
+    let kx = p.bands.range().start;
     for k in p.bands.range() {
         measured[k] = rows.iter().map(|row| row[k].norm_sqr()).sum::<f64>() / rows.len() as f64;
     }
@@ -505,7 +516,7 @@ fn levels(rows: &[Row], p: &Packet, i: usize, energy: &[f64], tones: u64, attack
             } else {
                 signal
             };
-            result[j] = Level {
+            result[j - kx] = Level {
                 gain: (adjusted / (1. + measured[j])).sqrt(),
                 noise: residual.sqrt(),
                 sine: if tones & (1 << j) != 0 {
@@ -525,7 +536,7 @@ fn levels(rows: &[Row], p: &Packet, i: usize, energy: &[f64], tones: u64, attack
         let limit = ((power / raw).sqrt() * ceiling).min(1e5);
         let mut delivered = 1e-12;
         for k in range.clone() {
-            let v = &mut result[k];
+            let v = &mut result[k - kx];
             if v.gain > limit {
                 v.noise *= limit / v.gain;
                 v.gain = limit;
@@ -536,7 +547,7 @@ fn levels(rows: &[Row], p: &Packet, i: usize, energy: &[f64], tones: u64, attack
             }
         }
         let boost = (power / delivered).sqrt().min(1.584893192);
-        for v in &mut result[range] {
+        for v in &mut result[range.start - kx..range.end - kx] {
             v.gain *= boost;
             v.noise *= boost;
             v.sine *= boost;

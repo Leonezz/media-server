@@ -41,7 +41,7 @@ pub use ld_mps::{SpatialError, SpatialReconstruction};
 pub use prediction::PredictionSource;
 pub use sbr::{
     Envelope, EnvelopeSource, LowDelayGrid, PendingSbr, PsEnvelope, PsEvidence, PvcModel,
-    PvcOverlap, SbrEvidence, SbrHeaderSource, SbrStartup,
+    PvcOverlap, PvcSignal, SbrEvidence, SbrHeaderSource, SbrStartup,
 };
 pub use syntax::{
     CouplingEvidence, CouplingPoint, CouplingTarget, ExtensionPayload, ExtensionType,

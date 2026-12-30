@@ -941,6 +941,37 @@ fn pvc_overlap_tracks_the_crossover_and_both_physical_inputs() {
 }
 
 #[test]
+fn switching_off_pvc_exposes_the_low_band_interval_before_the_new_grid() {
+    let asc = &[0xf9, 0x46, 0x23, 0x61, 0, 0x2b, 0x20];
+    let first = &[0x80, 0, 0x04, 0x16, 0x30, 0, 0x09, 0x90, 0x2c, 0];
+    let second = &[0, 0, 0x02, 0, 0xb0, 0, 0x07, 0x80, 0, 0x70];
+    let s = file(&[(asc, &[first, second])]);
+    let frame = UsacDecoder::default().decode_audio(&s, FrameId(2)).unwrap();
+    let probe = frame.probe.unwrap();
+    let [_, grid, overlap, harmonics, envelope, output] = probe.regions.as_slice() else {
+        panic!()
+    };
+    let [_, prior, current] = output.sources.as_slice() else {
+        panic!()
+    };
+    assert_eq!(prior.frame_id, FrameId(1));
+    assert_eq!(current.frame_id, FrameId(2));
+    assert_eq!(overlap.samples, 0..384);
+    assert_eq!(overlap.sources, std::slice::from_ref(prior));
+    assert!(overlap.series.is_empty());
+    assert!(
+        overlap
+            .fields
+            .iter()
+            .any(|(k, v)| *k == "QMF input" && v == "Low bands only")
+    );
+    for active in [grid, harmonics, envelope] {
+        assert_eq!(active.samples, 384..2048);
+        assert_eq!(active.sources, std::slice::from_ref(current));
+    }
+}
+
+#[test]
 fn embedded_pvc_overlap_keeps_both_ranges_in_the_selected_access_unit() {
     let asc = &[0xf9, 0x46, 0x23, 0x61, 0x1c, 0xc0, 0x02, 0xb2, 0];
     // One ten-byte pre-roll frame at bit 35 and the outer core at bit 115.

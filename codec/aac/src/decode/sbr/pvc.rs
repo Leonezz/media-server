@@ -90,8 +90,8 @@ pub(super) struct Plan {
     pub(super) onset: Option<usize>,
 }
 
-/// §§7.5.1.4–5. On successive PVC frames the gap between t_EPVC(0)
-/// and t_E(0) uses current predictions on the preceding control grid.
+/// §§7.5.1.4–5. The previous PVC frame owns the leading rows before
+/// t_E(0). Only a PVC successor has target energies on those rows.
 /// QMF row numbers are relative to the current frame.
 #[derive(Clone, Copy)]
 pub(super) struct Overlap<'a> {
@@ -101,7 +101,7 @@ pub(super) struct Overlap<'a> {
 
 impl<'a> Overlap<'a> {
     pub(super) fn new(grid: &Grid, previous: Option<&'a Packet>) -> Option<Self> {
-        let slots = grid.pvc()?.generation.start;
+        let slots = grid.generation().start;
         let packet = previous?;
         (slots != 0 && packet.grid.pvc().is_some()).then_some(Self { packet, slots })
     }

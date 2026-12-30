@@ -95,16 +95,25 @@ pub enum SbrHeaderSource {
     PreviousFrame,
 }
 
-/// Controls retained from the preceding PVC frame. The current frame
-/// still owns the predicted target energies for these QMF slots.
+/// QMF rows whose generation started in the preceding PVC frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PvcOverlap {
     pub slots: usize,
     pub input: WindowInput,
-    pub high_bands: Vec<u8>,
-    pub low_bands: Vec<u8>,
-    pub noise_bands: Vec<u8>,
-    pub harmonic: Vec<bool>,
+    pub signal: PvcSignal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PvcSignal {
+    /// Current predictions combined with the preceding controls.
+    Predicted {
+        high_bands: Vec<u8>,
+        low_bands: Vec<u8>,
+        noise_bands: Vec<u8>,
+        harmonic: Vec<bool>,
+    },
+    /// The next conventional envelope starts after these rows.
+    LowOnly { kx: u8 },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -237,10 +246,18 @@ impl Packet {
                         inputs_back,
                         bits: o.packet.bits.clone(),
                     },
-                    high_bands: frequencies.grid(true).to_vec(),
-                    low_bands: frequencies.grid(false).to_vec(),
-                    noise_bands: frequencies.noise_borders().to_vec(),
-                    harmonic: o.packet.harmonics.clone(),
+                    signal: if self.grid.pvc().is_some() {
+                        PvcSignal::Predicted {
+                            high_bands: frequencies.grid(true).to_vec(),
+                            low_bands: frequencies.grid(false).to_vec(),
+                            noise_bands: frequencies.noise_borders().to_vec(),
+                            harmonic: o.packet.harmonics.clone(),
+                        }
+                    } else {
+                        PvcSignal::LowOnly {
+                            kx: frequencies.grid(true)[0],
+                        }
+                    },
                 }
             }),
             frame_slots,

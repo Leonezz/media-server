@@ -1463,7 +1463,12 @@ Gain adjustment follows `t_EPVC` and stops at the nominal end. Successive
 PVC frames use the new predictions on those retained rows with the previous
 frequency grid, final noise floor and sinusoid timing. The probe maps both
 inputs, including a predecessor embedded in the same physical sample.
-The first ordinary grid after PVC must resume at its trailing border.
+Index smoothed gains and noise relative to the high-band start, so a
+crossover change within a prediction frame retains the same smoothing
+coordinates. The first ordinary grid after PVC must resume at the
+preceding trailing border. Until that point neither frame supplies
+high-band targets. Synthesize only the retained low bands and show
+this interval separately from the new grid in the probe.
 PVC updates noise but leaves
 the last transmitted envelope levels intact. A channel that can switch
 models retains those levels by high-resolution band index until ordinary

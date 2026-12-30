@@ -1,7 +1,7 @@
 //! USAC PVC. The two ordinary rates share the same two-row prediction
 //! step. Quad rate predicts four QMF rows at a time.
 use super::*;
-use crate::decode::{EnvelopeSource, PvcModel};
+use crate::decode::{EnvelopeSource, PvcModel, PvcSignal};
 
 const TWO: &[u8] = &[0x1b, 0x08, 0x01, 0x59, 0];
 const FRACTIONAL: &[u8] = &[0x1a, 0x08, 0x01, 0x59, 0];
@@ -284,6 +284,7 @@ fn a_variable_pvc_tail_uses_new_predictions_and_previous_controls() {
         let current = &next.sbr[0];
         let lead = current.pvc_overlap.as_ref().unwrap();
         assert_eq!(lead.slots, 3 * rate);
+        assert!(matches!(lead.signal, PvcSignal::Predicted { .. }));
         assert_eq!(lead.input.inputs_back, 1);
         assert_eq!(lead.input.bits, prior.bits);
         assert_eq!(current.envelopes.len(), 16);
@@ -315,6 +316,59 @@ fn a_variable_pvc_tail_uses_new_predictions_and_previous_controls() {
             .decode(Bytes::from_static(&[0, 0, 0, 0, 0, 0x08, 0xac, 0]))
             .unwrap();
         assert!(last.sbr[0].pvc_overlap.is_none());
+    }
+}
+
+#[test]
+fn a_conventional_successor_cannot_play_raw_pvc_patches() {
+    // At gain 180 the unadjusted patches are audible in the second
+    // block. FDK AAC 2.0.3 keeps the low bands through the VARFIX lead.
+    let first = &[
+        0x96, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x05, 0x8c, 0, 0x02, 0x64, 0x0b, 0,
+    ];
+    let next = &[
+        0x14, 0x80, 0x17, 0xd1, 0x72, 0, 0xb0, 0, 0x07, 0x80, 0, 0x70,
+    ];
+    for (config, slots, at, expected) in [
+        (TWO, 6, 639, 22572),
+        (FRACTIONAL, 6, 639, 30085),
+        (FOUR, 12, 1086, 24850),
+    ] {
+        let mut d = decoder(config);
+        let before = d.decode(Bytes::copy_from_slice(first)).unwrap();
+        let after = d.decode(Bytes::copy_from_slice(next)).unwrap();
+        let packet = &after.sbr[0];
+        let overlap = packet.pvc_overlap.as_ref().unwrap();
+        assert_eq!(
+            overlap.signal,
+            PvcSignal::LowOnly {
+                kx: before.sbr[0].kx
+            }
+        );
+        assert_eq!(overlap.input.bits, before.sbr[0].bits);
+        assert_eq!(overlap.slots, slots);
+        assert_eq!(packet.envelopes[0].slots.start, slots);
+        check(after.pcm[at], expected);
+        d.reset();
+        decode(&mut d, first);
+        assert_eq!(decode(&mut d, next), after.pcm);
+    }
+}
+
+#[test]
+fn pvc_smoothing_tracks_relative_bands_when_the_crossover_moves() {
+    // bs_smoothing_mode = 0. Noise only, so these FDK AAC 2.0.3
+    // checkpoints isolate the history of the four preceding QMF rows.
+    let config = &[0x1b, 0x08, 0x01, 0x59, 0x6a, 0];
+    let higher = &[0, 0, 0x02, 0x8a, 0xa0, 0, 0x08, 0x98, 0x50];
+    let lowered = &[0x80, 0, 0x04, 0x56, 0x30, 0, 0x26, 0x41, 0x60];
+    for (start, next, at, expected) in [
+        (lowered.as_slice(), RESUME, 750, -16),
+        (EXTENDED, higher, 694, -2),
+    ] {
+        let mut d = decoder(config);
+        decode(&mut d, start);
+        check(decode(&mut d, next)[at], expected);
     }
 }
 
