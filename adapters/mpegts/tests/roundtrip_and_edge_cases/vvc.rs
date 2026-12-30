@@ -1442,7 +1442,7 @@ fn timed_vtm_picture(scale: u32, schedules: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn pmt_timing_matches_the_active_sps_tick_and_exact_clock_ratio() {
+fn pmt_timing_matches_the_active_sps_or_vps_tick_and_exact_clock_ratio() {
     use mpegts_formats::{
         TsDescriptor, VvcClock, VvcClockRatio, VvcTimingAndHrdDescriptor, VvcTimingInfo,
     };
@@ -1495,7 +1495,41 @@ fn pmt_timing_matches_the_active_sps_tick_and_exact_clock_ratio() {
             ));
         }
     }
-    // Absence of timing in SPS is not contrary evidence.
+    // A VPS clock covers every OLS (§7.4.6.1), including this base
+    // picture whose SPS does not repeat it. Keep VTM's AUD and base PU,
+    // select OLS 0 in the OPI and add the codec's OLS 1 HRD schedule.
+    use wire_codec::ebsp::{rbsp_vec_to_ebsp_bytes, unescape_ebsp_to_rbsp};
+    let data = include_bytes!("../../../../codec/vvc/tests/vtm-grouped.vvc");
+    let annex = VvcAnnexB::decode_exact(&data[..]).unwrap();
+    let vps = &annex.units()[2];
+    let mut rbsp = unescape_ebsp_to_rbsp(vps.nal.payload()).into_owned();
+    assert_eq!(rbsp.split_off(19), [0x56, 0x40]);
+    rbsp.push(0x57);
+    rbsp.extend(1u32.to_be_bytes());
+    rbsp.extend(25u32.to_be_bytes());
+    rbsp.extend([0xd0, 0, 0x12, 0xfe, 0x43, 0xce, 0x40]);
+    let coded = [
+        &data[..13],
+        &[0xe5],
+        &data[15..vps.nal_range.start + codec_vvc::VvcNaluHeader::LEN],
+        &rbsp_vec_to_ebsp_bytes(rbsp),
+        &data[vps.nal_range.end..328],
+    ]
+    .concat();
+    for (scale, tick) in [(25, 1), (25, 2), (30, 1)] {
+        let raw = transport(ratio(scale, 27_000_000), tick, &coded);
+        let result = trace(&raw, 41, Default::default());
+        if (scale, tick) == (25, 1) {
+            assert_eq!(result.unwrap().len(), 2);
+        } else {
+            assert!(
+                matches!(result,Err(MpegTsAdapterError::UnsupportedVvc {pid:PID, reason}) if reason.contains("PMT VVC")),
+                "{scale}/{tick}: {:?}",
+                result.as_ref().map(Vec::len)
+            );
+        }
+    }
+    // Absence of timing in both parameter sets is not contrary evidence.
     for body in [&VTM[..SECOND], &picture(90_000)] {
         let raw = transport(VvcClock::Khz90, 1001, body);
         assert_eq!(trace(&raw, 41, Default::default()).unwrap().len(), 2);

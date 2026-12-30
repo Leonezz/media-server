@@ -1,6 +1,8 @@
 //! H.266 V4 §§7.4.3.2–4 and 8.1.1. An OLS index is neither a VPS
 //! layer index nor a nuh_layer_id.
-use super::{VvcConfig, VvcSequenceHeader, VvcVideoParameters, assembler::TimingOls};
+use super::{
+    VvcConfig, VvcGeneralTimingHrd, VvcSequenceHeader, VvcVideoParameters, assembler::TimingOls,
+};
 use crate::{
     VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit, VvcNaluType, VvcSyntax,
     params::MAX_TEMPORAL_ID,
@@ -119,7 +121,6 @@ pub(super) enum LayerChoice {
 pub(super) enum OperatingPoints {
     Implicit(u8),
     Explicit {
-        same_timing: bool,
         timing_ols: TimingOls,
         default: u16,
         choices: Box<[LayerChoice]>,
@@ -145,7 +146,6 @@ impl OperatingPoints {
             choices.push(choice);
         }
         Ok(Self::Explicit {
-            same_timing: video.common_picture_timing(),
             timing_ols: TimingOls::explicit(video),
             default: video.default_ols_index()?,
             choices: choices.into_boxed_slice(),
@@ -209,17 +209,31 @@ impl OperatingPoints {
 }
 
 impl VvcConfig {
-    // §7.4.6.1: all signalled general_timing_hrd_parameters() in the
-    // bitstream are identical. A single-layer OLS can signal it in the SPS.
+    /// H.266 §7.4.6.1. The VPS clock applies to every OLS, including
+    /// an independent layer that does not repeat it in its SPS.
+    pub fn general_timing_hrd(&self) -> Option<&VvcGeneralTimingHrd> {
+        self.operating_points()
+            .timing_ols()
+            .general_hrd()
+            .or_else(|| self.sequence().timing_hrd.as_ref().map(|hrd| &hrd.general))
+    }
+
+    /// Whether any schedule in the active VPS or SPS permits low-delay
+    /// operation. Without a selected schedule, rule out late arrival
+    /// only when every sublayer excludes it.
+    pub fn has_low_delay_hrd(&self) -> bool {
+        self.operating_points().timing_ols().has_low_delay_hrd()
+            || self.sequence().timing_hrd.as_ref().is_some_and(|hrd| {
+                hrd.sublayers
+                    .iter()
+                    .any(|s| s.low_delay_hrd_flag == Some(true))
+            })
+    }
+
     pub(super) fn common_picture_timing(&self) -> bool {
-        self.sequence().common_picture_timing()
-            || matches!(
-                self.operating_points(),
-                OperatingPoints::Explicit {
-                    same_timing: true,
-                    ..
-                }
-            )
+        self.general_timing_hrd()
+            .and_then(|hrd| hrd.general_same_pic_timing_in_all_ols_flag)
+            == Some(true)
     }
 
     /// Resolve a single-layer OLS against this SPS and the already bound

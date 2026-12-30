@@ -13,7 +13,7 @@ use codec_common::{
 };
 use codec_vvc::{
     VvcAccessUnit, VvcAccessUnitAssembler, VvcAnnexB, VvcAnnexBUnit, VvcAudPicType, VvcConfig,
-    VvcDci, VvcNaluHeader, VvcNaluType, VvcSyntax, access::VvcVideoParameters,
+    VvcDci, VvcNaluHeader, VvcNaluType, VvcSyntax,
 };
 use media_core::MediaFrame;
 use mpeg2_formats::{MODULO_33, signed_mod33_diff};
@@ -24,7 +24,7 @@ use mpegts_formats::{
 };
 use smallvec::SmallVec;
 use wire_codec::{
-    ByteReader, WireDecode, WireInspect,
+    WireDecode,
     nalu::{find_annexb_nalu_ranges, start_code_len},
 };
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
@@ -1521,23 +1521,7 @@ impl VvcStream {
 // decoding time. Low-delay HRD explicitly allows underflow, so in that
 // case wait for a real head on every PID or a complete end of input.
 fn pcr_proves_order(config: &VvcConfig) -> bool {
-    if config.sequence().timing_hrd.as_ref().is_some_and(|hrd| {
-        hrd.sublayers
-            .iter()
-            .any(|s| s.low_delay_hrd_flag == Some(true))
-    }) {
-        return false;
-    }
-    config.vps().is_none_or(|vps| {
-        VvcVideoParameters::decode_wire(&mut ByteReader::from_bytes(vps.payload().clone()))
-            .is_ok_and(|video| {
-                video
-                    .timing_parameters
-                    .iter()
-                    .flat_map(|t| &t.sublayers)
-                    .all(|s| s.low_delay_hrd_flag != Some(true))
-            })
-    })
+    !config.has_low_delay_hrd()
 }
 
 // H.222.0 V9 §2.6.130 applies the DCI to the complete representation,
@@ -1614,12 +1598,12 @@ impl Elementary {
     }
 
     fn check_timing(&self, cfg: &VvcConfig, info: VvcTimingInfo) -> Result<()> {
-        let Some(hrd) = &cfg.sequence().timing_hrd else {
+        let Some(hrd) = cfg.general_timing_hrd() else {
             return Ok(());
         };
         // H.222.0 V9 §2.6.132. Compare the rational clock exactly, including
         // non-reduced N/K pairs. Both products fit in 64 bits.
-        let scale = u64::from(hrd.general.time_scale);
+        let scale = u64::from(hrd.time_scale);
         let agrees = match info.clock {
             VvcClock::Khz90 => scale == mpeg2_formats::TIMESCALE,
             VvcClock::Explicit(ratio) => {
@@ -1627,12 +1611,10 @@ impl Elementary {
             }
         };
         if !agrees {
-            return Err(self.unsupported("PMT VVC clock conflicts with active SPS time_scale"));
+            return Err(self.unsupported("PMT VVC clock conflicts with active time_scale"));
         }
-        if info.num_units_in_tick.get() != hrd.general.num_units_in_tick {
-            return Err(
-                self.unsupported("PMT VVC timing conflicts with active SPS num_units_in_tick")
-            );
+        if info.num_units_in_tick.get() != hrd.num_units_in_tick {
+            return Err(self.unsupported("PMT VVC timing conflicts with active num_units_in_tick"));
         }
         Ok(())
     }

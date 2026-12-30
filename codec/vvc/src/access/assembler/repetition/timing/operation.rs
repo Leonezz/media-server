@@ -442,6 +442,19 @@ impl<'a> BpPictures<'a> {
 }
 
 impl TimingOls {
+    pub(in crate::access) fn general_hrd(&self) -> Option<&VvcGeneralTimingHrd> {
+        self.hrd.as_ref().map(|hrd| &hrd.general)
+    }
+
+    pub(in crate::access) fn has_low_delay_hrd(&self) -> bool {
+        self.hrd.as_ref().is_some_and(|hrd| {
+            hrd.tables
+                .iter()
+                .flat_map(|t| &t.sublayers)
+                .any(|s| s.low_delay_hrd_flag == Some(true))
+        })
+    }
+
     /// D.4.2, D.5.2 and C.1. Project pictures before testing the AU-wide
     /// conditions. An extracted stream may lack other source PUs.
     pub(super) fn pt_limits(

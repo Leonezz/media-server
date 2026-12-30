@@ -470,6 +470,13 @@ impl VvcConfig {
             let video = VvcVideoParameters::decode_wire(&mut ByteReader::from_bytes(
                 vps.payload().clone(),
             ))?;
+            if let (Some(v), Some(s)) = (&video.general_timing_hrd, &sequence.timing_hrd)
+                && *v != s.general
+            {
+                return Err(VvcCodecError::picture(
+                    "conflicting VPS and SPS general HRD parameters",
+                ));
+            }
             let binding = video.layer_binding(layer)?;
             binding.check_sps(&video.profiles, &sequence.prefix, depth_minus8)?;
             (OperatingPoints::bind(&video, layer)?, binding.rules)
