@@ -14,6 +14,10 @@ const MAX_SUBPICTURES: usize = 1000; // MaxSlicesPerAu in Table A.2
 
 pub(super) mod acquisition;
 use acquisition::VvcMultiviewAcquisitionInfo;
+pub(super) mod signed_content;
+use signed_content::{
+    VvcSignedContentInitialization, VvcSignedContentSelection, VvcSignedContentVerification,
+};
 pub(super) mod neural;
 use neural::{VvcNeuralFilterActivation, VvcNeuralFilterCharacteristics};
 pub(super) mod processing_nesting;
@@ -430,6 +434,9 @@ pub enum VvcSeiPayload {
     SourcePictureTimingInfo(Option<VvcSourcePictureTiming>),
     /// None cancels the previously persistent modality information.
     ModalityInfo(Option<VvcModalityInfo>),
+    SignedContentInitialization(Arc<VvcSignedContentInitialization>),
+    SignedContentSelection(VvcSignedContentSelection),
+    SignedContentVerification(VvcSignedContentVerification),
     TextDescriptionInfo(VvcTextDescriptionInfo),
     /// None cancels the previous AI usage restrictions request.
     AiUsageRestrictionsRequest(Option<VvcAiUsageRestrictionsRequest>),
@@ -489,6 +496,7 @@ fn detail_bytes(data: &SeiData<VvcSeiPayload>) -> usize {
         SeiData::Codec(VvcSeiPayload::MultiviewViewPosition(mvp)) => mvp.view_position.len(),
         SeiData::Codec(VvcSeiPayload::AnnotatedRegions(Some(info))) => info.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::ObjectMaskInfo(Some(info))) => info.detail_bytes(),
+        SeiData::Codec(VvcSeiPayload::SignedContentInitialization(info)) => info.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::TextDescriptionInfo(info)) => info.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::AiUsageRestrictionsRequest(Some(request))) => {
             size_of_val(request.restrictions.as_ref())
@@ -679,9 +687,15 @@ impl VvcSei {
             (Prefix, VvcTextDescriptionInfo::PAYLOAD_TYPE) => {
                 return VvcPayloadSyntax::TextDescriptionInfo;
             }
-            (Prefix, 220) => "digitally_signed_content_initialization",
-            (_, 221) => "digitally_signed_content_selection",
-            (Suffix, 222) => "digitally_signed_content_verification",
+            (Prefix, VvcSignedContentInitialization::PAYLOAD_TYPE) => {
+                return VvcPayloadSyntax::SignedContentInitialization;
+            }
+            (_, VvcSignedContentSelection::PAYLOAD_TYPE) => {
+                return VvcPayloadSyntax::SignedContentSelection;
+            }
+            (Suffix, VvcSignedContentVerification::PAYLOAD_TYPE) => {
+                return VvcPayloadSyntax::SignedContentVerification;
+            }
             (Suffix, 223) => "generative_face_video",
             (Suffix, 224) => "generative_enhancement_face_video",
             (Prefix, VvcImageFormatMetadata::PAYLOAD_TYPE) => {
@@ -696,6 +710,9 @@ impl VvcSei {
 enum VvcPayloadSyntax {
     Prefix(PrefixSyntax),
     TextDescriptionInfo,
+    SignedContentInitialization,
+    SignedContentSelection,
+    SignedContentVerification,
     ImageFormatMetadata,
     EncoderOptimizationInfo,
     SourcePictureTimingInfo,
@@ -767,6 +784,9 @@ impl VvcPayloadSyntax {
         match self {
             Self::Prefix(syntax) => syntax.label(),
             Self::TextDescriptionInfo => VvcTextDescriptionInfo::SCHEMA.name(),
+            Self::SignedContentInitialization => VvcSignedContentInitialization::SCHEMA.name(),
+            Self::SignedContentSelection => VvcSignedContentSelection::SCHEMA.name(),
+            Self::SignedContentVerification => VvcSignedContentVerification::SCHEMA.name(),
             Self::ImageFormatMetadata => VvcImageFormatMetadata::SCHEMA.name(),
             Self::EncoderOptimizationInfo => VvcEncoderOptimizationInfo::SCHEMA.name(),
             Self::SourcePictureTimingInfo => VvcSourcePictureTiming::SCHEMA.name(),
@@ -813,6 +833,28 @@ impl VvcPayloadSyntax {
                 };
                 (SeiData::Codec(value), tail)
             }
+            Self::SignedContentInitialization => (
+                SeiData::Codec(VvcSeiPayload::SignedContentInitialization(Arc::new(
+                    c.scope(VvcSignedContentInitialization::SCHEMA.root, |b| {
+                        VvcSignedContentInitialization::decode(b, detail_budget)
+                    })?,
+                ))),
+                Extension,
+            ),
+            Self::SignedContentSelection => (
+                SeiData::Codec(VvcSeiPayload::SignedContentSelection(c.scope(
+                    VvcSignedContentSelection::SCHEMA.root,
+                    VvcSignedContentSelection::decode,
+                )?)),
+                Extension,
+            ),
+            Self::SignedContentVerification => (
+                SeiData::Codec(VvcSeiPayload::SignedContentVerification(c.scope(
+                    VvcSignedContentVerification::SCHEMA.root,
+                    VvcSignedContentVerification::decode,
+                )?)),
+                Extension,
+            ),
             Self::ImageFormatMetadata => (
                 SeiData::Codec(VvcSeiPayload::ImageFormatMetadata(
                     c.scope(VvcImageFormatMetadata::SCHEMA.root, |b| {

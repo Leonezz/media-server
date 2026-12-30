@@ -15,6 +15,7 @@ mod object_mask;
 mod omni;
 mod packed_regions;
 mod processing;
+mod signed_content;
 mod source_timing;
 mod text_description;
 

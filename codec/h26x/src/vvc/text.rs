@@ -174,3 +174,50 @@ pub(super) fn utf8_bounded(
         n -= end;
     }
 }
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum Uri {
+    Retained(Box<str>),
+    Omitted(u32),
+}
+
+impl std::fmt::Debug for Uri {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Retained(value) => f.debug_tuple("Retained").field(&value.len()).finish(),
+            Self::Omitted(len) => f.debug_tuple("Omitted").field(len).finish(),
+        }
+    }
+}
+
+pub(super) struct ReadUri {
+    pub(super) budget: usize,
+    pub(super) applicable: bool,
+    pub(super) invalid_utf8: &'static str,
+    pub(super) invalid_uri: &'static str,
+}
+
+impl TextField for ReadUri {
+    type Value = Uri;
+    fn retained(value: &Uri) -> Option<&str> {
+        match value {
+            Uri::Retained(s) => Some(s),
+            Uri::Omitted(_) => None,
+        }
+    }
+    fn read(self, b: &mut impl BitRead) -> WireCodecResult<Uri> {
+        let mut validator = wire_codec::uri::UriValidator::new();
+        let mut valid = true;
+        let mut len = 0u32;
+        let text = utf8(b, Some(self.budget), self.invalid_utf8, |s| {
+            len += s.len() as u32;
+            if self.applicable && valid {
+                valid = s.bytes().all(|byte| validator.push(byte));
+            }
+        })?;
+        if self.applicable && !(valid && validator.finish()) {
+            return Err(WireCodecError::InvalidData(self.invalid_uri));
+        }
+        Ok(text.map_or(Uri::Omitted(len), Uri::Retained))
+    }
+}

@@ -3,13 +3,12 @@
 //! is not interpreted beyond the version fields defined by Table 38.
 use super::{
     VvcDisplayUpdate,
-    text::{self, TextCursor, TextField},
+    text::{ReadUri, TextCursor, Uri},
 };
 use crate::SeiReader;
 use std::fmt;
 use wire_codec::{
     BitRead, FieldSpec, InspectLabel, SyntaxValue, WireCodecError, WireCodecResult, WireSchema,
-    uri::UriValidator,
 };
 
 const MAX_PAYLOADS: u64 = 64;
@@ -349,6 +348,8 @@ impl VvcImageMetadataPayload {
                     ReadUri {
                         budget,
                         applicable: !ifm_type_id.ignored(),
+                        invalid_utf8: "invalid UTF-8 in IFM URI",
+                        invalid_uri: "invalid IFM URI",
                     },
                 )?),
             )
@@ -433,41 +434,5 @@ impl ImageCursor for SeiReader<'_> {
             |b| read_inline(b, len, icc, retain),
             |_, span| crate::byte_range(&(), span),
         )
-    }
-}
-
-#[derive(Clone, PartialEq, Eq)]
-enum Uri {
-    Retained(Box<str>),
-    Omitted(u32),
-}
-
-struct ReadUri {
-    budget: usize,
-    applicable: bool,
-}
-
-impl TextField for ReadUri {
-    type Value = Uri;
-    fn retained(value: &Uri) -> Option<&str> {
-        match value {
-            Uri::Retained(s) => Some(s),
-            Uri::Omitted(_) => None,
-        }
-    }
-    fn read(self, b: &mut impl BitRead) -> WireCodecResult<Uri> {
-        let mut validator = UriValidator::new();
-        let mut valid = true;
-        let mut len = 0u32;
-        let text = text::utf8(b, Some(self.budget), "invalid UTF-8 in IFM URI", |s| {
-            len += s.len() as u32;
-            if self.applicable && valid {
-                valid = s.bytes().all(|byte| validator.push(byte));
-            }
-        })?;
-        if self.applicable && !(valid && validator.finish()) {
-            return Err(WireCodecError::InvalidData("invalid IFM URI"));
-        }
-        Ok(text.map_or(Uri::Omitted(len), Uri::Retained))
     }
 }

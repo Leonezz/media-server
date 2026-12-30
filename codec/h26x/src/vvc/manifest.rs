@@ -304,6 +304,15 @@ impl super::neural::NeuralCursor for PrefixReader<'_> {
 // Each inline IFM byte is a complete b(8) syntax element.
 impl super::image_format::ImageCursor for PrefixReader<'_> {}
 
+impl super::signed_content::SignedCursor for PrefixReader<'_> {
+    fn content_uuid(&mut self, _: wire_codec::FieldSpec) -> WireCodecResult<u128> {
+        self.element(|b| super::signed_content::uuid(b))
+    }
+    fn signature(&mut self, _: wire_codec::FieldSpec, len: u32) -> WireCodecResult<()> {
+        self.element(|b| b.skip_bits(len * 8))
+    }
+}
+
 impl super::text::TextCursor for PrefixReader<'_> {
     fn sei_text<T: super::text::TextField>(
         &mut self,
@@ -368,7 +377,10 @@ pub(super) fn validate_prefix(target: u16, data: &[u8], bits: u32) -> WireCodecR
         neural_id: None,
     };
     let kind = u32::from(target);
-    let placement = if kind == super::nesting::DECODED_PICTURE_HASH {
+    let placement = if matches!(
+        kind,
+        super::nesting::DECODED_PICTURE_HASH | super::VvcSignedContentVerification::PAYLOAD_TYPE
+    ) {
         VvcSei::Suffix
     } else {
         VvcSei::Prefix
@@ -393,6 +405,15 @@ pub(super) fn validate_prefix(target: u16, data: &[u8], bits: u32) -> WireCodecR
         // A prefix is not an activation. Its target can be PON-nested.
         VvcPayloadSyntax::NeuralFilterActivation { .. } => {
             super::VvcNeuralFilterActivation::decode(&mut b, true, 0, |b| b.has_bits(1)).map(drop)
+        }
+        VvcPayloadSyntax::SignedContentInitialization => {
+            super::VvcSignedContentInitialization::decode(&mut b, 0).map(drop)
+        }
+        VvcPayloadSyntax::SignedContentSelection => {
+            super::VvcSignedContentSelection::decode(&mut b).map(drop)
+        }
+        VvcPayloadSyntax::SignedContentVerification => {
+            super::VvcSignedContentVerification::decode(&mut b).map(drop)
         }
         VvcPayloadSyntax::ImageFormatMetadata => {
             super::VvcImageFormatMetadata::decode(&mut b, 0).map(drop)
